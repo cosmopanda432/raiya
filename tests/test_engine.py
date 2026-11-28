@@ -333,6 +333,23 @@ class TestParseProposals(unittest.TestCase):
             self.assertIn(phrase, engine._build_consolidate_prompt([], view))
             self.assertIn(phrase, engine._build_propose_prompt("u", "a"))
 
+    def test_kind_guide_asks_for_new_value_in_conditions_on_value_change(self):
+        # Issue #4 (spec 2026-11-28-new-value-not-in-conditions-design §3.2): 値の交代では新しい値を縁に入れさせる
+        view = {"related": [], "related_total": 0, "groups": [], "groups_total": 0}
+        lines = {line.split(":", 1)[0].lstrip("- "): line for line in engine.KIND_GUIDE.splitlines() if line.startswith("- ")}
+        for phrase in ("新しい値 (ユーザー発言に逐語で現れる語) を入れ", "題の語も 1 つ以上残し", "content には題と新しい値を書く"):
+            self.assertIn(phrase, engine.KIND_GUIDE)
+            self.assertIn(phrase, engine._build_consolidate_prompt([], view))
+            self.assertIn(phrase, engine._build_propose_prompt("u", "a"))
+            self.assertIn(phrase, lines["決定"])
+
+    def test_kind_guide_value_change_sentence_verbatim(self):
+        # Issue #4: きっかけの節 (「ユーザーが既存の 決定 の値を替えると言ったときは」) を含む一文全体を 決定 の行に固定する
+        lines = {line.split(":", 1)[0].lstrip("- "): line for line in engine.KIND_GUIDE.splitlines() if line.startswith("- ")}
+        sentence = ("ユーザーが既存の 決定 の値を替えると言ったときは、conditions(縁) に新しい値 (ユーザー発言に逐語で現れる語) を入れ、"
+                    "題の語も 1 つ以上残し、content には題と新しい値を書く。")
+        self.assertIn(sentence, lines["決定"])
+
     def test_kind_guide_decision_line_does_not_claim_demotion_to_disposition(self):
         # #114 U (spec 2026-10-30-decision-without-rejection §7 プロンプト追補): 片側の 決定 も 決定 のまま植わるので、
         # 決定 の行は「性向 として扱われる」と言わない。回避策 の行は今も真なので残る。
