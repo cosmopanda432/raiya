@@ -570,6 +570,7 @@ def _twin_shadows(seeds):
 
     H = 生きている依他起、E = 生きている圓成實で、同 kind ∧ 同 project ∧ 縁 (str・重複除去・完全一致) を
     `HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS` 語以上共有するもの。H を隠す E のうち id 最小を返す。
+    値を言っていない 決定 の H は、E の user の言 (疑の文を除いた残り) が H の値の事を 1 つ残すなら E に隠されない (T2 #6、SPA の述語)。
     純粋関数 (種子に何も書かない)。(kind, project) ごとの縁の転置表で数え、総当たりはしない。
     sansho 欄の無い種子は E にも H にもならない。"""
     buckets = {}
@@ -582,6 +583,18 @@ def _twin_shadows(seeds):
     shadows = {}
     if not buckets:
         return shadows
+    enjoujitsu = {s["id"]: s for s in seeds if s.get("sansho") == "圓成實" and is_live(s)}   # T2 (#6): E を id から引く表
+
+    said_cache = {}
+
+    def said_of(e_id):
+        """E の user の言 (全世代の user の span ごとの疑の文を除いた残り)。E ごとに 1 度だけ作る。ledger は読まない。"""
+        if e_id not in said_cache:
+            said_cache[e_id] = "\n".join(
+                _non_question_remainder(e["span"]) for e in enjoujitsu[e_id].get("evidences") or [] if _is_user_span_evidence(e)
+            )
+        return said_cache[e_id]
+
     carriers = None   # T2 (#5): 値の食い違いを運ぶ H は E に隠されない。必要になったときだけ 1 度計算する
     for seed in seeds:
         if seed.get("sansho") != "依他起" or not is_live(seed):
@@ -599,6 +612,12 @@ def _twin_shadows(seeds):
             if carriers is None:
                 carriers = _value_carriers(seeds)
             hits = [e_id for e_id in hits if (seed.get("id"), e_id) not in carriers]
+            # T2 (#6, spec 2026-11-28-partial-replace-approved-design §3.3): H が値を言っていない決定で、E の user の言が
+            # H の値の事を 1 つ残す (SPA の述語) なら E は H を隠さない。読むときの派生・何も書かない。
+            if hits:
+                groups = _ratified_components(seed)   # H の句切りは H ごとに 1 度だけ (E の数に依らない)
+                if groups is not None:
+                    hits = [e_id for e_id in hits if _first_untouched_component(groups, said_of(e_id)) is None]
         if hits:
             shadows[id(seed)] = min(hits)
     return shadows
@@ -1328,6 +1347,89 @@ def _untouched_user_sentence(seed, new_conds, touched_text):
 
 
 _VD_DIGIT = re.compile(r"[0-9]")
+
+
+def _ratified_components(seed):
+    """SPA の (a) 段 (入口の判定・句切り・成分連結)。戻り値は成分 `[[値の和集合, [(原文の綴り, casefold)]]]` (2 つ以上のときだけ) か None。
+    窓も新しい言も読まない純関数。`_twin_shadows` は H ごとに 1 度だけ作って覚える (recall の費用)。
+    入口 (どれかが偽なら None): kind 決定 ∧ 依他起 ∧ user の span がある ∧ 値の縁が 2 つ以上 ∧ どの user の span (全文) も値を言っていない。"""
+    if _seed_kind(seed) != "決定" or seed.get("sansho") != "依他起" or not has_user_span(seed):
+        return None
+    values = []
+    for c in seed_conditions(seed):
+        if isinstance(c, str) and _cond_key(c) and _VD_DIGIT.search(_cond_key(c)):
+            folded = sansho._n(c).casefold()
+            if folded not in values:
+                values.append(folded)
+    if len(values) < 2:
+        return None
+    evidences = seed.get("evidences") or []
+    for evidence in evidences:
+        if _is_user_span_evidence(evidence):
+            said = sansho._n(evidence["span"]).casefold()
+            if any(v in said for v in values):
+                return None
+    groups = []   # [値の和集合, [(原文の綴り, casefold)]]
+    seen = set()   # 同じ span の繰り返し (強化で積もる) は 1 度だけ切る (判定は変わらない。注記に出る句は初出順の成分になる)
+    for evidence in evidences:
+        if not (isinstance(evidence, dict) and evidence.get("source") == "assistant"
+                and isinstance(evidence.get("span"), str) and evidence.get("span")):
+            continue
+        if evidence["span"] in seen:
+            continue
+        seen.add(evidence["span"])
+        folded_span = sansho._n(evidence["span"]).casefold()
+        if not any(v in folded_span for v in values):
+            continue   # 値を 1 つも言わない span は句の鍵が空 = 成分に寄与しない (切らない)
+        n, pieces = _sentence_pieces(evidence["span"])
+        for lo, hi, question in pieces:
+            if question:
+                continue
+            parts, start = [], lo
+            for i in range(lo, hi):
+                if n[i] in "、," and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
+                    if i > start:
+                        parts.append((start, i))
+                    start = i + 1
+                    while start < hi and n[start].isspace():
+                        start += 1
+            if hi > start:
+                parts.append((start, hi))
+            for a, b in parts:
+                clause = n[a:b].casefold()
+                key = {v for v in values if v in clause}
+                if not key:
+                    continue
+                merged = [set(key), [(n[a:b], clause)]]
+                for g in [g for g in groups if g[0] & key]:
+                    merged[0] |= g[0]
+                    merged[1] = g[1] + merged[1]
+                    groups.remove(g)
+                groups.append(merged)
+    return groups if len(groups) >= 2 else None
+
+
+def _untouched_ratified_value(seed, touched_text):
+    """SPA (#6, spec 2026-11-28-partial-replace-approved-design §3.2)。user が値を言っていない 依他起 の 決定 (承認の対の種子など) の
+    部分交代の門。値 = 数字を含む縁 (`_VD_DIGIT`)。旧い種子の assistant の span (全世代) を文・句 (「、」「,」、桁区切りの `,` は除く) に切り、
+    値の縁を共有する句の成分が 2 つ以上あり、新しい言 `touched_text` (str か、呼ぶと str を返す関数。成分が 2 つ未満なら呼ばない) が
+    名指さない値の成分があれば、その最初の句の `sansho._n` 済みの綴りを返す。無ければ None。純関数・何も書かない。
+    入口 (どれかが偽なら None): kind 決定 ∧ 依他起 ∧ user の span がある ∧ 値の縁が 2 つ以上 ∧ どの user の span (全文) も値を言っていない。
+    疑の文は句にしない。提案の自称は読まない。照合は `sansho._n` + casefold の部分一致。"""
+    return _first_untouched_component(_ratified_components(seed), touched_text)
+
+
+def _first_untouched_component(groups, touched_text):
+    """SPA の (b) 段: (a) の成分のうち、`touched_text` が値を名指さない最初の成分の最初の句。groups が None なら None。"""
+    if groups is None:
+        return None
+    if callable(touched_text):
+        touched_text = touched_text()
+    touched = (touched_text or "").casefold()
+    for words, members in groups:
+        if not any(w in touched for w in words):
+            return members[0][0]
+    return None
 
 
 def _vd_conds(conds):
@@ -2646,6 +2748,8 @@ class AlayaStore:
              polarity/sansho を置換、evidences 追記。strength は今回の接地した往復の数から数え直し
              (旧い強度は history の項の `strength`)。同じ記 (content・縁の鍵の集合・class が同じ) は変えない。
              値が替わるときは history の項に `evidences_before` (今回の分を足す前の evidences の件数 = 閾値 §8 の世代の境) も書く。
+             値を言っていない 依他起 の 決定 は assistant の span の句で事を分け、新しい言が名指さない値の事が残れば new に倒す
+             (SPA #6、`_untouched_ratified_value`。承認の対の提案は除く。横断 supersede でも同じ門)。
            - "reinforce" + target_id: 同クラス∧同 kind∧同 project∧superseded でない∧取り下げ中でない なら
              strength += 接地した往復の数・evidences 追記・content 不変 (polarity は見ない=改修5 §5.1)。
            - 条件を満たさない supersede/reinforce と "new": 類似度併合 (同クラス∧同 kind∧同
@@ -3083,7 +3187,12 @@ class AlayaStore:
             elif (
                 kind != "再開点"
                 and replacement_for is None
-                and (sp_untouched := _untouched_user_sentence(target, sp_user_grounded(), sp_touched_text)) is not None
+                and (
+                    (sp_untouched := _untouched_user_sentence(target, sp_user_grounded(), sp_touched_text)) is not None
+                    # SPA (#6): 値を言っていない 依他起 の 決定 は assistant の span の句で事を分ける。承認の対の提案は除く (EC2' で記録のみになるため)
+                    or (not approval_pair_only
+                        and (sp_untouched := _untouched_ratified_value(target, sp_touched_text)) is not None)
+                )
             ):
                 # SP1'' (#122): 旧の user の文に、新しい言が触れていない記が残るなら部分交代 = 全体を置換せず new。
                 # U (#122 §10.1) = 改める範囲を定めるのは user の言 (Q-C 導出 3); assistant の復唱 (所覺) は「触れた」に数えない。
@@ -3123,6 +3232,8 @@ class AlayaStore:
                         continue
                     if kind != "再開点" and replacement_for is None:
                         untouched = _untouched_user_sentence(seed, sp_user_grounded(), sp_touched_text)
+                        if untouched is None and not approval_pair_only:
+                            untouched = _untouched_ratified_value(seed, sp_touched_text)   # SPA (#6)
                         if untouched is not None:
                             _note("横断 supersede 見送り: #{} の記「{}」に新しい言が触れていない(部分交代)".format(seed["id"], untouched))
                             continue
