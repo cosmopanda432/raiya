@@ -135,7 +135,9 @@ evidences    [{life, source: "user"|"assistant", span, ledger_id}] の追記専�
              None (台帳に無い往復) のときだけ turn スナップショットを併せ持つ
 history      [{life, content, conditions, sansho, polarity, reason}] の追記専用リスト。
              supersede で置換される直前の旧値を積む (改修4 §5)。reason="superseded" の項は
-             任意キー `strength` (置き換える直前の強度) を持つ。キーが無い項は「記録なし」
+             任意キー `strength` (置き換える直前の強度) を持つ。キーが無い項は「記録なし」。
+             値が替わる superseded の項は任意キー `evidences_before` (その時点の evidences の件数。
+             閾値の世代の境) も持つ。キーが無い項は「記録なし」
 planted_at   植えられた生 (life) 番号
 last_fired   最後に発芽した生番号 (未発芽なら None)
 fire_count   発芽回数
@@ -144,7 +146,9 @@ miss_streak  連続不発芽の生の数 (観測用。枯死判定には使わ�
 
 - **発芽閾値はクラス別** (`GERMINATION_THRESHOLD_BY_CLASS`): ユーザーが逐語そう言った
   **圓成實は strength 1 で発芽**し、アシスタント発話にのみ接地した **依他起 (推定) は 2**
-  の裏付けを待つ (未分類の旧種子は安全側の 2)。発芽順は (圓成實 → 依他起) → 入力 (と文脈窓) に一致した縁の異なり語の数 (多いほど先) → strength 降順
+  の裏付けを待つ (未分類の旧種子は安全側の 2)。ただし 依他起 でも 決定・回避策 の形 (却下の印・訂正の印) を
+  user の span が担えば 1 に下がる (§8)。この span は現行の世代 (最後の値の交代の後の evidences。
+  `evidences_before` が無い旧い種子は全 evidences) で見る。発芽順は (圓成實 → 依他起) → 入力 (と文脈窓) に一致した縁の異なり語の数 (多いほど先) → strength 降順
   で、1 想起あたり `GERMINATION_MAX` (5) 件まで。
 - **枯死は改修4 で撤去した**: 種子は減衰も削除もされない (KUN-3 恒隨轉・業力保存)。
   `miss_streak` (連続不発芽の生の数) は観測用に残るだけで、発芽の可否には使わない。

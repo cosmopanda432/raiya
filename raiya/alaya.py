@@ -36,7 +36,9 @@ LLM に一切依存しない純粋ロジック。種子の発芽・熏習を管�
                  None (台帳に無い往復) のときだけ turn スナップショットを併せ持つ
     history      [{life, content, conditions, sansho, polarity, reason}] の追記専用リスト。
                  supersede で置換される直前の旧値を積む (改修4 §5)。reason="superseded" の項は
-                 任意キー `strength` = 置き換える直前の強度を持つ (無い項は「記録なし」と読む)
+                 任意キー `strength` = 置き換える直前の強度を持つ (無い項は「記録なし」と読む)。
+                 値が替わる superseded の項はさらに任意キー `evidences_before` = その時点の evidences の件数
+                 (閾値 §8 の世代の境。無い項は「記録なし」= 全 evidences を読む)
     planted_at   植えられた生 (life) 番号
     last_fired   最後に発芽した生番号 (未発芽なら None)
     fire_count   発芽回数
@@ -204,7 +206,8 @@ def form_in_user_evidence(kind, evidences):
     spec 2026-10-30-absent-response-seeding §8: 発芽閾値 (`_threshold`) と imprint の越境判定 E が共有する
     唯一の述語。決定 = 却下側の印 (DECISION_REJECT_MARKERS)、回避策 = 入口 (USER_CORRECTION_MARKERS) だけを
     見る (対の判定に要る turn_index は evidence に無い)。`source` 欄の無い旧 evidence・空の span は数えない。
-    他の kind は偽。印の照合は `sansho._n` で正規化した span に当てる。
+    他の kind は偽。印の照合は `sansho._n` で正規化した span に当てる。発芽閾値には現行の世代
+    (`current_generation_evidences`) を渡す。
     H8 (spec 2026-11-27-reject-marker-outside-doubt §8 T2): 決定 の却下の印は、span から疑の文を除いた残りに当てる
     (窓なし = span 自身を `_sentence_pieces` で切る。`doubt_judgement` と同じ切り方。recall は ledger を読まない)。
     順: ① 印が無ければ偽 (切らない)、② 疑の字が無ければ真 (切らない)、③ 切って残りに印があれば真。
@@ -230,6 +233,27 @@ def form_in_user_evidence(kind, evidences):
         and holds(e["span"])
         for e in (evidences or [])
     )
+
+
+def current_generation_evidences(seed):
+    """発芽閾値 §8 が読む「現行の世代」の evidences。純関数・何も書かない (spec 2026-11-28-threshold-generation-design §3.2)。
+    history を後ろから見て、`reason == "superseded"` で任意キー `evidences_before` (値が替わる supersede が
+    積んだ時点の evidences の件数) を持つ最初の項の件数より後を返す。キーの無い項は飛ばす。
+    値が int でない・bool・負・件数より大きいときは全 evidences に倒す (前の項は探さない)。
+    項が無ければ全 evidences。evidences が list/tuple でなければ []。種子の欄だけを読み、提案の自称は読まない。"""
+    evidences = seed.get("evidences")
+    if not isinstance(evidences, (list, tuple)):
+        return []
+    history = seed.get("history")
+    if isinstance(history, (list, tuple)):
+        for entry in reversed(history):
+            if not isinstance(entry, dict) or entry.get("reason") != "superseded" or "evidences_before" not in entry:
+                continue
+            n = entry["evidences_before"]
+            if isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= len(evidences):
+                return list(evidences[n:])
+            return list(evidences)
+    return list(evidences)
 
 
 # 所在 の形に使う URL (manas._place_text と共有する唯一の正規表現)。
@@ -2097,10 +2121,11 @@ class AlayaStore:
     # --- 発芽 (種子生現行) ---
     def _threshold(self, seed):
         # §8: 依他起 でも 決定・回避策 の形を user の span が担うなら 1 (下げるだけ。class・sansho は不変)。
+        # 見るのは現行の世代 (最後の値の交代の後) の evidences だけ (spec 2026-11-28-threshold-generation-design)。
         if (
             seed.get("sansho") == "依他起"
             and seed_kind(seed) in ("決定", "回避策")
-            and form_in_user_evidence(seed_kind(seed), seed.get("evidences"))
+            and form_in_user_evidence(seed_kind(seed), current_generation_evidences(seed))
         ):
             return GERMINATION_THRESHOLD_BY_CLASS["圓成實"]
         return GERMINATION_THRESHOLD_BY_CLASS.get(seed.get("sansho"), GERMINATION_THRESHOLD_UNCLASSIFIED)
@@ -2620,6 +2645,7 @@ class AlayaStore:
              依他起は依他起のみ=越境禁止) なら、旧値を history に追記して content/conditions/
              polarity/sansho を置換、evidences 追記。strength は今回の接地した往復の数から数え直し
              (旧い強度は history の項の `strength`)。同じ記 (content・縁の鍵の集合・class が同じ) は変えない。
+             値が替わるときは history の項に `evidences_before` (今回の分を足す前の evidences の件数 = 閾値 §8 の世代の境) も書く。
            - "reinforce" + target_id: 同クラス∧同 kind∧同 project∧superseded でない∧取り下げ中でない なら
              strength += 接地した往復の数・evidences 追記・content 不変 (polarity は見ない=改修5 §5.1)。
            - 条件を満たさない supersede/reinforce と "new": 類似度併合 (同クラス∧同 kind∧同
@@ -3068,7 +3094,10 @@ class AlayaStore:
                 # 強度 (spec 2026-11-28-supersede-strength-design §3.2): 値が替われば今回の接地分から数え直し、
                 # 置き換える直前の強度は history の項に残す。同じ記 (content・縁の鍵の集合・class が同じ) は強度を変えない。
                 same = _same_claim(target, content, grounded, sansho_class)
-                target.setdefault("history", []).append(_hist(target, "superseded", strength=target["strength"]))
+                # 値が替わるときだけ、閾値 §8 の世代の境 (今回の分を足す前の evidences の件数) も残す (spec 2026-11-28-threshold-generation-design §3.2)。
+                hist_extra = {} if same else {"evidences_before": len(target.setdefault("evidences", []))}
+                target.setdefault("history", []).append(
+                    _hist(target, "superseded", strength=target["strength"], **hist_extra))
                 target["content"] = content
                 target["conditions"] = list(grounded)
                 target["polarity"] = polarity

@@ -156,7 +156,7 @@ class TestSupersedeStrength(_TmpCase):
         self.assertEqual(store._threshold(seed), 1)
         self.assertEqual(self._verdict(store, "猫 犬"), (True, None))
 
-    def test_old_generation_form_keeps_threshold_one(self):
+    def test_old_generation_form_does_not_lower_threshold(self):
         t = {"user_text": "猫ではなく犬にする", "assistant_text": "猫ではなく犬にします。"}
         ev = [{"life": 1, "source": "user", "span": "猫ではなく犬にする", "ledger_id": None, "turn": dict(t)},
               {"life": 1, "source": "assistant", "span": "猫ではなく犬にします。", "ledger_id": None, "turn": dict(t)}]
@@ -170,8 +170,9 @@ class TestSupersedeStrength(_TmpCase):
         store.imprint(turn, proposal)
         seed = self._seed1(store)
         self.assertEqual(seed["strength"], 1)
-        self.assertEqual(store._threshold(seed), 1)
-        self.assertEqual(self._verdict(store, "犬 鳥"), (True, None))
+        self.assertEqual(store._threshold(seed), 2)
+        self.assertEqual(self._verdict(store, "犬 鳥"), (False, GERMINATION_REASON_STRENGTH))
+        self.assertEqual(seed["history"][-1]["evidences_before"], 2)
 
     def test_horizontal_supersede_keeps_strength(self):
         store = self.store([_seed(1, CONDS, strength=1, project=None, content="猫が好き"),
