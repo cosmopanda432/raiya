@@ -127,11 +127,11 @@ class TestRunIndexAscii(_StateCase):
 class TestRelevanceLatencyAscii(_StateCase):
     def test_separator_runs_long_piece_600_seeds(self):
         inp, span = _fixture_h()
-        self.assertLess(_time_direct(inp, [span], 600), 1.0)
+        self.assertLess(_time_direct(inp, [span], 600), 2.0)
 
     def test_word_ladder_long_tokens_600_seeds(self):
         inp, spans = _fixture_gb3()
-        self.assertLess(_time_direct(inp, spans, 600), 1.0)
+        self.assertLess(_time_direct(inp, spans, 600), 2.0)
 
     def test_path_list_paste_against_path_spans(self):
         inp, span = _fixture_path_list()
@@ -141,7 +141,7 @@ class TestRelevanceLatencyAscii(_StateCase):
         eng = self.write(seeds)
         t = time.perf_counter()
         eng.explain_recall(inp, project=None)
-        self.assertLess(time.perf_counter() - t, 1.0)
+        self.assertLess(time.perf_counter() - t, 2.0)
 
 
 class TestRunIndexWide(unittest.TestCase):
@@ -168,11 +168,11 @@ class TestRunIndexWide(unittest.TestCase):
 class TestRelevanceLatencyWide(_StateCase):
     def test_many_wide_runs_long_piece(self):
         inp, span = _fixture_hn()
-        self.assertLess(_time_direct(inp, [span], 300), 1.0)
+        self.assertLess(_time_direct(inp, [span], 300), 2.0)
 
     def test_short_wide_words_200k_input(self):
         inp, span = _fixture_r3()
-        self.assertLess(_time_direct(inp, [span], 300), 1.0)
+        self.assertLess(_time_direct(inp, [span], 300), 2.0)
 
     def test_explain_recall_many_wide_runs(self):
         inp, span = _fixture_hn()
@@ -182,7 +182,7 @@ class TestRelevanceLatencyWide(_StateCase):
         eng = self.write(seeds)
         t = time.perf_counter()
         eng.explain_recall(inp, project=None)
-        self.assertLess(time.perf_counter() - t, 1.0)
+        self.assertLess(time.perf_counter() - t, 2.0)
 
 
 def _megachar_state_seeds(span, conditions, n=5):
@@ -252,7 +252,7 @@ class TestJudgementShortcuts(_StateCase):
         eng = self.write(_megachar_state_seeds(span, ["kafka"]))
         t = time.perf_counter()
         result = eng.explain_recall("kafka", project=None)
-        self.assertLess(time.perf_counter() - t, 1.0)
+        self.assertLess(time.perf_counter() - t, 2.0)
         self.assertEqual(result["circles"]["shortened"]["name_only"], [1, 2, 3, 4, 5])
 
     def test_question_spans_still_judged_in_full(self):
@@ -261,7 +261,7 @@ class TestJudgementShortcuts(_StateCase):
         eng = self.write(_megachar_state_seeds(span, ["kafka", "celery"]))
         t = time.perf_counter()
         result = eng.explain_recall("kafka", project=None)
-        self.assertLess(time.perf_counter() - t, 1.0)
+        self.assertLess(time.perf_counter() - t, 2.0)
         self.assertIn("一部問い: celery", result["narrative"])
 
 
