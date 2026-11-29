@@ -615,9 +615,9 @@ def _twin_shadows(seeds):
             # T2 (#6, spec 2026-11-28-partial-replace-approved-design §3.3): H が値を言っていない決定で、E の user の言が
             # H の値の事を 1 つ残す (SPA の述語) なら E は H を隠さない。読むときの派生・何も書かない。
             if hits:
-                groups = _ratified_components(seed)   # H の句切りは H ごとに 1 度だけ (E の数に依らない)
-                if groups is not None:
-                    hits = [e_id for e_id in hits if _first_untouched_component(groups, said_of(e_id)) is None]
+                sg = _spa_groups(seed)   # H の句切りは H ごとに 1 度だけ (E の数に依らない)
+                if sg is not None:
+                    hits = [e_id for e_id in hits if _first_untouched_component(sg[0], said_of(e_id), by_span=sg[1]) is None]
         if hits:
             shadows[id(seed)] = min(hits)
     return shadows
@@ -1347,12 +1347,20 @@ def _untouched_user_sentence(seed, new_conds, touched_text):
 
 
 _VD_DIGIT = re.compile(r"[0-9]")
+# SPA の span の道の値の語 (spec 2026-11-28-spa-entry-by-span-design §3.2): `sansho._n` 後の ASCII 数字の連。数字に挟まれた `.` `,` は連に含める。
+_SPA_VALUE = re.compile(r"(?<![0-9])[0-9]+(?:[.,][0-9]+)*(?![0-9])")
+
+
+def _spa_value_in(value, text):
+    """値の語 `value` が `text` に、前後に数字の無い位置で現れるか (数字の境。部分一致ではない)。"""
+    return re.search(r"(?<![0-9])" + re.escape(value) + r"(?![0-9])", text) is not None
 
 
 def _ratified_components(seed):
     """SPA の (a) 段 (入口の判定・句切り・成分連結)。戻り値は成分 `[[値の和集合, [(原文の綴り, casefold)]]]` (2 つ以上のときだけ) か None。
     窓も新しい言も読まない純関数。`_twin_shadows` は H ごとに 1 度だけ作って覚える (recall の費用)。
-    入口 (どれかが偽なら None): kind 決定 ∧ 依他起 ∧ user の span がある ∧ 値の縁が 2 つ以上 ∧ どの user の span (全文) も値を言っていない。"""
+    入口 (どれかが偽なら None): kind 決定 ∧ 依他起 ∧ user の span がある ∧ 値の縁が 2 つ以上 ∧ どの user の span (全文) も値を言っていない。
+    縁の道。None のときは `_spa_groups` が span の道 (`_ratified_components_by_span`) で補う。"""
     if _seed_kind(seed) != "決定" or seed.get("sansho") != "依他起" or not has_user_span(seed):
         return None
     values = []
@@ -1409,25 +1417,109 @@ def _ratified_components(seed):
     return groups if len(groups) >= 2 else None
 
 
+def _ratified_components_by_span(seed):
+    """SPA の span の道 (spec 2026-11-28-spa-entry-by-span-design §3.2)。縁が値を言わない種子を、承けた案の span の句から数える。
+    戻り値は縁の道と同じ形 `[[値の和集合, [(原文の綴り, casefold)]]]` (2 つ以上のときだけ) か None。何も書かない純関数。
+    値 = `_SPA_VALUE` (ASCII 数字の連) のうち種子の content か縁に現れるもの (content は数を減らす絞りだけ)。
+    句は「、」「,」「・」で切る (桁区切りの `,` は除く)。読む assistant の span は現行の世代だけ。照合は数字の境。
+    入口の user の検査は全世代 (全 user の span が値のどれかを言っていれば None)。提案の自称は読まない。"""
+    if _seed_kind(seed) != "決定" or seed.get("sansho") != "依他起" or not has_user_span(seed):
+        return None
+    texts = []
+    if isinstance(seed.get("content"), str):
+        texts.append(sansho._n(seed["content"]).casefold())
+    for c in seed_conditions(seed):
+        if isinstance(c, str):
+            texts.append(sansho._n(c).casefold())
+    allowed = set(_SPA_VALUE.findall("\n".join(texts)))
+    if len(allowed) < 2:
+        return None
+    groups = []   # [値の和集合, [(原文の綴り, casefold)]]
+    seen = set()
+    for evidence in current_generation_evidences(seed):
+        if not (isinstance(evidence, dict) and evidence.get("source") == "assistant"
+                and isinstance(evidence.get("span"), str) and evidence.get("span")):
+            continue
+        if evidence["span"] in seen:
+            continue
+        seen.add(evidence["span"])
+        if not (set(_SPA_VALUE.findall(sansho._n(evidence["span"]).casefold())) & allowed):
+            continue   # 値を 1 つも言わない span は切らない
+        n, pieces = _sentence_pieces(evidence["span"])
+        for lo, hi, question in pieces:
+            if question:
+                continue
+            parts, start = [], lo
+            for i in range(lo, hi):
+                if n[i] in "、,・" and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
+                    if i > start:
+                        parts.append((start, i))
+                    start = i + 1
+                    while start < hi and n[start].isspace():
+                        start += 1
+            if hi > start:
+                parts.append((start, hi))
+            for a, b in parts:
+                clause = n[a:b].casefold()
+                key = set(_SPA_VALUE.findall(clause)) & allowed
+                if not key:
+                    continue
+                merged = [set(key), [(n[a:b], clause)]]
+                for g in [g for g in groups if g[0] & key]:
+                    merged[0] |= g[0]
+                    merged[1] = g[1] + merged[1]
+                    groups.remove(g)
+                groups.append(merged)
+    if len(groups) < 2:
+        return None
+    values = set().union(*(g[0] for g in groups))
+    for evidence in seed.get("evidences") or []:
+        if _is_user_span_evidence(evidence):
+            said = sansho._n(evidence["span"]).casefold()
+            if any(_spa_value_in(v, said) for v in values):
+                return None
+    return groups
+
+
+def _spa_groups(seed):
+    """SPA の入口の引く順。縁の道が成分を返せば `(成分, False)`、None なら span の道で `(成分, True)`、どちらも None なら None。"""
+    g = _ratified_components(seed)
+    if g is not None:
+        return g, False
+    g = _ratified_components_by_span(seed)
+    if g is not None:
+        return g, True
+    return None
+
+
 def _untouched_ratified_value(seed, touched_text):
     """SPA (#6, spec 2026-11-28-partial-replace-approved-design §3.2)。user が値を言っていない 依他起 の 決定 (承認の対の種子など) の
     部分交代の門。値 = 数字を含む縁 (`_VD_DIGIT`)。旧い種子の assistant の span (全世代) を文・句 (「、」「,」、桁区切りの `,` は除く) に切り、
     値の縁を共有する句の成分が 2 つ以上あり、新しい言 `touched_text` (str か、呼ぶと str を返す関数。成分が 2 つ未満なら呼ばない) が
     名指さない値の成分があれば、その最初の句の `sansho._n` 済みの綴りを返す。無ければ None。純関数・何も書かない。
     入口 (どれかが偽なら None): kind 決定 ∧ 依他起 ∧ user の span がある ∧ 値の縁が 2 つ以上 ∧ どの user の span (全文) も値を言っていない。
-    疑の文は句にしない。提案の自称は読まない。照合は `sansho._n` + casefold の部分一致。"""
-    return _first_untouched_component(_ratified_components(seed), touched_text)
+    疑の文は句にしない。提案の自称は読まない。照合は `sansho._n` + casefold の部分一致。
+    入口は縁の道 (上) を先に引き、None のときだけ span の道 (`_ratified_components_by_span`、数字の境で照合) で補う (spec 2026-11-28-spa-entry-by-span-design)。"""
+    sg = _spa_groups(seed)
+    if sg is None:
+        return None
+    return _first_untouched_component(sg[0], touched_text, by_span=sg[1])
 
 
-def _first_untouched_component(groups, touched_text):
-    """SPA の (b) 段: (a) の成分のうち、`touched_text` が値を名指さない最初の成分の最初の句。groups が None なら None。"""
+def _first_untouched_component(groups, touched_text, by_span=False):
+    """SPA の (b) 段: (a) の成分のうち、`touched_text` が値を名指さない最初の成分の最初の句。groups が None なら None。
+    `by_span` が真 (span の道の成分) なら数字の境で照合し、偽なら部分一致。"""
     if groups is None:
         return None
     if callable(touched_text):
         touched_text = touched_text()
     touched = (touched_text or "").casefold()
     for words, members in groups:
-        if not any(w in touched for w in words):
+        if by_span:
+            named = any(_spa_value_in(w, touched) for w in words)
+        else:
+            named = any(w in touched for w in words)
+        if not named:
             return members[0][0]
     return None
 
