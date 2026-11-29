@@ -58,6 +58,7 @@ imprint_log (熏習の決定を1提案=1行で記帳する追記専用ログ。�
 分離**した (cosmicanalysis/Eight_Consciousness 版の波1〜2は同居していた。新規リポにつき
 移行ロジックは持たない)。`AlayaStore(path, imprint_log_path)` は両方必須。
 """
+import bisect
 import collections
 import copy
 import functools
@@ -1422,6 +1423,10 @@ def _ratified_components_by_span(seed):
     戻り値は縁の道と同じ形 `[[値の和集合, [(原文の綴り, casefold)]]]` (2 つ以上のときだけ) か None。何も書かない純関数。
     値 = `_SPA_VALUE` (ASCII 数字の連) のうち種子の content か縁に現れるもの (content は数を減らす絞りだけ)。
     句は「、」「,」「・」で切る (桁区切りの `,` は除く)。読む assistant の span は現行の世代だけ。照合は数字の境。
+    句の中の「と」は、直前の切り目からその「と」までの片と、その「と」より後ろの残りの両方に値の候補があるときだけ切る
+    (Issue #12 C1、spec 2026-11-29-conjoined-values-design §3.2)。結ぶ語は「と」1 字だけ。値の位置は句ごとに 1 度だけ取り、
+    「と」ごとの判定は位置の比較 (「と」の判定の費用は句の長さに比例。値の異なりの数については従来どおり)。注記の句の綴りは切る前のまま。限界は同 spec §6 L-C1〜L-C6
+    (`30日と60日の間`・`案2と3時`・`30日ごとに60件` は 2 事、2 値を言い直す文が続くと 1 事に戻る、「と」以外の結ぶ語は切らない)。
     入口の user の検査は全世代 (全 user の span が値のどれかを言っていれば None)。提案の自称は読まない。"""
     if _seed_kind(seed) != "決定" or seed.get("sansho") != "依他起" or not has_user_span(seed):
         return None
@@ -1461,15 +1466,37 @@ def _ratified_components_by_span(seed):
                 parts.append((start, hi))
             for a, b in parts:
                 clause = n[a:b].casefold()
-                key = set(_SPA_VALUE.findall(clause)) & allowed
-                if not key:
+                # 値の候補の位置は句ごとに 1 度だけ取る。「と」ごとの判定は位置の比較 (bisect) だけ (§3.2、費用は句の長さに比例)。
+                hits = [(m.start(), m.group()) for m in _SPA_VALUE.finditer(clause) if m.group() in allowed]
+                if not hits:
                     continue
-                merged = [set(key), [(n[a:b], clause)]]
-                for g in [g for g in groups if g[0] & key]:
-                    merged[0] |= g[0]
-                    merged[1] = g[1] + merged[1]
-                    groups.remove(g)
-                groups.append(merged)
+                starts = [h[0] for h in hits]
+                cuts = [0]   # 片の始まり。「と」の後ろ (j + 1) を足していく
+                j = clause.find("と")
+                while j >= 0:
+                    i = bisect.bisect_left(starts, cuts[-1])
+                    if i < len(starts) and starts[i] < j and bisect.bisect_right(starts, j) < len(starts):
+                        cuts.append(j + 1)   # 左の片と右の残りの両方に値があるときだけ切る
+                    j = clause.find("と", j + 1)
+                ends = [c - 1 for c in cuts[1:]] + [len(clause)]   # 片の終わり (切った「と」の位置)
+                local = []   # 句の中で値を共有する片を 1 つの事にまとめる (句ごとに 1 度だけ全体へ足す)
+                for lo_c, end_c in zip(cuts, ends):
+                    lo_i = bisect.bisect_left(starts, lo_c)
+                    hi_i = bisect.bisect_left(starts, end_c)
+                    key = {hits[x][1] for x in range(lo_i, hi_i)}
+                    if not key:
+                        continue
+                    for g in [g for g in local if g & key]:
+                        key |= g
+                        local.remove(g)
+                    local.append(key)
+                for key in local:
+                    merged = [set(key), [(n[a:b], clause)]]
+                    for g in [g for g in groups if g[0] & key]:
+                        merged[0] |= g[0]
+                        merged[1] = g[1] + merged[1]
+                        groups.remove(g)
+                    groups.append(merged)
     if len(groups) < 2:
         return None
     values = set().union(*(g[0] for g in groups))

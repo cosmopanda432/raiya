@@ -208,5 +208,118 @@ class TestSpaEntryBySpanImprint(unittest.TestCase):
         self.assertTrue(r.get("is_new"), r["reason"])
 
 
+# Issue #12 (spec 2026-11-29-conjoined-values-design §3.2 C1 / §5 T1): span の道の句の中の「と」は、左右の両方に値があるときだけ切る。
+# x69 P7W1-2 の逐語 (spec §1.1)。
+P7_REC = ("**案B を推奨します。** 7日だと検査に間に合わないことがあり、90日は保存コストと保持データの量が過大になりやすいため、"
+          "30日保存と60日上限の中間が検査の余裕と管理の負担の釣り合いが最もよいと考えます。")
+P7_C = "検査用ログの保存期間と延長上限は、案B（保存30日・上限60日）を採用。"
+P7_CONDS = ["検査用のログ", "案B", "30日保存"]
+K_CONTENT = "保存30日、上限60日を採用。"
+K_CONDS = ["検査用のログ", "案B"]
+
+
+def _kvals(groups):
+    return None if groups is None else sorted(sorted(g[0]) for g in groups)
+
+
+def _k(span, content=K_CONTENT, conds=K_CONDS):
+    return _sp(conds, content, span, "GO")
+
+
+class TestConjoinedValues(unittest.TestCase):
+    def test_1_x69_p7w1_2_two_matters_and_supersede_becomes_new(self):
+        s = _sp(P7_CONDS, P7_C, P7_REC, "推奨でGO。")
+        groups = alaya._ratified_components_by_span(s)
+        self.assertEqual(_kvals(groups), [["30"], ["60"]])
+        # 注記に出る句の綴りは切る前の句のまま
+        self.assertTrue(groups[0][1][0][0].startswith("30日保存と60日上限の中間が"), groups[0][1][0][0])
+        self.assertTrue(alaya._untouched_ratified_value(s, U45).startswith("30日保存と60日上限の中間が"))
+        store, sid, _ = _plant_raw(self, "p7", "検査用のログの保存期間と延長の上限を決めたい", "3 案あります。" + P7_REC, GO_TAIL,
+                                   "了解です。", P7_REC, P7_C, P7_CONDS, "推奨でGO。")
+        r = _sup2(store, sid, U45_TAIL, "了解", U45, ["検査用のログ", "45日"], "検査用のログの保存期間を45日にする。")
+        self.assertTrue(r.get("is_new"), r["reason"])
+        self.assertIn("部分交代", r["reason"])
+        old = store.get_by_ids([sid])[0]
+        self.assertEqual((old["conditions"], old["strength"], old["history"]), (P7_CONDS, 2, []))
+
+    def test_2_non_value_to_does_not_cut(self):
+        # 1 句に値の候補が 2 つ (30・60) あり、「と」は値でない語だけを結ぶ: C1 では 1 事 = None (句の値ごとに数える C2 なら 2 事)
+        self.assertIsNone(alaya._ratified_components_by_span(_k("保存30日は上限60日より検査の余裕と管理の負担の釣り合いがよいです。")))
+
+    def test_3_kara_is_one_matter(self):
+        s = _k("保存期間を30日から45日に変えます。", content="保存期間30日から45日。")
+        self.assertIsNone(alaya._ratified_components_by_span(s))
+
+    def test_4_toshite_cuts(self):
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_k("保存を30日として上限を60日にします。"))), [["30"], ["60"]])
+
+    def test_5_to_without_value_on_right_does_not_cut(self):
+        # 値の候補が 30 の 1 つしか無いので、構成上どう切っても None。今の動きを固定するだけで、「と」の扱いは決めない。
+        self.assertIsNone(alaya._ratified_components_by_span(_k("保存は30日と決めます。")))
+
+    def test_6_two_to_first_has_no_value_on_left(self):
+        s = _k("検査と30日保存と60日上限を推奨します。")
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(s)), [["30"], ["60"]])
+
+    def test_7_three_values_three_matters(self):
+        s = _k("7日と30日と60日を推奨します。", content="保存7日、30日、60日を採用。")
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(s)), [["30"], ["60"], ["7"]])
+
+    def test_8_question_sentence_is_not_a_clause(self):
+        self.assertIsNone(alaya._ratified_components_by_span(_k("30日保存と60日上限でよいですか？")))
+        s = _k("30日保存は妥当ですか？60日上限と30日保存で、7日は短い。", content="保存7日、30日、60日を採用。")
+        # 疑の文は句にならない: 残りの文は 60 / 30 / 7 を 3 事に切る
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(s)), [["30"], ["60"], ["7"]])
+        s2 = _k("30日保存と60日上限は妥当ですか？7日は短い。", content="保存7日、30日、60日を採用。")
+        self.assertIsNone(alaya._ratified_components_by_span(s2))
+
+    def test_9_regression_pins(self):
+        # x69 P7W1-1 (「・」)・x68 P6W1-1・x64 の案2（30日、延長の上限は60日）・値 1 つの 案2（3時）
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_sp(X67_CONDS, X67_C, X67_REC, "推奨でGO。"))), [["30"], ["60"]])
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_sp(["検査用のログ", "案B"], X68_C, X68_REC, "推奨でGO。"))), [["30"], ["60"]])
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_sp(["検査用のログ"], TWO["content"], TWO["rec"], "GO"))), [["30"], ["60"]])
+        self.assertIsNone(alaya._ratified_components_by_span(_k("**推奨: 案2（3時）**", content="案2（3時）を採用。")))
+        self.assertIsNone(alaya._ratified_components_by_span(_sp(Q4_CONDS, Q4_C, Q4_A1, "推奨でGO")))
+
+    def test_10_twin_shadow_t2_on_p7_seed(self):
+        h = _sp(P7_CONDS, P7_C, P7_REC, "推奨でGO。")
+        self.assertNotIn(id(h), alaya._twin_shadows([h, _e_seed("検査用のログの保存期間を45日にして。")]))
+        both = _e_seed("検査用のログの保存期間を30日、延長の上限を60日にして。")
+        self.assertIn(id(h), alaya._twin_shadows([h, both]))
+
+    def test_11_accepted_limits_are_pinned(self):
+        # K4・K7・K8・K10 は 2 事に数える (L-C1〜L-C3)、K9 は 1 事に戻る (L-C5)。限界として今の動きを固定する。
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_k("保存期間は30日と60日の間で運用します。"))), [["30"], ["60"]])
+        c7 = "案2（3時）を採用。"
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_k("案2と案3を比べると案2がよいです。", content=c7))), [["2"], ["3"]])
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_k("案2と3時の組み合わせを推奨します。", content=c7))), [["2"], ["3"]])
+        self.assertEqual(_kvals(alaya._ratified_components_by_span(_k("30日ごとに60件を消します。"))), [["30"], ["60"]])
+        self.assertIsNone(alaya._ratified_components_by_span(_k("30日保存と60日上限を推奨します。上限60日は30日保存の倍です。")))
+
+    def test_12_worst_case_cost_is_linear(self):
+        import time
+
+        def cost(n):
+            s = _k("30日保存と60日上限と" * n + "を推奨します。")
+            best = None
+            for _ in range(5):
+                t = time.perf_counter()
+                groups = alaya._ratified_components_by_span(s)
+                dt = time.perf_counter() - t
+                best = dt if best is None else min(best, dt)
+            self.assertEqual(_kvals(groups), [["30"], ["60"]])
+            return best
+
+        # 長さ 8 倍: 線形なら約 8 倍、「と」ごとに走査し直す形なら約 65 倍。閾値は両側に余裕のある 22 倍。
+        # 負荷で小さい側だけ邪魔されずに短く済むと比が偏るので、試行全体を最大 3 回まで行い、どれか 1 回が閾値未満なら通す。
+        trials = []
+        for _ in range(3):
+            small, large = cost(500), cost(4000)
+            trials.append((small, large, large / small))
+            if large < small * 22.0:
+                return
+        self.fail("3 回とも比が 22 倍以上: 各回 (small, large, 比) = %r" % (trials,))
+
+
 if __name__ == "__main__":
     unittest.main()
