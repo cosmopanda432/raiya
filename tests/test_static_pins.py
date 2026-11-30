@@ -6,9 +6,11 @@
   `AlayaStore.imprint` の dict リテラル (新規植え付け)。代入・`del`・`pop`・`setdefault`・`update`・`dict(strength=)`・`setattr` を見る。
 """
 import ast
+import functools
 import os
 import sys
 import unittest
+from collections import Counter
 
 BASE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, BASE)
@@ -189,6 +191,1166 @@ class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
         )
         forms = sorted(form for _, form, _ in self._strength_writes(ast.parse(src)))
         self.assertEqual(forms, ["AugAssign:Sub", "Call:dict", "Call:pop", "Call:setdefault", "Delete"])
+
+
+# ---------------------------------------------------------------------------
+# E1 残りの静的な固定 (formal-verification-e1 §1 の 1c・3e・4a・4b・4d・4e・5d・6a・6d・8a・10a)。
+# 4c・4f は手当てが raiya/ のコードの変更 (flush で書いてよい欄を照合する構造・派生へ deep copy) なので、ここでは固定しない。
+# 9a (tests の rmtree の引数の出所) は判定できない呼び出しが残るため、ここには入れていない。
+#
+# 型は 2c と同じ: (ファイル, 囲む関数, 形 [, 受け手]) -> 件数 の辞書を等号で固定する。新しい呼び出し・書き込み・import が
+# 1 つ増えても減っても落ちる。落ちたら、その場所が不変条件に沿うかを人が読んで、辞書を更新する。
+# 「関数名で数える」固定は、別名 (`f = self.ledger.append`) を迂回路にできる。それを塞ぐため、受け手の属性 (`ledger`・`_backend`
+# など) が「受け手でなく単独で」出る場所も数える。
+# ---------------------------------------------------------------------------
+_MUTATORS = frozenset(("append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "sort", "reverse",
+                       "popitem", "add", "discard", "__setitem__", "__delitem__"))
+
+
+@functools.lru_cache(maxsize=None)
+def _tree(rel):
+    return _parse(rel)
+
+
+def _parent_map(tree):
+    out = {}
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            out[c] = n
+    return out
+
+
+def _call_census_in(rel, tree, name):
+    """`<受け手>.name(...)` と `name(...)` の呼び出しを (ファイル, 囲む関数, 受け手の字面) で数える (名前の呼び出しは受け手 "")。"""
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute) and f.attr == name:
+                out[(rel, scope, ast.unparse(f.value))] += 1
+            elif isinstance(f, ast.Name) and f.id == name:
+                out[(rel, scope, "")] += 1
+    return out
+
+
+def _call_census(name):
+    out = Counter()
+    for rel in _py_files():
+        out.update(_call_census_in(rel, _tree(rel), name))
+    return dict(out)
+
+
+def _writes_in(tree, match):
+    """match(node) が真のノードのうち、書かれているもの (Store/Del の文脈、または変更の method の受け手) を
+    (囲む関数, 形) で数える。"""
+    parents = _parent_map(tree)
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if not match(node):
+            continue
+        p = parents.get(node)
+        ctx = getattr(node, "ctx", None)
+        if isinstance(ctx, ast.Store):
+            form = "Store"
+        elif isinstance(ctx, ast.Del):
+            form = "Del"
+        elif (isinstance(p, ast.Attribute) and p.value is node and p.attr in _MUTATORS
+              and isinstance(parents.get(p), ast.Call) and parents[p].func is p):
+            form = "Call:" + p.attr
+        elif isinstance(p, ast.Subscript) and p.value is node and isinstance(p.ctx, (ast.Store, ast.Del)):
+            form = "Subscript" + type(p.ctx).__name__  # `x.meta["k"] = v` / `del x.meta["k"]`
+        else:
+            continue
+        out[(scope, form)] += 1
+    return out
+
+
+def _writes_census(match, files=None):
+    out = Counter()
+    for rel in (files or _py_files()):
+        for (scope, form), n in _writes_in(_tree(rel), match).items():
+            out[(rel, scope, form)] += n
+    return dict(out)
+
+
+def _is_key(key):
+    return lambda n: isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and n.slice.value == key
+
+
+def _is_attr(name):
+    return lambda n: isinstance(n, ast.Attribute) and n.attr == name
+
+
+def _bare_attr_census(tree_rel, name):
+    """属性 `.name` が「別の属性・呼び出しの受け手でなく」単独で現れる場所 (別名への代入・リストへの格納・引数渡し)。"""
+    out = Counter()
+    tree = _tree(tree_rel)
+    parents = _parent_map(tree)
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Attribute) and node.attr == name:
+            p = parents.get(node)
+            if not (isinstance(p, ast.Attribute) and p.value is node):
+                out[(tree_rel, scope, type(node.ctx).__name__)] += 1
+    return out
+
+
+def _key_writes(tree, key):
+    """辞書の欄 `key` を書く式を (囲む関数, 形, 値の字面) で数える。値の字面まで固定するのは、同じ場所で右辺だけが
+    別のもの (提案の自称など) に替わる違反を捉えるため。"""
+    out = Counter()
+
+    def add(scope, form, value):
+        out[(scope, form, ast.unparse(value) if value is not None else "")] += 1
+
+    def is_key_target(t):
+        return ((isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == key)
+                or (isinstance(t, ast.Attribute) and t.attr == key))
+
+    def targets(t):
+        stack = [t]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, (ast.Tuple, ast.List)):
+                stack.extend(x.elts)
+            elif isinstance(x, ast.Starred):
+                stack.append(x.value)
+            else:
+                yield x
+
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == key:
+                    add(scope, "Dict", v)
+        elif isinstance(node, ast.Assign):
+            for t0 in node.targets:
+                for t in targets(t0):
+                    if is_key_target(t):
+                        add(scope, "Assign", node.value if t is t0 else None)
+        elif isinstance(node, ast.AugAssign):
+            if is_key_target(node.target):
+                add(scope, "AugAssign:" + type(node.op).__name__, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            if is_key_target(node.target):
+                add(scope, "AnnAssign", node.value)
+        elif isinstance(node, (ast.For, ast.comprehension, ast.NamedExpr)):
+            for t in targets(node.target):
+                if is_key_target(t):
+                    add(scope, type(node).__name__, None)
+        elif isinstance(node, ast.Delete):
+            for t0 in node.targets:
+                for t in targets(t0):
+                    if is_key_target(t):
+                        add(scope, "Del", None)
+        elif isinstance(node, ast.Call):
+            f = node.func
+            first = node.args[0] if node.args else None
+            second = node.args[1] if len(node.args) > 1 else None
+            has_first = isinstance(first, ast.Constant) and first.value == key
+            if isinstance(f, ast.Attribute):
+                if f.attr == "setdefault" and has_first:
+                    add(scope, "Call:setdefault", second)
+                elif f.attr in ("pop", "__setitem__", "__delitem__") and has_first:
+                    add(scope, "Call:" + f.attr, second)
+                elif f.attr == "update":
+                    for k in node.keywords:
+                        if k.arg == key:
+                            add(scope, "Call:update", k.value)
+            elif isinstance(f, ast.Name):
+                if f.id == "dict":
+                    for k in node.keywords:
+                        if k.arg == key:
+                            add(scope, "Call:dict", k.value)
+                elif f.id == "setattr" and isinstance(second, ast.Constant) and second.value == key:
+                    add(scope, "Call:setattr", node.args[2] if len(node.args) > 2 else None)
+    return out
+
+
+def _key_writes_census(key):
+    out = Counter()
+    for rel in _py_files():
+        for (scope, form, value), n in _key_writes(_tree(rel), key).items():
+            out[(rel, scope, form, value)] += n
+    return dict(out)
+
+
+def _import_names(node):
+    """Import / ImportFrom が名指すモジュール・名前を、末尾の部品も含めて返す (`from . import backend` なら backend)。"""
+    names = []
+    if isinstance(node, ast.Import):
+        for a in node.names:
+            names.append(a.name)
+    elif isinstance(node, ast.ImportFrom):
+        if node.module:
+            names.append(node.module)
+        for a in node.names:
+            names.append(a.name)
+    return names
+
+
+def _imports_named(tree, last):
+    """末尾の部品が `last` のモジュール・名前を import する文を (囲む関数) で数える (関数の中の遅延 import も)。"""
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(n.split(".")[-1] == last for n in _import_names(node)):
+                out[scope] += 1
+    return out
+
+
+# --- 1c: sansho 欄の値はゲートの出力からだけ来る -------------------------------------------------
+class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
+    # `"sansho"` 欄を書く式 (辞書のリテラル・代入・setdefault など) を (ファイル, 囲む関数, 形, 右辺の字面) で数える。
+    # 種子・隔離行・結果に書く右辺は `sansho_class` (= ゲートの出力)・`decision["sansho"]`・定数 "遍計所執" だけ。
+    # 他の辞書リテラルは、種子の欄を読んで写す表示用 (`seed.get('sansho')`) で、種子を書かない。
+    # 右辺の字面まで固定するのは、同じ場所で `proposal.get("sansho")` (提案の自称) に替わる違反を捉えるため。
+    EXPECTED = {
+        ("alaya.py", "AlayaStore.imprint", "Assign", "decision['sansho']"): 1,
+        ("alaya.py", "AlayaStore.imprint", "Assign", "sansho_class"): 2,
+        ("alaya.py", "AlayaStore.imprint", "Dict", "'遍計所執'"): 1,
+        ("alaya.py", "AlayaStore.imprint", "Dict", "sansho_class"): 1,
+        ("alaya.py", "AlayaStore.imprint._twin_match", "Assign", "sansho_class"): 1,
+        ("alaya.py", "_history_entry", "Dict", "seed.get('sansho')"): 1,
+        ("engine.py", "MemoryEngine.compact._op", "Dict", "seed.get('sansho')"): 1,
+        ("engine.py", "MemoryEngine.replace_seed._op", "Dict",
+         "result['sansho'] if 'sansho' in result else result['decision']"): 1,
+        ("engine.py", "_seed_summary", "Dict", "seed.get('sansho')"): 1,
+        ("hooks/raiya_hook.py", "_do_recall.brief", "Dict", "seed.get('sansho')"): 1,
+        ("sansho.py", "evaluate_proposal", "Dict", "'遍計所執'"): 1,
+        ("sansho.py", "evaluate_proposal", "Dict", "cls"): 1,
+        ("sansho.py", "evaluate_proposal", "Dict", "sansho_class"): 2,
+    }
+
+    def test_sansho_write_sites_and_their_right_hand_sides_are_exactly_these(self):
+        self.assertEqual(_key_writes_census("sansho"), self.EXPECTED)
+
+    EXPECTED_MERGES = {
+        ('alaya.py', 'AlayaStore._circle_verdicts', "dict(copy.deepcopy(groups[gi]), representative=seed.get('id'))"): 1,
+        ('alaya.py', 'AlayaStore._kind_limits', 'dict(INDEX_KIND_LIMITS)'): 1,
+        ('alaya.py', 'AlayaStore.imprint', 'dict(decision)'): 1,
+        ('alaya.py', 'AlayaStore.imprint', 'dict(decision, spans=repointed)'): 2,
+        ('alaya.py', 'AlayaStore.imprint', 'dict(proposal)'): 1,
+        ('alaya.py', 'AlayaStore.imprint', 'dict(r, turn_index=first)'): 1,
+        ('alaya.py', 'AlayaStore.imprint', 'dict(repointed[pos], turn_index=row)'): 1,
+        ('alaya.py', 'AlayaStore.imprint', 'injected_ids.update(injected_by_turn[i])'): 1,
+        ('alaya.py', '_history_entry', 'entry.update(extra)'): 1,
+        ('alaya.py', '_index_relevance', 'hit.update([r for r in index.plain if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
+        ('alaya.py', '_index_relevance', 'hit.update([r for r in index.sep if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
+        ('alaya.py', '_index_relevance', 'hit.update([r for r in index.wide if r not in hit and r in piece])'): 1,
+        ('alaya.py', 'plant_precheck', 'dict(spans[pair[0]], turn_index=pair[1])'): 1,
+        ('engine.py', 'MemoryEngine.explain_recall._op', "dict(_seed_summary(e['seed']), reason=INDEX_REASON_BUDGET)"): 1,
+        ('engine.py', 'MemoryEngine.explain_recall._op', 'dict(_seed_summary(s), matched_conditions=list(m))'): 1,
+        ('engine.py', 'MemoryEngine.explain_recall._op', 'dict(_seed_summary(s), reason=r)'): 1,
+        ('engine.py', 'MemoryEngine.explain_recall._op', 'dict(_seed_summary(s), reason=r, matched_conditions=list(m))'): 1,
+        ('engine.py', 'MemoryEngine.introspect_material._op', "germinated_ids.update(e.get('seed_ids', []))"): 1,
+        ('engine.py', '_circles', "dict(composed['cut'])"): 1,
+    }
+
+    def test_no_dict_unpacking_and_the_non_literal_merges_are_exactly_these(self):
+        # `{"sansho": sansho_class, **proposal}` や `dict(proposal)` / `x.update(proposal)` は、固定した右辺の後から欄を上書きできる。
+        # alaya.py・engine.py の Dict の `**` 展開は 0 件、引数がリテラルでない `dict(...)`・`.update(...)` は下の表の分だけ。
+        unpack, merges = [], Counter()
+        for rel in ("alaya.py", "engine.py"):
+            for node, scope in _walk_scoped(_tree(rel)):
+                if isinstance(node, ast.Dict):
+                    unpack.extend((rel, scope, ast.unparse(v)) for k, v in zip(node.keys, node.values) if k is None)
+                elif isinstance(node, ast.Call):
+                    f = node.func
+                    name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+                    if name in ("dict", "update") and any(not isinstance(a, ast.Dict) for a in node.args):
+                        merges[(rel, scope, ast.unparse(node))] += 1
+        self.assertEqual(unpack, [])
+        self.assertEqual(dict(merges), self.EXPECTED_MERGES)
+
+    def test_merge_detector_sees_unpacking(self):
+        tree = ast.parse("def f(p, c):\n    return {'sansho': c, **p}\n")
+        self.assertEqual([(s_, ast.unparse(v)) for n, s_ in _walk_scoped(tree) if isinstance(n, ast.Dict)
+                          for k, v in zip(n.keys, n.values) if k is None], [("f", "p")])
+
+    def test_imprints_sansho_class_is_the_gates_decision_and_nothing_else(self):
+        # imprint の `sansho_class` は 1 回だけ `decision["decision"]` から代入され、`decision` はゲート
+        # (`sansho.evaluate_proposal`) の出力か、その spans だけを付け替えた写しだけ。
+        tree = _tree("alaya.py")
+        found = Counter()
+        for node, scope in _walk_scoped(tree):
+            if scope.split(".")[:2] != ["AlayaStore", "imprint"]:
+                continue
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id in ("sansho_class", "decision"):
+                        found[(scope, t.id, ast.unparse(node.value))] += 1
+                    elif isinstance(t, (ast.Tuple, ast.List)) and any(
+                            isinstance(e, ast.Name) and e.id in ("sansho_class", "decision") for e in ast.walk(t)):
+                        found[(scope, "destructure", ast.unparse(node.value))] += 1
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.NamedExpr)):
+                tgt = node.target
+                if any(isinstance(e, ast.Name) and e.id in ("sansho_class", "decision") for e in ast.walk(tgt)):
+                    found[(scope, type(node).__name__, "")] += 1
+        self.assertEqual(dict(found), {
+            ("AlayaStore.imprint", "decision", "sansho.evaluate_proposal(proposal, window)"): 1,
+            ("AlayaStore.imprint", "decision", "sansho.evaluate_proposal(narrowed, window)"): 1,
+            ("AlayaStore.imprint", "decision", "dict(decision, spans=repointed)"): 2,
+            ("AlayaStore.imprint", "sansho_class", "decision['decision']"): 1,
+        })
+
+    def test_detector_sees_a_self_reported_right_hand_side(self):
+        src = (
+            "def f(seed, proposal, sansho_class):\n"
+            "    seed['sansho'] = proposal.get('sansho')\n"
+            "    seed.setdefault('sansho', sansho_class)\n"
+            "    seed.update(sansho=sansho_class)\n"
+        )
+        self.assertEqual(sorted(_key_writes(ast.parse(src), "sansho")), [
+            ("f", "Assign", "proposal.get('sansho')"),
+            ("f", "Call:setdefault", "sansho_class"),
+            ("f", "Call:update", "sansho_class"),
+        ])
+
+
+# --- 3e: recall の経路は台帳を読まず、subprocess も git も使わない --------------------------------
+_SPAWN_ROOTS = frozenset(("subprocess", "multiprocessing", "pty", "popen2", "commands", "importlib", "imp"))
+_SPAWN_OS = frozenset(("system", "popen", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+                       "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+                       "posix_spawn", "posix_spawnp", "fork", "forkpty", "startfile"))
+
+
+def _spawn_hits(tree):
+    """プロセスを起こす・実行時に import する形を (形, 名前) で返す (import・os.<名>・`__import__`・名前の参照)。"""
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for n in _import_names(node):
+                if n.split(".")[0] in _SPAWN_ROOTS:
+                    out.append(("import", n))
+            if isinstance(node, ast.ImportFrom) and node.module == "os":
+                out.extend(("from os import", a.name) for a in node.names if a.name in _SPAWN_OS)
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr in _SPAWN_OS:
+                out.append(("os.", node.attr))
+            if isinstance(node.value, ast.Name) and node.value.id in _SPAWN_ROOTS:
+                out.append(("attr of", node.value.id))
+        elif isinstance(node, ast.Name) and node.id == "__import__":
+            out.append(("name", node.id))
+    return out
+
+
+class TestRecallPathDoesNotReachTheLedgerOrSpawnProcesses(unittest.TestCase):
+    RECALL_PATH_VERBS = ("MemoryEngine.recall", "MemoryEngine.begin_life_for_session", "MemoryEngine.begin_new_life")
+    LEDGER_REACH = ("ledger", "_backend", "_ledger_bodies", "_row_reader")
+
+    def test_recall_path_verbs_open_sections_without_the_ledger_and_never_name_it(self):
+        tree = _tree("engine.py")
+        calls, names = Counter(), []
+        for node, scope in _walk_scoped(tree):
+            if ".".join(scope.split(".")[:2]) not in self.RECALL_PATH_VERBS:
+                continue
+            if isinstance(node, ast.Attribute) and node.attr in self.LEDGER_REACH:
+                names.append((scope, node.lineno, node.attr))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("_locked", "_read_locked"):
+                kws = tuple(k.arg for k in node.keywords)
+                calls[(".".join(scope.split(".")[:2]), node.func.attr, len(node.args), kws)] += 1
+        self.assertEqual(names, [])
+        # どの区間も `with_ledger` を渡さない (既定 False = 台帳をロードも flush もしない)。
+        self.assertEqual(dict(calls), {
+            ("MemoryEngine.recall", "_locked", 1, ()): 1,
+            ("MemoryEngine.begin_life_for_session", "_read_locked", 1, ()): 1,
+            ("MemoryEngine.begin_life_for_session", "_locked", 1, ()): 1,
+            ("MemoryEngine.begin_new_life", "_locked", 1, ()): 1,
+        })
+
+    def test_sections_default_to_no_ledger(self):
+        defaults = {}
+        for node in ast.walk(_tree("engine.py")):
+            if isinstance(node, ast.FunctionDef) and node.name in ("_locked", "_read_locked"):
+                a = node.args
+                names = [x.arg for x in a.args]
+                defaults[node.name] = {n: ast.unparse(d) for n, d in zip(names[len(names) - len(a.defaults):], a.defaults)}
+        self.assertEqual(defaults, {"_locked": {"with_ledger": "False"}, "_read_locked": {"with_ledger": "False"}})
+
+    def test_stores_reach_the_backend_only_through_reload_and_commit(self):
+        # alaya・manas・ledger が `_backend` を触る場所: 代入 (束縛) は __init__、読むのは reload と commit だけで、
+        # 呼ぶのは reload_store / commit_store だけ。台帳の行の読み手 (`_ledger_bodies`) は storage だけが結ぶ。
+        bare, via = Counter(), Counter()
+        for rel in ("alaya.py", "manas.py", "ledger.py"):
+            bare.update(_bare_attr_census(rel, "_backend"))
+            for node, scope in _walk_scoped(_tree(rel)):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and node.value.attr == "_backend":
+                    via[(rel, scope, node.attr)] += 1
+        expected_bare = {}
+        expected_via = {}
+        for rel, cls, store_name in (("alaya.py", "AlayaStore", "alaya"), ("manas.py", "ManasStore", "manas"),
+                                     ("ledger.py", "LedgerStore", "ledger")):
+            expected_bare[(rel, cls + ".__init__", "Store")] = 1
+            expected_bare[(rel, cls + ".reload", "Load")] = 1
+            expected_bare[(rel, cls + ".commit", "Load")] = 1
+            expected_via[(rel, cls + ".reload", "reload_store")] = 1
+            expected_via[(rel, cls + ".commit", "commit_store")] = 1
+        self.assertEqual(dict(bare), expected_bare)
+        self.assertEqual(dict(via), expected_via)
+        readers = Counter()
+        for rel in _py_files():
+            for node, scope in _walk_scoped(_tree(rel)):
+                if isinstance(node, ast.Attribute) and node.attr in ("_ledger_bodies", "_row_reader"):
+                    readers[(rel, scope, node.attr, type(node.ctx).__name__)] += 1
+        self.assertEqual(dict(readers), {
+            ("ledger.py", "LedgerStore.__init__", "_row_reader", "Store"): 1,
+            ("ledger.py", "LedgerStore._read_body_texts", "_row_reader", "Load"): 2,
+            ("storage.py", "SqliteBackend.open_stores", "_row_reader", "Store"): 1,
+            ("storage.py", "SqliteBackend.open_stores", "_ledger_bodies", "Load"): 1,
+        })
+
+    def test_no_module_but_backend_spawns_a_process_or_imports_dynamically(self):
+        hits = {rel: _spawn_hits(_tree(rel)) for rel in _py_files() if rel != "backend.py"}
+        self.assertEqual({k: v for k, v in hits.items() if v}, {})
+        self.assertTrue(_spawn_hits(_tree("backend.py")), "backend.py に subprocess が無い: 検出器が空振りしている")
+
+    def test_os_and_sys_are_never_aliased(self):
+        # 検出は名前 `os` / `sys` の受け手を見るので、`import os as _o` で迂回できる。別名の import と、受け手でなく単独の `os`/`sys` を禁じる。
+        found = []
+        for rel in _py_files():
+            tree = _tree(rel)
+            parents = _parent_map(tree)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    mod = node.module if isinstance(node, ast.ImportFrom) else None
+                    for a in node.names:
+                        if a.asname and (a.name.split(".")[0] in ("os", "sys", "subprocess") or mod in ("os", "sys")):
+                            found.append((rel, node.lineno, "alias"))
+                elif isinstance(node, ast.Name) and node.id in ("os", "sys"):
+                    p = parents[node]
+                    getattr_ok = (isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "getattr"
+                                  and p.args[0] is node and len(p.args) > 1 and isinstance(p.args[1], ast.Constant)
+                                  and p.args[1].value not in _SPAWN_OS)  # debuglog の `getattr(os, "O_CLOEXEC", 0)` だけ許す
+                    if not (isinstance(p, ast.Attribute) and p.value is node) and not getattr_ok:
+                        found.append((rel, node.lineno, "bare " + node.id))
+        self.assertEqual(found, [])
+
+    def test_spawn_detector_sees_each_form(self):
+        src = ("import subprocess\nfrom os import system\nimport os\nos.popen('x')\n__import__('subprocess')\n"
+               "from multiprocessing import Pool\n")
+        self.assertEqual(sorted(_spawn_hits(ast.parse(src))), [
+            ("from os import", "system"), ("import", "multiprocessing"), ("import", "subprocess"),
+            ("name", "__import__"), ("os.", "popen"),
+        ])
+
+
+# --- 4a・4b: 台帳の行を足すのは record_turn、カーソルを進めるのは consolidate ----------------------
+META_WRITES = {
+    ("ledger.py", "LedgerStore.__init__", "Store"): 1,
+    ("ledger.py", "LedgerStore.append", "SubscriptStore"): 1,
+    ("ledger.py", "LedgerStore.mark_consolidated", "SubscriptStore"): 1,
+    ("storage.py", "load_ledger", "Store"): 1,
+}
+
+
+class TestLedgerWritersAreFixed(unittest.TestCase):
+    def test_ledger_rows_are_appended_only_by_record_turn(self):
+        # 受け手が `ledger` の `.append(` は record_turn の op の 1 か所だけ。
+        calls = {k: v for k, v in _call_census("append").items() if k[2] == "ledger" or k[2].endswith(".ledger")}
+        self.assertEqual(calls, {("engine.py", "MemoryEngine.record_turn._op", "self.ledger"): 1})
+        # LedgerStore の中から `self.append(...)` で自分に積む形 (例: mark_consolidated から行を足す) も無い。
+        self_appends = {k: v for k, v in _call_census("append").items() if k[0] == "ledger.py" and k[2] == "self"}
+        self.assertEqual(self_appends, {})
+        # 台帳の追記バッファ `_pending_rows` を書く場所 (積むのは LedgerStore.append、空にするのは storage の load と flush)。
+        self.assertEqual(_writes_census(_is_attr("_pending_rows")), {
+            ("ledger.py", "LedgerStore.__init__", "Store"): 1,
+            ("ledger.py", "LedgerStore.append", "Call:append"): 1,
+            ("storage.py", "flush_ledger", "Store"): 1,
+            ("storage.py", "load_ledger", "Store"): 1,
+        })
+
+    def test_the_ledger_store_is_reached_only_as_self_ledger_and_never_aliased_in_engine(self):
+        # `.ledger` の受け手は常に `self` (alaya や manas から `_backend.ledger` へ届く形は無い)。
+        non_self = []
+        bare = Counter()
+        for rel in _py_files():
+            for node in ast.walk(_tree(rel)):
+                if isinstance(node, ast.Attribute) and node.attr == "ledger":
+                    if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
+                        non_self.append((rel, node.lineno, ast.unparse(node)))
+            bare.update(_bare_attr_census(rel, "ledger"))
+        self.assertEqual(non_self, [])
+        # 受け手でなく単独に現れる場所 (束縛・格納): ここが増えると別名ができている。
+        self.assertEqual(dict(bare), {
+            ("engine.py", "MemoryEngine.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend.open_stores", "Load"): 2,
+            ("storage.py", "SqliteBackend.open_stores", "Store"): 1,
+            ("storage.py", "SqliteBackend.section", "Load"): 1,
+        })
+
+    def test_the_consolidation_cursor_moves_only_in_consolidate(self):
+        self.assertEqual(_call_census("mark_consolidated"), {("engine.py", "MemoryEngine.consolidate._write", "self.ledger"): 1})
+        # カーソルの値を書く式: 台帳の meta の置き場 (`meta` 属性への代入) と欄の書き込み。
+        self.assertEqual(_writes_census(_is_attr("meta")), META_WRITES)
+        # 欄の書き込みはファイルで絞らない (engine.py などの `x.ledger.meta["consolidated_upto"] = 0` も数える)。
+        # engine.py の 2 件は、カーソルの値を表示用の辞書に写すだけ。
+        self.assertEqual(_key_writes_census("consolidated_upto"), {
+            ("engine.py", "MemoryEngine.audit._op", "Dict", "self.ledger.consolidated_upto()"): 1,
+            ("engine.py", "MemoryEngine.seed_provenance._op", "Dict", "upto"): 1,
+            ("ledger.py", "LedgerStore.mark_consolidated", "Assign", "upto_id"): 1,
+            ("ledger.py", "_default_meta", "Dict", "0"): 1,
+            ("storage.py", "load_ledger", "Dict", "upto"): 1,
+        })
+
+
+# --- 4d・4e: imprint_log・隔離は imprint 系、manas_log・内観は recall と record_introspection ----------
+class TestImprintLogAndManasWritersAreFixed(unittest.TestCase):
+    def test_imprint_log_and_quarantine_are_written_only_inside_alaya_imprint(self):
+        # AGENTS.md の不変条件 4 のとおり、`alaya.imprint` を呼ぶ動詞は imprint・consolidate・replace_seed (raiya-correct) の 3 つ。
+        self.assertEqual(_call_census("append_imprint_log"), {("alaya.py", "AlayaStore.imprint", "self"): 1})
+        self.assertEqual(_call_census("_append_quarantine"), {("alaya.py", "AlayaStore.imprint", "self"): 1})
+        self.assertEqual(_call_census("imprint"), {
+            ("cli.py", "Agent.imprint_from_turn", "self.engine"): 1,
+            ("engine.py", "MemoryEngine.consolidate._write", "self.alaya"): 1,
+            ("engine.py", "MemoryEngine.imprint._op", "self.alaya"): 1,
+            ("engine.py", "MemoryEngine.replace_seed._op", "self.alaya"): 1,
+            ("mcp_server.py", "_handle_tool_call", "engine"): 1,
+        })
+        self.assertEqual(_writes_census(_is_key("quarantine")), {
+            ("alaya.py", "AlayaStore._append_quarantine", "Call:append"): 1,
+            ("alaya.py", "AlayaStore._append_quarantine", "Store"): 1,
+        })
+
+    def test_imprint_log_buffer_is_written_only_by_append_imprint_log(self):
+        # imprint_log の積む先 `_imprint_log_pending` は `append_imprint_log` を通らずに書けるので、積む先も固定する。
+        self.assertEqual(_writes_census(_is_attr("_imprint_log_pending")), {
+            ("alaya.py", "AlayaStore.__init__", "Store"): 1,
+            ("alaya.py", "AlayaStore.append_imprint_log", "Call:append"): 1,
+            ("storage.py", "flush_alaya", "Store"): 1,
+            ("storage.py", "load_alaya", "Store"): 1,
+        })
+
+    def test_manas_log_introspections_and_ego_weight_are_written_only_by_recall_and_record_introspection(self):
+        self.assertEqual(_call_census("inject_composed"), {
+            ("engine.py", "MemoryEngine.recall._op", "self.manas"): 1,
+            ("manas.py", "ManasStore.inject", "self"): 1,
+        })
+        # `recall` を呼ぶ形 (他の動詞が `self.recall(...)` で注入ログを書く) は、入口の 4 か所だけ。
+        self.assertEqual(_call_census("recall"), {
+            ("cli.py", "Agent.cmd_converse", "self.engine"): 1,
+            ("hooks/claude_code.py", "_cmd_recall", "engine"): 1,
+            ("hooks/raiya_hook.py", "_do_recall", "engine"): 1,
+            ("mcp_server.py", "_handle_tool_call", "engine"): 1,
+        })
+        self.assertEqual(_call_census("inject"), {})  # ManasStore.inject の呼び手は raiya/ に無い
+        self.assertEqual(_call_census("reduce_ego_weight"), {("engine.py", "MemoryEngine.record_introspection._op", "self.manas"): 1})
+        self.assertEqual(_call_census("record_introspection"), {
+            ("cli.py", "Agent.cmd_introspect", "self.engine"): 1,
+            ("engine.py", "MemoryEngine.record_introspection._op", "self.manas"): 1,
+            ("mcp_server.py", "_handle_tool_call", "engine"): 1,
+        })
+        self.assertEqual(_call_census("_append_log"), {("manas.py", "ManasStore.inject_composed", "self"): 1})
+        self.assertEqual(_call_census("_append_introspection"), {("manas.py", "ManasStore.record_introspection", "self"): 1})
+        # 欄そのものを書く式 (state の log / introspections / ego_weight)。
+        self.assertEqual(_writes_census(_is_key("ego_weight")), {("manas.py", "ManasStore.reduce_ego_weight", "Store"): 1})
+        self.assertEqual(_writes_census(_is_key("log")), {
+            ("manas.py", "ManasStore._append_log", "Call:append"): 1,
+            ("manas.py", "ManasStore._append_log", "Store"): 1,
+        })
+        self.assertEqual(_writes_census(_is_key("introspections")),
+                         {("manas.py", "ManasStore._append_introspection", "Call:append"): 1})
+
+    def test_writes_detector_sees_calls_on_the_container_and_stores(self):
+        src = "def f(s, e):\n    s['q'].append(e)\n    s['q'] = []\n    del s['q']\n    x = s['q']\n"
+        self.assertEqual(sorted(_writes_in(ast.parse(src), _is_key("q")).items()),
+                         [(("f", "Call:append"), 1), (("f", "Del"), 1), (("f", "Store"), 1)])
+
+
+# --- 5d: backend を読み込み LLM を呼ぶのは propose と consolidate (と CLI・失敗経路の例外型) だけ ------
+class TestLlmCallersAreFixed(unittest.TestCase):
+    def test_backend_is_imported_only_at_these_places(self):
+        found = {}
+        for rel in _py_files():
+            c = _imports_named(_tree(rel), "backend")
+            if c:
+                found[rel] = dict(c)
+        # engine は関数の中の遅延 import 2 つ (propose・consolidate)。hooks/core.py は失敗経路で例外型を取るだけ。
+        # cli.py は最上位 (CLI だけ。モジュール表の「outside the engine, cli.py calls backend.call_llm directly」)。
+        self.assertEqual(found, {
+            "cli.py": {"": 1},
+            "engine.py": {"MemoryEngine.propose": 1, "MemoryEngine.consolidate": 1},
+            "hooks/core.py": {"_exc_summary": 1},
+        })
+
+    def test_call_llm_is_named_only_where_an_llm_call_is_allowed(self):
+        found = Counter()
+        for rel in _py_files():
+            for node, scope in _walk_scoped(_tree(rel)):
+                if (isinstance(node, ast.Attribute) and node.attr == "call_llm") or (
+                        isinstance(node, ast.Name) and node.id == "call_llm"):
+                    found[(rel, scope)] += 1
+        self.assertEqual(dict(found), {
+            ("cli.py", "Agent.cmd_introspect"): 1,
+            ("cli.py", "Agent.cmd_converse"): 1,
+            ("engine.py", "MemoryEngine.propose"): 1,
+            ("engine.py", "MemoryEngine.consolidate"): 1,
+        })
+        # engine.py の中で名前 `backend` を使うのも、その 2 つの動詞だけ。
+        used = Counter()
+        for node, scope in _walk_scoped(_tree("engine.py")):
+            if isinstance(node, ast.Name) and node.id == "backend":
+                used[scope] += 1
+        self.assertEqual(dict(used), {"MemoryEngine.propose": 1, "MemoryEngine.consolidate": 2})
+
+    def test_propose_and_consolidate_are_called_only_from_the_allowed_places(self):
+        # 他の動詞が `self.propose(...)` / `self.consolidate()` を呼ぶと、LLM を呼ぶ動詞が増える。
+        self.assertEqual(_call_census("propose"), {("cli.py", "Agent.imprint_from_turn", "self.engine"): 1})
+        self.assertEqual(_call_census("consolidate"), {("hooks/core.py", "_run_consolidation", "engine"): 2})
+
+    def test_backend_import_detector_sees_every_form(self):
+        src = ("from . import backend\nfrom .backend import X\nfrom ..backend import Y\nimport raiya.backend\n"
+               "def f():\n    from raiya import backend as b\n")
+        self.assertEqual(dict(_imports_named(ast.parse(src), "backend")), {"": 4, "f": 1})
+
+
+# --- 6a: claude_code の main は Exception を全部受けて何も返さない -----------------------------------
+def _main_shape_problems(src):
+    """`main` が「_main_impl を 1 つの try で包み、Exception だけを受けて pass」の形から外れている点を返す。"""
+    tree = ast.parse(src)
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"]
+    if len(mains) != 1:
+        return ["main が 1 つでない"]
+    body = list(mains[0].body)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    problems = []
+    if len(body) != 1 or not isinstance(body[0], ast.Try):
+        return ["main の本体が try 1 つでない"]
+    t = body[0]
+    if [ast.unparse(s) for s in t.body] != ["_main_impl(argv)"]:
+        problems.append("try の本体が `_main_impl(argv)` だけでない")
+    if len(t.handlers) != 1 or t.handlers[0].type is None or ast.unparse(t.handlers[0].type) != "Exception":
+        problems.append("handler が `except Exception` 1 つだけでない")
+    elif [type(s).__name__ for s in t.handlers[0].body] != ["Pass"]:
+        problems.append("handler の本体が pass だけでない")
+    if t.orelse or t.finalbody:
+        problems.append("else / finally がある")
+    if any(isinstance(n, (ast.Return, ast.Raise)) and getattr(n, "value", getattr(n, "exc", None)) is not None
+           for n in ast.walk(mains[0])):
+        problems.append("main が値・例外を返す/出す")
+    guard = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'"]
+    if len(guard) != 1 or [ast.unparse(s) for s in guard[0].body] != ["main()"] or guard[0].orelse:
+        problems.append("`if __name__ == '__main__'` が `main()` だけでない")
+    return problems
+
+
+class TestClaudeCodeHooksMainSwallowsEveryException(unittest.TestCase):
+    # 「常に exit 0」のうち構造で言えるのは「Exception に限り」: BaseException (KeyboardInterrupt・SystemExit)・
+    # main に入る前の import の失敗・シグナルや OOM は固定の外 (§5 裁定 4: 広げない)。
+    def test_main_has_the_exact_shape(self):
+        with open(os.path.join(RAIYA, "hooks/claude_code.py"), "r", encoding="utf-8") as f:
+            self.assertEqual(_main_shape_problems(f.read()), [])
+
+    def test_main_impl_is_called_only_from_main_and_nothing_exits_nonzero(self):
+        self.assertEqual(_call_census("_main_impl"), {("hooks/claude_code.py", "main", ""): 1})
+        for rel in ("hooks/claude_code.py", "hooks/core.py"):
+            exits = []
+            for node in ast.walk(_tree(rel)):
+                if isinstance(node, ast.Attribute) and node.attr in ("exit", "_exit") and isinstance(node.value, ast.Name) \
+                        and node.value.id in ("sys", "os"):
+                    exits.append((rel, node.lineno, ast.unparse(node)))
+                elif isinstance(node, ast.Name) and node.id in ("SystemExit", "exit", "quit"):
+                    exits.append((rel, node.lineno, node.id))
+            self.assertEqual(exits, [])
+
+    def test_shape_check_rejects_the_violations_it_exists_for(self):
+        good = ("def main(argv=None):\n    try:\n        _main_impl(argv)\n    except Exception:\n        pass\n\n"
+                "if __name__ == '__main__':\n    main()\n")
+        self.assertEqual(_main_shape_problems(good), [])
+        self.assertEqual(_main_shape_problems(good.replace("except Exception:", "except BaseException:")),
+                         ["handler が `except Exception` 1 つだけでない"])
+        self.assertEqual(_main_shape_problems(good.replace("except Exception:", "except:")),
+                         ["handler が `except Exception` 1 つだけでない"])
+        self.assertEqual(_main_shape_problems(good.replace("pass", "raise")),
+                         ["handler の本体が pass だけでない"])
+        self.assertEqual(_main_shape_problems(good.replace("main()\n", "sys.exit(main())\n")),
+                         ["`if __name__ == '__main__'` が `main()` だけでない"])
+        self.assertEqual(_main_shape_problems(good.replace("        pass\n", "        pass\n    finally:\n        pass\n")),
+                         ["else / finally がある"])
+
+
+# --- 6d: hooks.log に書く文面は有界な事実だけ -------------------------------------------------------
+class TestHooksLogMessagesAreFixed(unittest.TestCase):
+    # `_log(state_dir, message)` は任意の文字列を受ける。何を渡すかは呼ぶ所の書き方に任されているので、hooks の中の 23 か所の
+    # 呼び出しの (ファイル, 囲む関数, 文面の型, 差し込む式) を等号で固定する。差し込む式は、会話の本文を持たない値だけ:
+    # 例外の要約 (`_exc_summary` = クラス名と長さ)・類別・件数・session id (`_safe_session_id` / `_log_session` を通したもの)・
+    # 定数・停止の理由の定型句。この表に無い呼び出し・差し込みが足されたら、本文を書かないか人が読んでから表に足す。
+    # 一段深い値 (`parse_notes` の文面・`prep.skip`・`config.summary(cfg)`・`refusal.code`・`recorded[...]`・`counts[...]`) の中身は、
+    # この固定では確かめていない (それぞれ別の関数の返り値)。
+    EXPECTED_CALLS = {
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} ledger_id={} pending={}'", ("_safe_session_id(session_id)", "recorded['ledger_id']", "recorded['pending']")): 1,
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} skip: assistant_text が空'", ("_safe_session_id(session_id)",)): 1,
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} skip: user_text が空/短い/スラッシュ/harness 注入'", ("_safe_session_id(session_id)",)): 1,
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} skip: サブエージェント (agent_id)'", ("_safe_session_id(session_id)",)): 1,
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} skip: 貼り付け/private を除いた user_text が空/短い/スラッシュ/harness 注入'", ("_safe_session_id(session_id)",)): 1,
+        ("hooks/claude_code.py", "_cmd_stop", "'session={} 本文を{}字で切り詰めました'", ("_safe_session_id(session_id)", "TRUNCATE_LIMIT")): 1,
+        ("hooks/claude_code.py", "_main_impl", "'config 不正 ({}) — 有効なキーと env で続行'", ("config.summary(cfg)",)): 1,
+        ("hooks/claude_code.py", "_main_impl", "'stdin 解析失敗 ({}): {}'", ("sub", "_exc_summary(e)")): 1,
+        ("hooks/claude_code.py", "_main_impl", "'{} 失敗: {}'", ("sub", "_exc_summary(e)")): 1,
+        ("hooks/claude_code.py", "_main_impl", "'旧 JSON 版の state (移行しない。脇に退けてから起動)'", ()): 1,
+        ("hooks/claude_code.py", "_main_impl", "'状態DB 読めず category={}'", ("e.category",)): 1,
+        ("hooks/core.py", "_run_consolidation", "'session={} consolidate失敗: {}'", ("log_sid", "_exc_summary(e)")): 1,
+        ("hooks/core.py", "_run_consolidation", "'session={} parse_notes: {}'", ("log_sid", "'; '.join(parse_notes)")): 1,
+        ("hooks/core.py", "_run_consolidation", "line", ()): 1,
+        ("hooks/raiya_hook.py", "_do_compact", "'session={} compact window={} keep={} elided={} unknown={} chars={}'", ("session_id", "counts['window_n']", "counts['keep']", "counts['elided']", "counts['unknown']", "counts['chars']")): 1,
+        ("hooks/raiya_hook.py", "_do_record", "'session={} ledger_id={} pending={}'", ("session_id", "recorded['ledger_id']", "recorded['pending']")): 1,
+        ("hooks/raiya_hook.py", "_do_record", "'session={} {}'", ("session_id", "prep.skip")): 1,
+        ("hooks/raiya_hook.py", "_do_record", "'session={} 本文を{}字で切り詰めました'", ("session_id", "TRUNCATE_LIMIT")): 1,
+        ("hooks/raiya_hook.py", "_log_refusal", "'session={} refused:{} field={}'", ("session", "refusal.code", "field")): 1,
+        ("hooks/raiya_hook.py", "run", "'config 不正 ({}) — 有効なキーと env で続行'", ("config.summary(cfg)",)): 1,
+        ("hooks/raiya_hook.py", "run", "'session={} {} 失敗: {}'", ("session_id", "verb", "_exc_summary(e)")): 1,
+        ("hooks/raiya_hook.py", "run", "'旧 JSON 版の state (移行しない。脇に退けてから起動)'", ()): 1,
+        ("hooks/raiya_hook.py", "run", "'状態DB 読めず category={}'", ("e.category",)): 1,
+    }
+    # 差し込みに使う裸の名前が、囲む関数の中でどこから来るか (代入の右辺・引数)。
+    EXPECTED_NAME_ORIGINS = {
+        ("hooks/claude_code.py", "_cmd_stop", "TRUNCATE_LIMIT"): (),
+        ("hooks/claude_code.py", "_main_impl", "sub"): (("Assign", "argv[0] if argv and argv[0] in SUBCOMMANDS else None"),),
+        ("hooks/core.py", "_run_consolidation", "line"): (
+            ("Assign", "'session={} consolidate window={} sessions={} proposals={} 圓成實={} 依他起={} 遍計所執={} reject={} supersede={}'.format(log_sid, len(result['window']), result.get('window_sessions', 0), len(result['proposals']), counts.get('圓成實', 0), counts.get('依他起', 0), counts.get('遍計所執', 0), counts.get('reject', 0), supersedes)"),
+            ("Aug", "' 取り下げ照合={}'.format(counts['取り下げ照合'])"),
+            ("Aug", "' 双子照合={}'.format(counts['双子照合'])"),
+            ("Aug", "' 記録のみ={}'.format(recorded_only)"),
+            ("Aug", "' skipped={}'.format(result['skipped'])"),
+        ),
+        ("hooks/core.py", "_run_consolidation", "log_sid"): (("Assign", "_safe_session_id(session_id)"),),
+        ("hooks/raiya_hook.py", "_do_compact", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
+        ("hooks/raiya_hook.py", "_do_record", "TRUNCATE_LIMIT"): (),
+        ("hooks/raiya_hook.py", "_do_record", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
+        ("hooks/raiya_hook.py", "_log_refusal", "field"): (("Assign", "refusal.field"), ("Assign", "field[:_LOG_NAME_MAX]")),
+        ("hooks/raiya_hook.py", "_log_refusal", "session"): (("Assign", "None"), ("Assign", "_log_session(payload.get('session_id'))")),
+        ("hooks/raiya_hook.py", "run", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
+        ("hooks/raiya_hook.py", "run", "verb"): (("Assign", "argv[0] if argv else None"),),
+    }
+
+    @staticmethod
+    def _log_calls():
+        calls, names = Counter(), set()
+        for rel in _py_files():
+            if not rel.startswith("hooks/"):
+                continue
+            for node, scope in _walk_scoped(_tree(rel)):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_log":
+                    msg = node.args[1]
+                    if (isinstance(msg, ast.Call) and isinstance(msg.func, ast.Attribute) and msg.func.attr == "format"
+                            and not msg.keywords and not any(isinstance(a, ast.Starred) for a in msg.args)):
+                        tmpl, args = ast.unparse(msg.func.value), tuple(ast.unparse(a) for a in msg.args)
+                        names.update((rel, scope, a.id) for a in msg.args if isinstance(a, ast.Name))
+                    else:
+                        tmpl, args = ast.unparse(msg), ()
+                        if isinstance(msg, ast.Name):
+                            names.add((rel, scope, msg.id))
+                    calls[(rel, scope, tmpl, args)] += 1
+        return calls, names
+
+    @staticmethod
+    def _name_origins(rel, func, name):
+        f = [x for x in _tree(rel).body if isinstance(x, ast.FunctionDef) and x.name == func][0]
+        out = []
+        if name in [a.arg for a in f.args.args]:
+            out.append(("param", ""))
+        for n in ast.walk(f):
+            if isinstance(n, ast.Assign):
+                for tg in n.targets:
+                    if isinstance(tg, ast.Name) and tg.id == name:
+                        out.append(("Assign", ast.unparse(n.value)))
+                    elif not isinstance(tg, ast.Name) and any(isinstance(e, ast.Name) and e.id == name for e in ast.walk(tg)):
+                        out.append(("Destructure", ast.unparse(n.value)))
+            elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == name:
+                out.append(("Aug", ast.unparse(n.value)))
+            elif isinstance(n, (ast.For, ast.NamedExpr)) and any(isinstance(e, ast.Name) and e.id == name for e in ast.walk(n.target)):
+                out.append((type(n).__name__, ""))
+        return tuple(out)
+
+    def test_log_calls_are_exactly_these_messages(self):
+        calls, _ = self._log_calls()
+        self.assertEqual(dict(calls), self.EXPECTED_CALLS)
+        self.assertEqual(sum(calls.values()), 23)
+
+    def test_log_is_never_aliased_or_passed_as_a_value(self):
+        # `_log` の名前は、定義・import・呼び出しの関数位置にだけ出る (`f = _log` や `map(_log, ...)` で上の表を迂回できない)。
+        other = []
+        for rel in _py_files():
+            tree = _tree(rel)
+            parents = _parent_map(tree)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id == "_log":
+                    p = parents[node]
+                    if not (isinstance(p, ast.Call) and p.func is node):
+                        other.append((rel, node.lineno))
+                elif isinstance(node, ast.Attribute) and node.attr == "_log":
+                    other.append((rel, node.lineno))
+                elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                        a.asname and a.name == "_log" for a in node.names):
+                    other.append((rel, node.lineno))
+        self.assertEqual(other, [])
+
+    def test_bare_names_in_log_messages_come_from_the_bounded_sources(self):
+        _, names = self._log_calls()
+        origins = {(rel, func, name): self._name_origins(rel, func, name) for rel, func, name in names}
+        self.assertEqual(origins, self.EXPECTED_NAME_ORIGINS)
+
+    def test_exc_summary_returns_only_class_name_reason_and_lengths(self):
+        rets = sorted(ast.unparse(n.value) for f in ast.walk(_tree("hooks/core.py"))
+                      if isinstance(f, ast.FunctionDef) and f.name == "_exc_summary"
+                      for n in ast.walk(f) if isinstance(n, ast.Return))
+        self.assertEqual(rets, [
+            "'BackendError: {} (detail_len={})'.format(e.reason, len(e.detail))",
+            "'{} (msg_len={})'.format(type(e).__name__, len(str(e)))",
+        ])
+
+
+# --- 8a: 設定ファイルの path は env だけから決まり、YAML を読むのは config.py だけ -------------------
+class TestConfigPathComesFromTheEnvironmentOnly(unittest.TestCase):
+    @staticmethod
+    def _resolve_def():
+        return [n for n in _tree("config.py").body if isinstance(n, ast.FunctionDef) and n.name == "_resolve"][0]
+
+    def test_resolve_reads_only_its_environ_argument_and_pure_path_functions(self):
+        f = self._resolve_def()
+        self.assertEqual([a.arg for a in f.args.args], ["environ"])
+        calls = sorted({ast.unparse(n.func) for n in ast.walk(f) if isinstance(n, ast.Call)})
+        # cwd に依る関数 (os.getcwd・abspath・realpath・relpath・環境の直読み) は無い。
+        self.assertEqual(calls, ["environ.get", "os.path.expanduser", "os.path.isabs", "os.path.join"])
+        keys = sorted(ast.unparse(n.args[0]) for n in ast.walk(f)
+                      if isinstance(n, ast.Call) and ast.unparse(n.func) == "environ.get")
+        self.assertEqual(keys, ["'XDG_CONFIG_HOME'", "CONFIG_ENV"])
+        os_attrs = sorted({ast.unparse(n) for n in ast.walk(f) if isinstance(n, ast.Attribute) and ast.unparse(n).startswith("os.")
+                           and not isinstance(getattr(n, "ctx", None), ast.Store)} - {"os.path"})
+        self.assertEqual(os_attrs, ["os.path.expanduser", "os.path.isabs", "os.path.join"])
+
+    def test_the_path_is_taken_from_resolve_of_os_environ_and_opened_in_one_place(self):
+        get_calls = sorted(ast.unparse(n) for f in _tree("config.py").body if isinstance(f, ast.FunctionDef) and f.name == "get"
+                           for n in ast.walk(f) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                           and n.func.id in ("_resolve", "load"))
+        self.assertEqual(get_calls, ["_resolve(os.environ)",
+                                     "load(path, optional=source == SRC_XDG, source=source)"])
+        self.assertEqual(_call_census("load")[("config.py", "get", "")], 1)
+        self.assertEqual(_call_census("_load"), {("config.py", "load", ""): 1})
+        opens = [(scope, ast.unparse(n)) for node, scope in _walk_scoped(_tree("config.py"))
+                 for n in [node] if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open"]
+        self.assertEqual(opens, [("_load", "open(path, 'rb')")])
+
+    def test_yaml_is_imported_only_in_config_load_and_nothing_imports_dynamically(self):
+        yaml_uses = []
+        for rel in _py_files():
+            for node, scope in _walk_scoped(_tree(rel)):
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and any(n.split(".")[0] == "yaml" for n in _import_names(node)):
+                    yaml_uses.append((rel, scope, "import"))
+                elif isinstance(node, ast.Name) and node.id in ("yaml", "importlib", "__import__"):
+                    yaml_uses.append((rel, scope, "name:" + node.id))
+        self.assertEqual(sorted(yaml_uses), [("config.py", "_load", "import"), ("config.py", "_load", "name:yaml")])
+
+    def test_config_path_names_appear_as_string_constants_only_in_config_py(self):
+        found = Counter()
+        for rel in _py_files():
+            tree = _tree(rel)
+            docs = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef))
+                    and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+            for node, scope in _walk_scoped(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+                    for key in ("config.yaml", "RAIYA_CONFIG", "XDG_CONFIG_HOME"):
+                        if key in node.value:
+                            found[(rel, scope, key)] += 1
+        self.assertEqual(dict(found), {
+            ("config.py", "", "RAIYA_CONFIG"): 1,
+            ("config.py", "_resolve", "XDG_CONFIG_HOME"): 1,
+            ("config.py", "_resolve", "config.yaml"): 1,
+        })
+
+
+# --- 10a: 公開面の今の値を固定する (9 動詞の引数・戻り値の最上位キー・sansho の値) -------------------
+class TestPublicSurfaceIsPinned(unittest.TestCase):
+    # 引数の名前・順序・既定値は `inspect.signature` の字面で、等号で固定する (足す任意の引数でも落ちる: 凍結の対象なので、
+    # 足すなら人が表を更新する)。戻り値の最上位キーは、動詞の op が返す辞書のリテラルのキーを「今あるキーを全部含む」で固定する
+    # (キーを足すのは非破壊なので許す。消す・改名は落ちる)。`imprint` と `propose` は list を返す: 型だけで、要素のキーは固定していない。
+    SIGNATURES = {
+        "recall": "(self, text, context=None, project=None, session_start=False, session_id=None)",
+        "imprint": "(self, turns, proposals, project=None)",
+        "record_turn": "(self, user_text, assistant_text, session_id=None, grounding_text=None, project=None, tool_refs=None)",
+        "consolidate": "(self, notes=None, debug=None)",
+        "propose": "(self, turn, notes=None)",
+        "introspect_material": "(self)",
+        "record_introspection": "(self, report)",
+        "audit": "(self)",
+        "compact": "(self, window_ledger_ids, text, project=None, budget_chars=None)",
+    }
+    RETURN_KEYS = {
+        "recall": {"seeds", "narrative", "index", "resume", "circles", "alaya_warning", "manas_warning"},
+        "record_turn": {"ledger_id", "pending"},
+        "introspect_material": {"manas_log", "germinated_history", "alaya_warning", "manas_warning"},
+        "record_introspection": {"ego_weight"},
+        "audit": {"life", "seed_count", "class_counts", "kind_counts", "project_counts", "superseded_count", "withdrawn_count",
+                  "quarantine_retained", "quarantine_total", "ledger", "basis_counts", "log_check", "ledger_warning",
+                  "history_total", "imprint_log_tail", "imprint_log_warning", "alaya_warning", "manas_warning"},
+        "consolidate": {"window", "proposals", "decisions", "skipped", "window_sessions"},
+        "compact": {"keep", "elided", "unknown_ids", "narrative", "turns", "seeds", "cut", "chars", "budget_chars",
+                    "window_sessions", "ledger_warning", "alaya_warning"},
+    }
+    N_DICT_RETURNS = {"recall": 1, "record_turn": 1, "introspect_material": 1, "record_introspection": 1, "audit": 1,
+                      "consolidate": 5}
+
+    @staticmethod
+    def _dict_literals_of(verb):
+        """動詞とその入れ子の関数が `return {...}` で返す辞書のリテラルのキー集合 (compact だけは `result = {...}` の組み立て)。"""
+        out = []
+        for node, scope in _walk_scoped(_tree("engine.py")):
+            if ".".join(scope.split(".")[:2]) != "MemoryEngine." + verb:
+                continue
+            if verb == "compact":
+                if isinstance(node, ast.Assign) and [ast.unparse(t) for t in node.targets] == ["result"] and isinstance(node.value, ast.Dict):
+                    out.append(frozenset(k.value for k in node.value.keys if isinstance(k, ast.Constant)))
+            elif isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+                out.append(frozenset(k.value for k in node.value.keys if isinstance(k, ast.Constant)))
+        return out
+
+    def test_the_nine_verbs_signatures_are_exactly_the_frozen_ones(self):
+        import inspect
+        from raiya.engine import MemoryEngine
+        self.assertEqual({v: str(inspect.signature(getattr(MemoryEngine, v))) for v in self.SIGNATURES}, self.SIGNATURES)
+
+    def test_the_verbs_return_dicts_with_at_least_the_frozen_top_level_keys(self):
+        for verb, frozen in self.RETURN_KEYS.items():
+            lits = self._dict_literals_of(verb)
+            self.assertEqual(len(lits), self.N_DICT_RETURNS.get(verb, 1), verb)
+            for keys in lits:
+                self.assertLessEqual(frozen, keys, verb)
+
+    def test_compact_result_keys_are_never_removed(self):
+        # `result = {...}` のリテラルが凍結キーを全部持っても、後から `result.pop("chars")` などで消せば欠ける。
+        removals = []
+        for node, scope in _walk_scoped(_tree("engine.py")):
+            if ".".join(scope.split(".")[:2]) != "MemoryEngine.compact":
+                continue
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("pop", "popitem", "clear", "__delitem__")
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "result"):
+                removals.append((scope, node.lineno, node.func.attr))
+            elif isinstance(node, ast.Delete):
+                for t in node.targets:
+                    if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "result":
+                        removals.append((scope, node.lineno, "del"))
+        self.assertEqual(removals, [])
+        # `result` を作り直す形 (DictComp・別の dict への差し替え) を塞ぐ: compact の中の `result` への代入は 1 回だけ。
+        assigns = [(scope, type(node).__name__) for node, scope in _walk_scoped(_tree("engine.py"))
+                   if ".".join(scope.split(".")[:2]) == "MemoryEngine.compact"
+                   and isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+                   and any(isinstance(x, ast.Name) and x.id == "result"
+                           for x in (node.targets if isinstance(node, ast.Assign) else [node.target]))]
+        self.assertEqual(assigns, [("MemoryEngine.compact._op", "Assign")])
+
+    def test_imprint_returns_a_list_and_propose_returns_the_parsed_proposals(self):
+        imprint_returns = [ast.unparse(n.value) for node, scope in _walk_scoped(_tree("engine.py"))
+                           if ".".join(scope.split(".")[:2]) == "MemoryEngine.imprint"
+                           for n in [node] if isinstance(n, ast.Return)]
+        self.assertEqual(len(imprint_returns), 2)  # `_op` の list と `return self._locked(_op)`
+        self.assertTrue(imprint_returns[0].startswith("[self.alaya.imprint(") and imprint_returns[0].endswith("]"))
+        propose_returns = [ast.unparse(n.value) for node, scope in _walk_scoped(_tree("engine.py"))
+                           if scope == "MemoryEngine.propose" for n in [node] if isinstance(n, ast.Return)]
+        self.assertEqual(propose_returns, ["_parse_proposals(raw, notes=notes)"])
+
+    def test_sansho_values_are_exactly_the_three(self):
+        from raiya import sansho
+        self.assertEqual(sansho.VALID_SANSHO, ("圓成實", "依他起", "遍計所執"))
+        self.assertEqual(sorted(sansho.SANSHO_RANK), sorted(sansho.VALID_SANSHO))
+
+
+# --- 9a: tests の `rmtree` の引数は、自分が `tempfile.mkdtemp` で作った dir から来る -----------------
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _is_rmtree(f):
+    return (isinstance(f, ast.Attribute) and f.attr == "rmtree") or (isinstance(f, ast.Name) and f.id == "rmtree")
+
+
+def _rmtree_sites(tree):
+    """`rmtree(X)` と `addCleanup(rmtree, X, ...)` の (呼び出しのノード, 引数 X, 囲む関数のノードの列, 囲む関数の名前) を返す。
+    あわせて、`rmtree` の名前がその 2 つの位置の外に出る場所の行を返す。"""
+    sites, stray = [], []
+    parents = _parent_map(tree)
+
+    def visit(node, fns, names):
+        for ch in ast.iter_child_nodes(node):
+            nf, nn = fns, names
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                nn = names + [ch.name]
+                if not isinstance(ch, ast.ClassDef):
+                    nf = fns + [ch]
+            if isinstance(ch, ast.Call):
+                f = ch.func
+                if _is_rmtree(f):
+                    kw = [k.value for k in ch.keywords if k.arg == "path"]
+                    # 位置引数 → keyword の `path` の順。どちらも無い (`*args` など) 呼び出しは判定できないものとして落とす。
+                    arg = ch.args[0] if ch.args and not isinstance(ch.args[0], ast.Starred) else (
+                        kw[0] if kw else ast.Name(id="<no path argument>", ctx=ast.Load()))
+                    sites.append((ch, arg, nf, ".".join(nn)))
+                elif (isinstance(f, ast.Attribute) and f.attr == "addCleanup" and ch.args
+                      and _is_rmtree(ch.args[0])):
+                    kw = [k.value for k in ch.keywords if k.arg == "path"]
+                    # 第 2 位置引数 → keyword の `path`。どちらも無ければ判定できないものとして落とす。
+                    arg = ch.args[1] if len(ch.args) > 1 and not isinstance(ch.args[1], ast.Starred) else (
+                        kw[0] if kw else ast.Name(id="<no path argument>", ctx=ast.Load()))
+                    sites.append((ch, arg, nf, ".".join(nn)))
+            visit(ch, nf, nn)
+
+    visit(tree, [], [])
+    for node in ast.walk(tree):
+        # `from shutil import rmtree as rm`・`from shutil import *` は名前を替えて迂回できる。
+        # (`import shutil as sh` は属性名 `rmtree` が残るので、呼び出しの検出で拾える。)
+        if isinstance(node, ast.ImportFrom) and node.module == "shutil" and any(
+                a.name == "*" or (a.name == "rmtree" and a.asname) for a in node.names):
+            stray.append(node.lineno)
+        if _is_rmtree(node) and not (isinstance(node, ast.Name) and isinstance(parents.get(node), ast.Attribute)):
+            p = parents.get(node)
+            ok = isinstance(p, ast.Call) and (p.func is node or (
+                isinstance(p.func, ast.Attribute) and p.func.attr == "addCleanup" and p.args and p.args[0] is node))
+            if not ok and not (isinstance(node, ast.Attribute) and isinstance(p, ast.Attribute)):
+                stray.append(node.lineno)
+    return sites, stray
+
+
+def _assigned_values(scope_node, key):
+    out = []
+    for node in ast.walk(scope_node):
+        if isinstance(node, ast.Assign):
+            out.extend(node.value for t in node.targets if ast.unparse(t) == key)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and ast.unparse(node.target) == key:
+            # `d += '/..'` のように由来を書き換える。判定できないものに倒す (由来でない式を返す)。
+            out.append(ast.Name(id="<augmented>", ctx=ast.Load()))
+        elif isinstance(node, ast.With):
+            out.extend(it.context_expr for it in node.items
+                       if it.optional_vars is not None and ast.unparse(it.optional_vars) == key)
+    return out
+
+
+def _returns_of(tree, name):
+    fs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name]
+    return fs, [(f, n.value) for f in fs for n in ast.walk(f) if isinstance(n, ast.Return) and n.value is not None]
+
+
+def _tmp_origin(e, tree, fns, depth=0):
+    """e が「`tempfile.mkdtemp` で作った dir」から来る式か。判定の規則 (この規則で判定できない呼び出しは一覧に置く):
+    mkdtemp の戻り値 / realpath・abspath・join の第 1 引数が由来 (join の第 2 引数以降は `..` を含まず `/` で始まらない文字列定数だけ) / 同じ関数 (`self.x` と `cls.x` は同じファイル) の
+    全部の代入が由来 / 同じファイルの局所関数の戻り値が全部由来 / None。関数の引数は由来にしない。"""
+    if depth > 6:
+        return False
+    if isinstance(e, ast.Constant) and e.value is None:
+        return True
+    if isinstance(e, ast.Call):
+        fn = ast.unparse(e.func)
+        if fn == "tempfile.mkdtemp":
+            return True
+        if fn in ("os.path.realpath", "os.path.abspath") and e.args:
+            return _tmp_origin(e.args[0], tree, fns, depth + 1)
+        if fn == "os.path.join" and e.args:
+            # 第 2 引数以降は、`..` を含まず `/` で始まらない文字列の定数だけ (でなければ由来の外へ出うる)。
+            tail_ok = all(isinstance(a, ast.Constant) and isinstance(a.value, str) and ".." not in a.value
+                          and not a.value.startswith("/") for a in e.args[1:]) and not e.keywords
+            return tail_ok and _tmp_origin(e.args[0], tree, fns, depth + 1)
+        if isinstance(e.func, ast.Name):
+            fs, rets = _returns_of(tree, e.func.id)
+            if fs and rets:
+                return all(_tmp_origin(v, tree, [f], depth + 1) for f, v in rets)
+        return False
+    if isinstance(e, ast.Name):
+        for f in reversed(fns):
+            vals = _assigned_values(f, e.id)
+            if vals:
+                return all(_tmp_origin(v, tree, fns, depth + 1) for v in vals)
+            if e.id in [a.arg for a in f.args.args]:
+                return False
+        return False
+    if isinstance(e, ast.Attribute):
+        vals = _assigned_values(tree, ast.unparse(e))
+        return bool(vals) and all(_tmp_origin(v, tree, fns, depth + 1) for v in vals)
+    return False
+
+
+def _undecidable_rmtree_sites(tree):
+    sites, stray = _rmtree_sites(tree)
+    bad = [(scope, ast.unparse(arg)) for _, arg, fns, scope in sites if not _tmp_origin(arg, tree, fns)]
+    return len(sites), bad, stray
+
+
+class TestRmtreeInTestsRemovesOnlyOwnTmpDirs(unittest.TestCase):
+    # 不変条件 9: テストが消すのは自分が作った tmp だけ。tests/ の `rmtree` の引数が mkdtemp 由来であることを AST で確かめる。
+    # 判定できない呼び出しは、行番号に依らない鍵 (ファイル, 囲む関数, 引数の字面) の一覧に出所を添えて置く。
+    # 一覧そのものを等号で固定する: 項を足すと落ちる (足すなら出所を人が確かめる)。
+    ALLOWLIST = {
+        ("test_longmemeval_stage1.py", "TestContentRuleReachesSeeds._contents", "tmp"):
+            "`engine, tmp, _, _ = lm._build_state(...)` の 2 番目。出所は scripts/longmemeval_stage1.py の `_build_state` が "
+            "`tempfile.mkdtemp(prefix=\"raiya_lme_state_\")` で作る dir (tests の中だけでは辿れない)。",
+    }
+
+    @staticmethod
+    def _scan():
+        total, undecided, stray = 0, set(), []
+        for root, _, files in os.walk(TESTS_DIR):
+            for name in sorted(files):
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                n, bad, st = _undecidable_rmtree_sites(tree)
+                total += n
+                rel = os.path.relpath(path, TESTS_DIR)
+                undecided.update((rel,) + b for b in bad)
+                stray.extend((rel, ln) for ln in st)
+        return total, undecided, stray
+
+    def test_every_rmtree_argument_is_mkdtemp_derived_or_on_the_allowlist(self):
+        total, undecided, stray = self._scan()
+        self.assertGreater(total, 100, "rmtree の呼び出しが見つからない: 検出が空振りしている")
+        self.assertEqual(stray, [])  # rmtree の名前が呼び出し位置の外 (別名・引数渡し) に出ない
+        self.assertEqual(undecided, set(self.ALLOWLIST))
+
+    def test_rmtree_lint_sees_keyword_and_aliased_calls(self):
+        n, bad, stray = _undecidable_rmtree_sites(ast.parse("import shutil, os\nshutil.rmtree(path=os.getcwd())\n"))
+        self.assertEqual((n, bad, stray), (1, [("", "os.getcwd()")], []))
+        n, bad, stray = _undecidable_rmtree_sites(ast.parse("import shutil\nshutil.rmtree(ignore_errors=True)\n"))
+        self.assertEqual((n, len(bad)), (1, 1))
+        _, _, stray = _undecidable_rmtree_sites(ast.parse("from shutil import rmtree as rm\nimport os\nrm(os.getcwd())\n"))
+        self.assertEqual(stray, [1])
+        n, bad, stray = _undecidable_rmtree_sites(ast.parse("import shutil as sh, os\nsh.rmtree(os.getcwd())\n"))
+        self.assertEqual((n, bad, stray), (1, [("", "os.getcwd()")], []))
+        _, _, stray = _undecidable_rmtree_sites(ast.parse("from shutil import *\nrmtree(1)\n"))
+        self.assertEqual(stray, [1])
+
+    def test_rmtree_lint_sees_keyword_path_in_addCleanup(self):
+        src = ("import shutil, os\nclass C:\n    def t(self):\n"
+               "        self.addCleanup(shutil.rmtree, path=os.getcwd())\n"
+               "        self.addCleanup(shutil.rmtree, ignore_errors=True)\n")
+        n, bad, stray = _undecidable_rmtree_sites(ast.parse(src))
+        self.assertEqual((n, sorted(bad), stray), (2, [("C.t", "<no path argument>"), ("C.t", "os.getcwd()")], []))
+
+    def test_rmtree_lint_rejects_augmented_assignment_and_open_ended_join(self):
+        head = "import shutil, os, tempfile\n"
+        for body in ("def f():\n    d = tempfile.mkdtemp()\n    d += '/..'\n    shutil.rmtree(d)\n",
+                     "def f():\n    d = tempfile.mkdtemp()\n    shutil.rmtree(os.path.join(d, '..'))\n",
+                     "def f():\n    d = tempfile.mkdtemp()\n    shutil.rmtree(os.path.join(d, '/home'))\n",
+                     "def f(x):\n    d = tempfile.mkdtemp()\n    shutil.rmtree(os.path.join(d, x))\n"):
+            n, bad, _ = _undecidable_rmtree_sites(ast.parse(head + body))
+            self.assertEqual((n, len(bad)), (1, 1), body)
+        n, bad, _ = _undecidable_rmtree_sites(ast.parse(
+            head + "def f():\n    d = tempfile.mkdtemp()\n    shutil.rmtree(os.path.join(d, 'state', 'sessions'))\n"))
+        self.assertEqual((n, bad), (1, []))
+
+    def test_the_lint_rejects_non_tmp_arguments_and_accepts_derived_ones(self):
+        bad_src = ("import shutil, os\n"
+                   "def f():\n    if False:\n        shutil.rmtree(os.getcwd())\n"
+                   "class C:\n    def setUp(self):\n        self.d = os.getcwd()\n        self.addCleanup(shutil.rmtree, self.d)\n"
+                   "def g(p):\n    shutil.rmtree(p)\n"
+                   "def h():\n    alias = shutil.rmtree\n")
+        n, bad, stray = _undecidable_rmtree_sites(ast.parse(bad_src))
+        self.assertEqual((n, sorted(bad)), (3, [("C.setUp", "self.d"), ("f", "os.getcwd()"), ("g", "p")]))
+        self.assertEqual(len(stray), 1)
+        good_src = ("import shutil, os, tempfile\n"
+                    "class C:\n    def setUp(self):\n        self.d = os.path.realpath(tempfile.mkdtemp())\n"
+                    "        self.s = os.path.join(self.d, 'state')\n"
+                    "        self.addCleanup(shutil.rmtree, self.s)\n        shutil.rmtree(self.d)\n")
+        self.assertEqual(_undecidable_rmtree_sites(ast.parse(good_src)), (2, [], []))
 
 
 if __name__ == "__main__":
