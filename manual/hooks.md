@@ -19,7 +19,7 @@
   として stdout に返す (Claude Code がこれを会話コンテキストへ追加する)。発芽が無くても
   索引 (圓成實、決定系の kind は 依他起 も載り、user の span を持たないものだけ「(推定)」付き) や ④ の全域の群があれば出す。あわせて、prompt
   を `$RAIYA_STATE_DIR/sessions/<session_id>.json`
-  (`{"prompt", "ts", "recent"}`) へキャッシュする (空/短い/`/`始まりの prompt でも書く。
+  (`{"prompt", "ts", "recent"}`。stop が使うと `"consumed": true` が足される) へキャッシュする (空/短い/`/`始まりの prompt でも書く。
   stop 側が transcript の非同期書込遅延を避けてこのキャッシュを主に読むため)。`recent` は
   次の想起の文脈窓になる。台帳は読まない (同期 hook の予算を守るため)。
 - **`Stop` (`stop`、`async: true` 想定)**: **LLM は呼ばない**。直前の往復を
@@ -27,7 +27,11 @@
   往復が `CONSOLIDATE_EVERY` (5) 件溜まったときにだけ `engine.consolidate()` (台帳の窓を
   まとめて読む統合。ここで LLM を 1 回呼ぶ) が走る。ユーザー本文は上記のセッション
   キャッシュを優先し、無ければ transcript の最後の実発話 (tool_result・`/`始まりを除く)
-  へ fallback する。アシスタント本文は stdin の `last_assistant_message` を優先し
+  へ fallback する。stop はキャッシュを使うと `"consumed": true` を足す (`prompt`・`ts`・`recent` は
+  recall だけが書き、`consumed` は stop だけが書く)。使用済みのキャッシュしか無い stop
+  (この往復の recall がキャッシュを書けなかった) は、前の prompt を今の返答と組にしないよう
+  往復を書かず、`hooks.log` に本文を含まない 1 行 (`skip: キャッシュは前の往復で使用済み …`)
+  だけを残す (#16)。アシスタント本文は stdin の `last_assistant_message` を優先し
   (transcript は非同期書込で遅延しうるため)、無ければ transcript の最後の assistant 応答へ
   fallback する。空/短い/`/`始まりの skip 判定は stop 側でも独立に再度行う (キャッシュ
   への記録自体は skip しない)。`<private>…</private>` を除いてから、各本文を 8000 字に

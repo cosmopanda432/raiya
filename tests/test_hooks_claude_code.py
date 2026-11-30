@@ -141,6 +141,109 @@ class TestSessionCache(_HooksTestCase):
         self.assertIn("s{}.json".format(hooks.SESSIONS_MAX_KEEP + 4), remaining)
 
 
+class TestClaimSessionCache(_HooksTestCase):
+    """#16 (設計書 2026-11-30-stale-prompt-pairing-design §3): stop が使ったキャッシュへ
+    `consumed` の印を付ける。生の dict を読み、生の dict に鍵を足すだけ。"""
+
+    def _path(self, sid="s1"):
+        return os.path.join(hooks._sessions_dir(self.tmpdir), "{}.json".format(sid))
+
+    def _raw(self, sid="s1"):
+        with open(self._path(sid), "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _put(self, data, sid="s1"):
+        os.makedirs(hooks._sessions_dir(self.tmpdir), exist_ok=True)
+        with open(self._path(sid), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+    def test_claim_fresh_returns_prompt_and_marks_consumed(self):
+        hooks._write_session_cache(self.tmpdir, "s1", "P1です", ["前"])
+        before = self._raw()
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("P1です", "fresh"))
+        expected = dict(before)
+        expected["consumed"] = True
+        self.assertEqual(self._raw(), expected)
+
+    def test_claim_twice_returns_consumed(self):
+        hooks._write_session_cache(self.tmpdir, "s1", "P1です", ["前"])
+        hooks._claim_session_cache(self.tmpdir, "s1")
+        after_first = self._raw()
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("P1です", "consumed"))
+        self.assertEqual(self._raw(), after_first)
+
+    def test_claim_absent_cases(self):
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), (None, "absent"))
+        os.makedirs(hooks._sessions_dir(self.tmpdir), exist_ok=True)
+        for body in ("{", "[]"):
+            with open(self._path(), "w", encoding="utf-8") as f:
+                f.write(body)
+            self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), (None, "absent"))
+            with open(self._path(), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), body)
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "../x"), (None, "absent"))
+        self.assertEqual(sorted(os.listdir(hooks._sessions_dir(self.tmpdir))), ["s1.json"])
+
+    def test_claim_non_str_prompt_is_empty_string_and_still_marked(self):
+        self._put({"prompt": 123, "ts": 1})
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("", "fresh"))
+        self.assertEqual(self._raw(), {"prompt": 123, "ts": 1, "consumed": True})
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("", "consumed"))
+
+    def test_claim_legacy_cache_without_recent_is_fresh_and_marked(self):
+        self._put({"prompt": "旧い形です", "ts": 1})
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("旧い形です", "fresh"))
+        self.assertEqual(self._raw(), {"prompt": "旧い形です", "ts": 1, "consumed": True})
+        self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("旧い形です", "consumed"))
+
+    def test_claim_does_not_overwrite_a_newer_cache(self):
+        newer = {"prompt": "P2です", "ts": 2, "recent": ["P1です"]}
+        self._put(newer)
+        with mock.patch.object(
+            hooks, "_read_session_cache_raw",
+            side_effect=[{"prompt": "P1です", "ts": 1, "recent": []}, newer],
+        ):
+            self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("P1です", "fresh"))
+        self.assertEqual(self._raw(), newer)
+
+    def test_claim_write_failure_is_fresh_and_logged(self):
+        hooks._write_session_cache(self.tmpdir, "s1", "P1です", [])
+        with mock.patch.object(hooks, "_write_session_cache_raw", return_value=False):
+            self.assertEqual(hooks._claim_session_cache(self.tmpdir, "s1"), ("P1です", "fresh"))
+        last = self._log_text().rstrip("\n").splitlines()[-1]
+        self.assertTrue(last.endswith("session=s1 キャッシュに使用済みの印を書けず"), msg=last)
+        self.assertNotIn("P1です", last)
+
+    def test_write_session_cache_raw_returns_false_on_oserror(self):
+        with mock.patch("builtins.open", side_effect=OSError("boom")):
+            self.assertIs(hooks._write_session_cache_raw(self.tmpdir, "s1", {"prompt": "x"}), False)
+
+    def test_write_session_cache_raw_returns_false_on_lone_surrogate(self):
+        # open("w") が切り詰めた後に json.dump が UnicodeEncodeError (ValueError の子) を上げても、外へ出さない。
+        os.makedirs(hooks._sessions_dir(self.tmpdir), exist_ok=True)  # 無いと FileNotFoundError (OSError) で False になり、ValueError を確かめない
+        self.assertIs(hooks._write_session_cache_raw(self.tmpdir, "s1", {"prompt": "x\ud800y"}), False)
+
+    def test_claim_with_lone_surrogate_prompt_does_not_raise(self):
+        os.makedirs(hooks._sessions_dir(self.tmpdir), exist_ok=True)
+        with open(self._path(), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"prompt": "x\ud800y", "ts": 1}))  # ensure_ascii の既定 = \ud800 のまま書く
+        result = hooks._claim_session_cache(self.tmpdir, "s1")
+        self.assertEqual(result, ("x\ud800y", "fresh"))
+        last = self._log_text().rstrip("\n").splitlines()[-1]
+        self.assertTrue(last.endswith("session=s1 キャッシュに使用済みの印を書けず"), msg=last)
+
+    def test_recall_after_consumed_writes_cache_without_consumed(self):
+        hooks._write_session_cache(self.tmpdir, "s1", "P1です", [])
+        hooks._claim_session_cache(self.tmpdir, "s1")
+        self.assertTrue(self._raw().get("consumed"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.cmd_recall({"prompt": "P2です", "session_id": "s1"}, self.tmpdir)
+        raw = self._raw()
+        self.assertNotIn("consumed", raw)
+        self.assertEqual(raw["prompt"], "P2です")
+        self.assertEqual(raw["recent"], ["P1です"])
+
+
 class TestTranscriptExtraction(unittest.TestCase):
     """合成 transcript fixture (実物の内容は写さず、~/.claude/projects/*/*.jsonl で
     確認した構造だけを模す): user 文字列 content 型・user text ブロック型・
@@ -1892,6 +1995,123 @@ class TestPartBStopSkipsAndSubagentGuard(_HooksTestCase):
             hooks.cmd_recall({"prompt": "猫が好きです/", "session_id": "s-main", "agent_id": ""}, self.tmpdir)
         hooks.cmd_stop({"session_id": "s-main", "last_assistant_message": "はい", "agent_id": ""}, self.tmpdir)
         self.assertEqual(self._ledger_turns(), 1)
+
+
+class TestStalePromptPairing(_HooksTestCase):
+    """#16: recall がキャッシュを書けなかった往復で、stop が 1 つ前のプロンプトを組にしない
+    (設計書 2026-11-30-stale-prompt-pairing-design §5 T2)。"""
+
+    P1 = "最初の依頼: README の見出しを整えてください。"
+    R1 = "見出しを整えました。"
+    P2 = "二つ目の依頼: テストを追加してください。"
+    R2 = "テストを追加しました。"
+    STALE_LINE = "skip: キャッシュは前の往復で使用済み"
+
+    def _failed_recall(self, prompt, patcher):
+        with patcher:
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(Exception):
+                    hooks.cmd_recall({"prompt": prompt, "session_id": "s"}, self.tmpdir)
+
+    def _stop(self, assistant, **extra):
+        payload = {"session_id": "s", "last_assistant_message": assistant}
+        payload.update(extra)
+        return hooks.cmd_stop(payload, self.tmpdir)
+
+    def _assert_not_paired(self, outcome):
+        self.assertEqual(outcome, "skip:stale_cache")
+        rows = ledger_rows(self.tmpdir)
+        self.assertEqual([(r["user_text"], r["assistant_text"]) for r in rows], [(self.P1, self.R1)])
+        log = self._log_text()
+        self.assertIn(self.STALE_LINE, log)
+        self.assertNotIn(self.P1, log)
+
+    def _engine_fails(self):
+        from raiya.storage import StateUnreadable
+
+        def boom(*a, **k):
+            raise StateUnreadable("locked")
+
+        return mock.patch.object(hooks, "MemoryEngine", boom)
+
+    def test_stop_after_engine_failure_in_recall_does_not_pair_previous_prompt(self):
+        self._turn("s", self.P1, self.R1)
+        self._failed_recall(self.P2, self._engine_fails())
+        self._assert_not_paired(self._stop(self.R2))
+
+    def test_stop_after_begin_life_failure_in_recall_does_not_pair_previous_prompt(self):
+        from raiya.storage import StateUnreadable
+
+        def boom(engine, session_id):
+            raise StateUnreadable("locked")
+
+        self._turn("s", self.P1, self.R1)
+        self._failed_recall(self.P2, mock.patch.object(MemoryEngine, "begin_life_for_session", boom))
+        self._assert_not_paired(self._stop(self.R2))
+
+    def test_stop_after_context_window_failure_in_recall_does_not_pair_previous_prompt(self):
+        self._turn("s", self.P1, self.R1)
+        self._failed_recall(self.P2, mock.patch.object(hooks, "_context_window", side_effect=RuntimeError("x")))
+        self._assert_not_paired(self._stop(self.R2))
+
+    def _write_transcript(self, entries):
+        path = os.path.join(self.tmpdir, "t.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for role, text in entries:
+                f.write(json.dumps({"type": role, "message": {"role": role, "content": text}}, ensure_ascii=False) + "\n")
+        return path
+
+    def test_stop_after_failed_recall_ignores_transcript_with_next_prompt(self):
+        self._turn("s", self.P1, self.R1)
+        tp = self._write_transcript([("user", self.P1), ("assistant", self.R1), ("user", self.P2), ("assistant", self.R2)])
+        self._failed_recall(self.P2, self._engine_fails())
+        self._assert_not_paired(self._stop(self.R2, transcript_path=tp))
+
+    def test_stop_after_failed_recall_on_harness_prompt_writes_nothing(self):
+        notice = "<task-notification>通知</task-notification>"
+        self._turn("s", self.P1, self.R1)
+        tp = self._write_transcript([("user", self.P1), ("assistant", self.R1), ("user", notice), ("assistant", self.R2)])
+        self._failed_recall(notice, self._engine_fails())
+        self._assert_not_paired(self._stop(self.R2, transcript_path=tp))
+
+    def test_second_stop_without_recall_is_skipped(self):
+        self._turn("s", self.P1, self.R1)
+        self._assert_not_paired(self._stop(self.R2))
+
+    def test_stop_consumes_cache_even_when_it_skips(self):
+        hooks._write_session_cache(self.tmpdir, "s", "/clear")
+        self.assertEqual(self._stop(self.R1), "skip:skippable_user")
+        self.assertEqual(self._stop(self.R2), "skip:stale_cache")
+        hooks._write_session_cache(self.tmpdir, "s", self.P1)
+        self.assertEqual(self._stop("  "), "skip:empty_assistant")
+        self.assertEqual(self._stop(self.R2), "skip:stale_cache")
+        self.assertEqual(ledger_rows(self.tmpdir), [])
+
+    def test_subagent_stop_does_not_consume_parent_cache(self):
+        hooks._write_session_cache(self.tmpdir, "s", self.P1)
+        self.assertEqual(self._stop("委任の返答です", agent_id="agent-1"), "skip:subagent")
+        self.assertEqual(self._stop(self.R1), "ok")
+        self.assertEqual(ledger_rows(self.tmpdir)[-1]["user_text"], self.P1)
+
+    def test_stop_hook_active_does_not_consume_cache(self):
+        hooks._write_session_cache(self.tmpdir, "s", self.P1)
+        self.assertEqual(self._stop(self.R1, stop_hook_active=True), "skip:stop_hook_active")
+        path = os.path.join(hooks._sessions_dir(self.tmpdir), "s.json")
+        with open(path, "r", encoding="utf-8") as f:
+            self.assertNotIn("consumed", json.load(f))
+        self.assertEqual(self._stop(self.R1), "ok")
+        last = ledger_rows(self.tmpdir)[-1]
+        self.assertEqual((last["user_text"], last["assistant_text"]), (self.P1, self.R1))
+
+    def test_stale_cache_skip_is_visible_in_debug_log(self):
+        from raiya import debuglog
+
+        with open(os.path.join(self.tmpdir, "debug"), "w", encoding="utf-8") as f:
+            f.write("1")
+        self._turn("s", self.P1, self.R1)
+        hooks.cmd_stop({"session_id": "s", "last_assistant_message": self.R2}, self.tmpdir, debug_level=1)
+        events = [e for e in debuglog.read_events(self.tmpdir) if e.get("event") == "stop"]
+        self.assertEqual(events[-1]["user_src"], "cache_stale")
 
 
 class TestHooksFailSoftBranches(_HooksTestCase):

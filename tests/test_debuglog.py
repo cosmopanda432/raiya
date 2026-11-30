@@ -378,8 +378,8 @@ class TestLevel0NeverTouchesDebugPath(_TmpCase):
     def test_level0_never_touches_debug_path(self):
         boom = self._forbid()
         payload = {"session_id": "s1", "prompt": "認証の方針を相談したい", "last_assistant_message": "了解"}
-        self.assertEqual(hooks.cmd_recall(payload, self.state), "ok")
         for _ in range(hooks.CONSOLIDATE_EVERY):
+            self.assertEqual(hooks.cmd_recall(payload, self.state), "ok")  # stop ごとに recall を挟む (#16)
             self.assertEqual(hooks.cmd_stop(payload, self.state), "ok")  # 最後の 1 回で統合も走る
         engine = MemoryEngine(state_dir=self.state, new_life=False)
         self.assertEqual(engine.audit()["ledger"]["consolidated_upto"], hooks.CONSOLIDATE_EVERY)

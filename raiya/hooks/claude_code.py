@@ -46,13 +46,18 @@ SessionEnd だけ `"async": true` を付けない (timeout 120 の同期実行)�
       (=統合で圓成實に接地しうる)。
 
 セッションキャッシュ (`$RAIYA_STATE_DIR/sessions/<session_id>.json`
-= {"prompt", "ts", "recent"}):
+= {"prompt", "ts", "recent"} + 任意の "consumed"):
     recall (UserPromptSubmit) が毎回このキャッシュへ prompt を書く(短い/`/`始まりの
     prompt でも書く=キャッシュへの記録と、出力/熏習に使うかどうかの skip 判定は別)。
     `recent` は直前までの (skip 対象でない) プロンプトを古い順に最大
     RECALL_CONTEXT_TURNS 件保持し、そのまま想起の文脈窓になる (現在の prompt は含めない)。
     stop (Stop) は transcript の書込みが非同期で遅延しうるため、まずこのキャッシュを
     読んで user 本文を復元し、無ければ transcript の最後の user 発話へ fallback する。
+    stop は使ったキャッシュへ `"consumed": true` を足す (#16。`prompt`・`ts`・`recent` は
+    読んだまま。recall は鍵の無い dict を丸ごと書くので、recall が書けば未使用に戻る)。
+    使用済みのキャッシュしか無い stop (この往復の recall がキャッシュを書けなかった) は、
+    前の prompt を組にしないよう往復を書かず `skip:stale_cache` を返す (hooks.log に 1 行)。
+    書き手は `prompt`・`ts`・`recent` = recall だけ、`consumed` = stop だけ。
     skip 判定 (空/短い/`/`始まり/harness 注入) は stop 側でも独立に再度行う。
 """
 import json
@@ -156,6 +161,7 @@ def _read_session_cache(state_dir, session_id):
 
 def _read_session_cache_prompt(state_dir, session_id):
     """キャッシュされた prompt を返す。無い/壊れていれば None (transcript fallback へ)。
+    (stop は印を付ける `_claim_session_cache` を使う。これは読むだけの口で、テストが使う。)
 
     非 str の prompt (壊れた/手書きのキャッシュ) は "" へ正規化する: そのまま返すと
     呼び出し側の `_is_skippable_prompt` が `int.strip()` で落ち、fail-soft の catch-all
@@ -167,6 +173,61 @@ def _read_session_cache_prompt(state_dir, session_id):
         return None
     prompt = data.get("prompt")
     return prompt if isinstance(prompt, str) else ""
+
+
+def _read_session_cache_raw(state_dir, session_id):
+    """キャッシュを json.load したままの dict で返す (正規化しない)。sid が不正・無い・壊れている・
+    dict でない・"prompt" が無いときは None。stop の使用済みの印の読み書きだけが使う (#16)。"""
+    session_id = _safe_session_id(session_id)
+    if session_id is None:
+        return None
+    path = os.path.join(_sessions_dir(state_dir), "{}.json".format(session_id))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and "prompt" in data:
+        return data
+    return None
+
+
+def _write_session_cache_raw(state_dir, session_id, data):
+    """`data` をそのままキャッシュへ書く。OSError・ValueError (孤立サロゲート) は False (例外にしない)。makedirs も prune もしない。"""
+    session_id = _safe_session_id(session_id)
+    if session_id is None:
+        return False
+    path = os.path.join(_sessions_dir(state_dir), "{}.json".format(session_id))
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except (OSError, ValueError):  # UnicodeEncodeError (孤立サロゲート) は ValueError の子
+        return False
+    return True
+
+
+def _claim_session_cache(state_dir, session_id):
+    """stop がキャッシュを使う口 (#16)。`(prompt, status)` を返す。status:
+    "absent" (無い/壊れている。prompt は None) / "consumed" (前の stop が使用済み。何も書かない) /
+    "fresh" (未使用。`consumed: true` を足して書き戻してから返す)。
+
+    使用済みのキャッシュは recall だけが作り直せる (recall は鍵の無い dict を丸ごと書く)。
+    stop が使った後に recall が書けなかった往復は、同じ prompt を二度は組にしない。
+    読み直した dict が最初と違う (間に recall が書いた) ときは、新しいキャッシュを潰さない。
+    本文は hooks.log に出さない。stop は `_read_session_cache_prompt` でなくこれを使う。
+    """
+    first = _read_session_cache_raw(state_dir, session_id)
+    if first is None:
+        return None, "absent"
+    prompt = first.get("prompt")
+    prompt = prompt if isinstance(prompt, str) else ""
+    if first.get("consumed") is True:
+        return prompt, "consumed"
+    if _read_session_cache_raw(state_dir, session_id) == first:
+        marked = dict(first, consumed=True)
+        if not _write_session_cache_raw(state_dir, session_id, marked):
+            _log(state_dir, "session={} キャッシュに使用済みの印を書けず".format(_safe_session_id(session_id)))
+    return prompt, "fresh"
 
 
 # --- transcript (JSONL) 抽出 ---
@@ -472,11 +533,15 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
         return transcript_lines
 
     # user 本文: session cache 優先 (recall が書いたもの)、無ければ transcript fallback。
-    user_text = _read_session_cache_prompt(state_dir, session_id)
+    # キャッシュは使うと「使用済み」の印が付く (#16)。使用済みのキャッシュしか無い stop は、
+    # この往復の recall がキャッシュを書けていない = 前の prompt を組にしてしまうので書かない。
+    user_text, cache_status = _claim_session_cache(state_dir, session_id)
     user_src = "cache"
-    if user_text is None:
+    if cache_status == "absent":
         user_text = _find_last_user_text(_transcript())
         user_src = "transcript"
+    elif cache_status == "consumed":
+        user_src = "cache_stale"
     if dbg is not None:
         # 受け取った本文 (stop 自身の strip_private 等の前)。cache 経由なら recall が private を
         # 剥がした後なので private は無く、transcript 経由のときだけ含みうる (設計書 §9.1)。
@@ -484,6 +549,10 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
             reached=True, user_src=user_src, user_text_raw=user_text, user_len=len(user_text),
             transcript_read=transcript_lines is not None,
         )
+
+    if cache_status == "consumed":
+        _log(state_dir, "session={} skip: キャッシュは前の往復で使用済み (この往復の recall が書いていない)".format(_safe_session_id(session_id)))
+        return "skip:stale_cache"
 
     # skip 判定は stop 側でも独立に再度行う (session cache 経由でも transcript
     # fallback でも、空/短い/スラッシュコマンド/harness 注入は台帳にも載せない)。

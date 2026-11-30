@@ -1770,6 +1770,8 @@ class TestHooksAndMcpProject(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             hooks.cmd_recall({"prompt": "state の置き場所を決めた", "session_id": "s1", "cwd": os.path.join(self.repo, "sub")}, self.state)
         hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "了解", "cwd": os.path.join(self.repo, "sub")}, self.state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.cmd_recall({"prompt": "二つ目の話を始める", "session_id": "s1"}, self.state)  # cwd 無し (stop ごとに recall を挟む, #16)
         hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "了解"}, self.state)  # cwd 無し
         eng = MemoryEngine(state_dir=self.state, new_life=False)
         rows = eng.ledger.tail(2)
