@@ -95,6 +95,56 @@ class TestNoSaveCallInRaiya(unittest.TestCase):
                         offenders.append("{}:{}".format(os.path.relpath(path, BASE), node.lineno))
         self.assertEqual(offenders, [])
 
+    # raiya/ の中の「`commit` 属性の呼び出し」と「`commit_store` の呼び出し」の許可リスト (formal-verification-e1 §1 の 3a)。
+    # `store.commit()` → `SqliteBackend.commit_store` は区間の外のもう 1 つの書き込み口。
+    # 今の raiya/ に `.commit(` の呼び出しは 0 件 (standalone の呼び手は tests / scripts だけ)。
+    ALLOWED_COMMIT_CALLS = frozenset()
+    # `commit_store` を呼んでよいのは、3 つのストアの `commit` メソッドだけ。
+    ALLOWED_COMMIT_STORE_CALLS = frozenset({
+        ("alaya.py", "AlayaStore.commit"),
+        ("manas.py", "ManasStore.commit"),
+        ("ledger.py", "LedgerStore.commit"),
+    })
+
+    @staticmethod
+    def _calls_by_attr(attr_names):
+        """raiya/ の全 .py から、属性名が attr_names の呼び出しを (ファイル名, 囲む関数の名前, 行) で集める。"""
+        found = []
+        for root, _, files in os.walk(os.path.join(BASE, "raiya")):
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+
+                def visit(node, scope):
+                    for child in ast.iter_child_nodes(node):
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            visit(child, scope + [child.name])
+                            continue
+                        if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                                and child.func.attr in attr_names):
+                            found.append((os.path.relpath(path, os.path.join(BASE, "raiya")),
+                                          ".".join(scope), child.lineno))
+                        visit(child, scope)
+
+                visit(tree, [])
+        return found
+
+    def test_no_commit_call_anywhere_in_raiya(self):
+        offenders = ["{}:{} ({})".format(f, line, scope) for f, scope, line in self._calls_by_attr(("commit",))
+                     if (f, scope) not in self.ALLOWED_COMMIT_CALLS]
+        self.assertEqual(offenders, [])
+
+    def test_commit_store_is_called_only_from_the_three_store_commit_methods(self):
+        found = self._calls_by_attr(("commit_store",))
+        offenders = ["{}:{} ({})".format(f, line, scope) for f, scope, line in found
+                     if (f, scope) not in self.ALLOWED_COMMIT_STORE_CALLS]
+        self.assertEqual(offenders, [])
+        # 許可リストの項が実在する (リストが古びて空の許可になっていない)
+        self.assertEqual({(f, scope) for f, scope, _ in found}, set(self.ALLOWED_COMMIT_STORE_CALLS))
+
     def test_imprint_has_no_save_parameter(self):
         import inspect
 

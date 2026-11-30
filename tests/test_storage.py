@@ -99,7 +99,10 @@ class _Case(unittest.TestCase):
 
 
 class TestNoBackendImport(unittest.TestCase):
-    NAMES = ("storage.py", "snapshot.py", "mcp_server.py", "debuglog.py")
+    # alaya・manas・ledger・sansho・project・lock は、mcp_server の recall / imprint 経路で実行時に読み込まれる
+    # (formal-verification-e1 §1 の 5c: 関数内の遅延 import が無いことを AST で固定する)。
+    NAMES = ("storage.py", "snapshot.py", "mcp_server.py", "debuglog.py",
+             "alaya.py", "manas.py", "ledger.py", "sansho.py", "project.py", "lock.py")
 
     def test_none_of_them_import_backend_anywhere(self):
         for name in self.NAMES:
