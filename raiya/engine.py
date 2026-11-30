@@ -208,7 +208,10 @@ class MemoryEngine:
         """
         # 区間 (lock → 再読込 → op → 保存) は backend が持つ。op が例外なら何も保存しない (動詞全体のロールバック)。
         with self._backend.section(write=True, with_ledger=with_ledger):
-            return op()
+            result = op()
+        # op と COMMIT が成功した後だけ、読み直した life を属性に写す (#14。例外なら直前の値が残る)。
+        self.life = self.alaya.current_life
+        return result
 
     def _read_locked(self, op, with_ledger=False):
         """lock 取得 -> ディスクから再読込 -> op() 実行 -> 解放。**save しない** (inspect spec §3)。
@@ -219,7 +222,9 @@ class MemoryEngine:
         op は状態を変えてはならない (変えても保存されず、区間の終わりの ROLLBACK で消える)。
         """
         with self._backend.section(write=False, with_ledger=with_ledger):
-            return op()
+            result = op()
+        self.life = self.alaya.current_life
+        return result
 
     def begin_new_life(self):
         """新しい生を開始する (hooks 専用動詞。記憶機能設計書 波4)。決定論。
@@ -233,8 +238,22 @@ class MemoryEngine:
         def _op():
             return self.alaya.begin_new_life()
 
-        self.life = self._locked(_op)
+        self._locked(_op)  # self.life は _locked が区間ごとに更新する
         return self.life
+
+    def begin_life_for_session(self, session_id):
+        """この session_id の生を、まだ始めていなければ 1 度だけ始める (hooks 専用の内部動詞。#13)。始めたら True。
+
+        「始めたか」は `raiya.db` の追記専用の表 `session_lives` に記す (`sessions/` のファイルではない)。
+        先に読む区間で照会し、在れば終わる (書かない)。無いときだけ書く区間で照会し直し、生を進めて記帳する
+        (調べることと進めることは 1 回の COMMIT)。`session_id` が str でない・空なら ValueError で何も書かない。
+        """
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id は空でない文字列で指定してください")
+        if self._read_locked(lambda: self.alaya.session_began(session_id)):
+            return False
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        return self._locked(lambda: self.alaya.begin_life_for_session(session_id, ts))
 
     # --- 決定論 (§4.2) ---
     def recall(self, text, context=None, project=None, session_start=False, session_id=None):
@@ -273,7 +292,7 @@ class MemoryEngine:
             fired = [copy.deepcopy(s) for s in fired_seeds]
             resume = self.alaya.resume_point(project) if session_start else None
             composed = self.manas.inject_composed(
-                fired, self.life, entries=verdicts["entries"], entry_total=verdicts["entry_total"],
+                fired, self.alaya.current_life, entries=verdicts["entries"], entry_total=verdicts["entry_total"],
                 siblings=verdicts["siblings"], global_counts=verdicts["global_counts"], resume=resume,
                 ts=ts,
                 session_id=session_id if isinstance(session_id, str) else None,
@@ -401,7 +420,7 @@ class MemoryEngine:
             raise ValueError("report は空でない文字列で指定してください")
 
         def _op():
-            self.manas.record_introspection(self.life, report)
+            self.manas.record_introspection(self.alaya.current_life, report)
             new_weight = self.manas.reduce_ego_weight()
             return {"ego_weight": new_weight}
 

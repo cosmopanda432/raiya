@@ -267,15 +267,9 @@ def _emit_consolidate(state_dir, debug_level, sub, session_id, dbg, started, par
 
 # --- セッションの印 (raiya-hook・設計書 §2.7) ---
 # `sessions/<safe_id>.json` = {"ts"} だけ。Claude Code adapter のキャッシュ ({prompt, ts, recent}) とは
-# 別物で、`_read_session_cache` はこれを読まない ("prompt" が無い)。印がある <=> この session で
-# 生を進めた、を保つため、生を進めたときにだけ書く。
-
-
-def has_session_mark(state_dir, session_id):
-    safe = _safe_session_id(session_id)
-    if safe is None:
-        return False
-    return os.path.exists(os.path.join(_sessions_dir(state_dir), "{}.json".format(safe)))
+# 別物で、`_read_session_cache` はこれを読まない ("prompt" が無い)。印は観測用: 生を始めたかは
+# `raiya.db` の `session_lives` で決まり (#13)、印の有無・書き込みの失敗・刈り込みは生の数に効かない。
+# 生を進めたときにだけ書く。
 
 
 def write_session_mark(state_dir, session_id):

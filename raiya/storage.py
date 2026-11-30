@@ -90,6 +90,17 @@ CREATE INDEX imprint_log_seed ON imprint_log(seed_id);
 """
 
 
+# 追記専用の表 `session_lives` (#13): 「この session で生を始めたか」の記帳。SCHEMA / REQUIRED_TABLES には入れず、
+# 最初に書くときに flush_alaya が同じトランザクションの中で作る (user_version は上げない)。表の無い DB はそのまま読める。
+SESSION_LIVES_DDL = (
+    "CREATE TABLE IF NOT EXISTS session_lives(session_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+    "CREATE TRIGGER IF NOT EXISTS session_lives_no_update BEFORE UPDATE ON session_lives "
+    "BEGIN SELECT RAISE(ABORT, 'session_lives is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS session_lives_no_delete BEFORE DELETE ON session_lives "
+    "BEGIN SELECT RAISE(ABORT, 'session_lives is append-only'); END",
+)
+
+
 def _trigger_sql():
     out = []
     for table in ("ledger", "ledger_rejects", "introspections", "imprint_log"):
@@ -400,6 +411,7 @@ def load_alaya(conn, store, write=True):
     store.imprint_log_warning = None
     store._imprint_log_pending = []
     store._quarantine_pending = []
+    store._session_lives_pending = []
     store._snap = {
         "write": write,  # 読む区間の snapshot は texts が空: flush に使えない (flush_alaya が明示的に拒む)
         "positions": positions,
@@ -530,6 +542,12 @@ def flush_alaya(conn, store):
         for entry in store._imprint_log_pending:
             conn.execute("INSERT INTO imprint_log(seed_id, body) VALUES (?, ?)", (_log_seed_id(entry), _dumps(entry)))
         store._imprint_log_pending = []
+    if store._session_lives_pending:
+        for stmt in SESSION_LIVES_DDL:
+            conn.execute(stmt)
+        for entry in store._session_lives_pending:
+            conn.execute("INSERT INTO session_lives(session_id, body) VALUES (?, ?)", (entry["session_id"], _dumps(entry)))
+        store._session_lives_pending = []
 
 
 def flush_manas(conn, store):
@@ -613,6 +631,7 @@ class SqliteBackend:
         for store in (self.alaya, self.manas, self.ledger):
             store._backend = self
         self.alaya._imprint_log_reader = self._read_imprint_log
+        self.alaya._session_began_reader = self.session_began
         self.ledger._row_reader = self._ledger_bodies
         return self.alaya, self.manas, self.ledger
 
@@ -674,6 +693,16 @@ class SqliteBackend:
         try:
             with self._reading() as conn:
                 return [r[0] for r in conn.execute("SELECT body FROM ledger ORDER BY id, seq")]
+        except sqlite3.Error as e:
+            raise self._unreadable(e) from e
+
+    def session_began(self, session_id):
+        """`session_lives` に session_id の行が在るか (区間の中では区間の接続で。表が無ければ False)。body は解釈しない。"""
+        try:
+            with self._reading() as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_lives'").fetchone() is None:
+                    return False
+                return conn.execute("SELECT 1 FROM session_lives WHERE session_id=?", (session_id,)).fetchone() is not None
         except sqlite3.Error as e:
             raise self._unreadable(e) from e
 

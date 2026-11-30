@@ -348,30 +348,33 @@ def _cmd_recall(payload, state_dir, dbg):
     # 台帳では stop/record_turn が根拠から剥がす。
     prompt = strip_private(prompt)
 
-    # このセッションの最初のプロンプトか (=sessions/<session_id>.json がまだ無いか) を
-    # 書込前に判定する。session_id が無い/不正な入力では生を進めない
-    # (_safe_session_id が None を返す=判定不能のため False のまま)。
+    # session_id が無い/不正な入力では生を進めない (_safe_session_id が None を返す=判定不能)。
     safe_session_id = _safe_session_id(session_id)
-    is_first_prompt_of_session = safe_session_id is not None and not os.path.exists(
-        os.path.join(_sessions_dir(state_dir), "{}.json".format(safe_session_id))
-    )
 
     # 状態 DB を読めない (P11) ときに sessions/ を作らないよう、engine の構築 (= DB の検査) は
-    # キャッシュ書込より前に行う。is_first_prompt_of_session は上でキャッシュの不在から判定済み。
+    # キャッシュ書込より前に行う。
     # hooks は毎ターン新規プロセスで MemoryEngine を構築するため、既定の new_life=True の
     # ままだと「1 ターン=1 生」になる。改修4 で種子は削除も減衰もされなくなった
     # (KUN-3 恒隨轉) ので生を二重計上しても種が消えることはもう無いが、planted_at /
     # miss_streak (連続不発芽の生の数) と末那識の注入ログは今も生を単位に数えるため、
-    # 二重計上すれば観測値がそのまま狂う。new_life=False で構築し、このセッションの
-    # 最初のプロンプトのときだけ明示的に begin_new_life() を1回呼ぶことで
-    # 「1 生=1 Claude Code セッション」を保つ (CLI/MCP は既定 True のまま不変)。
-    # engine_ms は構築 + begin_new_life だけ (間のキャッシュ I/O を含めない)。
+    # 二重計上すれば観測値がそのまま狂う。new_life=False で構築し、この session の生を
+    # まだ始めていないときだけ begin_life_for_session() で 1 度始める
+    # (「1 生=1 Claude Code セッション」。CLI/MCP は既定 True のまま不変)。
+    # 「始めたか」は raiya.db の `session_lives` で決まる (#13): sessions/ のキャッシュの
+    # 書き込みの失敗・刈り込みは生の数に効かない。
+    # engine_ms は構築 + begin_life_for_session だけ (間のキャッシュ I/O を含めない)。
     if dbg is not None:
-        # 構築に失敗してもレベル 2 に prompt / session_start が残るよう、構築より前に入れる。
-        dbg.update(prompt=prompt, session_start=is_first_prompt_of_session)
+        dbg["prompt"] = prompt  # 構築に失敗してもレベル 2 に prompt が残るよう、構築より前に入れる
     engine_started = time.monotonic() if dbg is not None else None
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
     engine_ms = _ms(engine_started) if dbg is not None else 0
+    life_started = time.monotonic() if dbg is not None else None
+    is_first_prompt_of_session = (
+        engine.begin_life_for_session(safe_session_id) if safe_session_id is not None else False
+    )
+    if dbg is not None:
+        dbg.update(session_start=is_first_prompt_of_session)
+        dbg.update(engine_ms=engine_ms + _ms(life_started), life=engine.life, life_begun=is_first_prompt_of_session)
     # skip 判定 (空/短い/スラッシュ/harness 注入) に関わらずキャッシュへ書く。stop 側が
     # transcript の非同期書込遅延を避けてこのキャッシュを主に読むための素材として残す
     # (skip 判定そのものは stop 側で改めて行う)。skip 対象のプロンプトは文脈窓 (recent)
@@ -383,12 +386,6 @@ def _cmd_recall(payload, state_dir, dbg):
     _write_session_cache(state_dir, session_id, prompt, context)
     if dbg is not None:
         dbg.update(context=context, context_n=len(context))
-
-    life_started = time.monotonic() if dbg is not None else None
-    if is_first_prompt_of_session:
-        engine.begin_new_life()
-    if dbg is not None:
-        dbg.update(engine_ms=engine_ms + _ms(life_started), life=engine.life, life_begun=is_first_prompt_of_session)
 
     if _is_skippable_prompt(prompt):
         if dbg is not None:

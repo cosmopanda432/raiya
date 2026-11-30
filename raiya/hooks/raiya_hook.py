@@ -32,7 +32,7 @@ from ..ledger import strip_pasted, strip_private
 from ..project import resolve_project
 from .core import (
     CONSOLIDATE_EVERY, RECALL_CONTEXT_TURNS, TRUNCATE_LIMIT, _exc_summary, _is_skippable_prompt, _log, _ms,
-    _run_consolidation, _safe_session_id, _stderr_line, has_session_mark, prepare_record, write_session_mark,
+    _run_consolidation, _safe_session_id, _stderr_line, prepare_record, write_session_mark,
 )
 
 CONTRACT_VERSION = 1
@@ -255,18 +255,19 @@ def _do_recall(args, state_dir, dbg=None):
             context.append(_clean(item))
     context = context[-RECALL_CONTEXT_TURNS:]
 
-    # 実効の session_start (設計書 §2.7): stdin が true、session_id が使え、印がまだ無い。
-    effective_start = args["session_start"] and safe_session_id is not None and not has_session_mark(
-        state_dir, safe_session_id)
+    # 実効の session_start (設計書 §2.7): stdin が true、session_id が使え、DB にその session の記帳 (`session_lives`) が
+    # まだ無い (#13)。印 (`sessions/<id>.json`) は観測用で、生を始めるかは決めない。
+    want_start = args["session_start"] and safe_session_id is not None
     if dbg is not None:
+        # 構築に失敗してもレベル 2 に prompt / context が残るよう、構築より前に入れる。
         dbg.update(prompt_raw=_clean(raw_prompt), prompt=prompt, context=context, context_n=len(context),
-                   session_start=bool(effective_start), cwd_given=bool(args["cwd"]))
+                   cwd_given=bool(args["cwd"]))
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
-    if effective_start:
-        engine.begin_new_life()
-        write_session_mark(state_dir, safe_session_id)  # 生を進めたときにだけ書く (印 <=> 生を進めた)
+    begun = engine.begin_life_for_session(safe_session_id) if want_start else False
+    if begun:
+        write_session_mark(state_dir, safe_session_id)  # 観測用。書けなくても生の数には効かない
     if dbg is not None:
-        dbg.update(life=engine.life, life_begun=bool(effective_start))
+        dbg.update(session_start=bool(begun), life=engine.life, life_begun=bool(begun))
 
     if prompt_skippable:
         if dbg is not None:
@@ -276,7 +277,7 @@ def _do_recall(args, state_dir, dbg=None):
     project = resolve_project(args["cwd"])
     recall_started = time.monotonic()
     recalled = engine.recall(
-        prompt, context=context, project=project, session_start=effective_start, session_id=safe_session_id,
+        prompt, context=context, project=project, session_start=begun, session_id=safe_session_id,
     )
     if dbg is not None:
         resume_ = recalled.get("resume")
@@ -301,7 +302,7 @@ def _do_recall(args, state_dir, dbg=None):
         resume={"id": resume.get("id")} if isinstance(resume, dict) else None,
         project=project,
         life=engine.life,
-        life_begun=bool(effective_start),
+        life_begun=bool(begun),
         warnings=[w for w in (recalled.get("alaya_warning"), recalled.get("manas_warning")) if w is not None],
         context_turns=RECALL_CONTEXT_TURNS,
     )

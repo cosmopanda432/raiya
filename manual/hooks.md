@@ -84,8 +84,9 @@
   (`planted_at` / 連続不発芽の観測カウンタ `miss_streak` / 末那識の注入ログ) の意味論が
   そのまま狂う。そのため hooks は `MemoryEngine(..., new_life=False)` で構築し、
   `recall` (UserPromptSubmit) がその Claude Code セッションの**最初のプロンプトのとき
-  (`sessions/<session_id>.json` がまだ無いとき) だけ** `engine.begin_new_life()` を
-  1回呼ぶ。`stop` は生を進めない。`session_id` が無い/不正な入力では生を進めない。
+  (`raiya.db` の表 `session_lives` にその session_id の記帳がまだ無いとき) だけ**生を 1 回進める。
+  記帳を調べることと、生を進めて記帳することは 1 回の COMMIT で行うので、`sessions/<session_id>.json`
+  が書けなくても刈られても、同じセッションで生が二重に進むことはない (#13)。`stop` は生を進めない。`session_id` が無い/不正な入力では生を進めない。
   これにより「1 生=1 セッション」が保たれる。**MCP サーバ (`mcp_server.py`) もこれに
   合わせて `MemoryEngine(new_life=False)` で構築する** (下記[「MCP サーバとして」](usage.md)節参照):
   以前はサーバ起動のたびに (`claude mcp list` の health check=initialize だけで終了する

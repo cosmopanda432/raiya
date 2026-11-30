@@ -559,6 +559,84 @@ class TestRecallContextReachesEngine(_HookTestCase):
         self.assertEqual(engine.recall.call_args[1]["context"], ["turn A"])
 
 
+class TestLifeSurvivesMarkLoss(_HookTestCase):
+    """#13: raiya-hook の実効の session_start は「stdin が true・session_id が使える・DB に記帳が無い」。
+    印 (`sessions/<id>.json`) の書き込みの失敗・刈り込みは、生の数に効かない。"""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        patcher = mock.patch.dict(os.environ, {"RAIYA_CONFIG": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _do(self, sid):
+        from raiya.hooks import raiya_hook
+        args = {"session_id": sid, "cwd": None, "prompt": "猫が好きです。よろしく", "context": [], "session_start": True}
+        return raiya_hook._do_recall(args, self.state)
+
+    def _life(self):
+        from raiya.engine import MemoryEngine
+        return MemoryEngine(state_dir=self.state, new_life=False).life
+
+    def test_mark_write_failure_does_not_begin_life_on_each_session_start(self):
+        from unittest import mock
+        from tests.test_hooks_claude_code import _selective_open_failure
+        lives, begun = [], []
+        with mock.patch("builtins.open", side_effect=_selective_open_failure(os.path.join(self.state, "sessions"))):
+            for _ in range(3):
+                out = self._do("sessC")
+                begun.append(out["life_begun"])
+                lives.append(self._life())
+        self.assertEqual(lives, [1, 1, 1])
+        self.assertEqual(begun, [True, False, False])
+
+    def test_pruned_mark_does_not_begin_a_second_life(self):
+        sessions = os.path.join(self.state, "sessions")
+        self._do("s00")
+        os.utime(os.path.join(sessions, "s00.json"), (1, 1))
+        for i in range(1, 51):
+            self._do("s%02d" % i)
+        self.assertFalse(os.path.exists(os.path.join(sessions, "s00.json")))
+        self.assertEqual(self._life(), 51)
+        out = self._do("s00")
+        self.assertIs(out["life_begun"], False)
+        self.assertEqual(self._life(), 51)
+
+    def test_state_unreadable_from_begin_is_fail_and_exit_0(self):
+        # begin_life_for_session が StateUnreadable("busy") を出す (T_FAIL=1 の子プロセスだけ patch)。
+        code = (
+            "import os, sys\n"
+            "from raiya import storage\n"
+            "from raiya.engine import MemoryEngine\n"
+            "if os.environ.get('T_FAIL'):\n"
+            "    def f(self, sid):\n"
+            "        raise storage.StateUnreadable('busy', 'SENTINEL_BODY_本文')\n"
+            "    MemoryEngine.begin_life_for_session = f\n"
+            "from raiya.hooks import raiya_hook\n"
+            "raiya_hook.main(['recall'])\n"
+        )
+        stdin = json.dumps({"contract_version": 1, "session_id": "sF", "prompt": "hello",
+                            "session_start": True}).encode("utf-8")
+
+        def run(fail):
+            return subprocess.run([sys.executable, "-c", code], input=stdin, capture_output=True, cwd=self.root,
+                                  env=self._env(extra={"T_FAIL": "1"} if fail else None), timeout=60)
+
+        first = run(True)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+        self.assertEqual(self._out(first), {"contract_version": 1, "outcome": "fail:StateUnreadable"})
+        self.assertEqual(self._hooks_log_lines().__len__(), 1)
+        self.assertIn("状態DB 読めず category=busy", self._hooks_log_lines()[0])
+        self.assertNotIn("SENTINEL_BODY", "\n".join(self._hooks_log_lines()))
+        self.assertEqual(self._snapshot("sF"), {"ledger": 0, "life": 0, "manas": 0, "sessions": False})
+        second = run(False)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+        out = self._out(second)
+        self.assertIs(out["life_begun"], True)
+        self.assertEqual(self._snapshot("sF")["life"], 1)
+
+
 class TestSurrogatesAndLogging(_HookTestCase):
     def test_surrogate_session_id_with_type_error_is_exit_2_with_one_log_line(self):
         result = self._run("recall", b'{"contract_version":1,"session_id":"a\\ud800","prompt":3}')

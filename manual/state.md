@@ -18,7 +18,7 @@
 ```
 
 `raiya.db` の表: `meta` (台帳のカーソル `ledger.next_id` / `ledger.consolidated_upto`、`alaya.life` など) / `seeds` / `quarantine` /
-`ledger` (1 行 = 1 往復。削除も上書きもしない) / `ledger_rejects` / `manas_log` / `introspections` / `imprint_log` (熏習の全決定ログ、追記専用)。
+`ledger` (1 行 = 1 往復。削除も上書きもしない) / `ledger_rejects` / `manas_log` / `introspections` / `imprint_log` (熏習の全決定ログ、追記専用) / `session_lives` (生を始めた Claude Code セッションの記帳、追記専用。最初の記帳のときに作られる)。
 追記専用の表は UPDATE / DELETE をトリガで拒む。書き込みは動詞ごとに 1 トランザクション (flock → 読み込み → 動詞 → 差分だけ書く → COMMIT)
 で、動詞が例外で終われば何も書かれない。`raiya-inspect` / `audit` などの読む動詞は `mode=ro` で開き何も書かない。
 

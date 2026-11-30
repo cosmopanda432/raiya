@@ -1998,6 +1998,88 @@ class TestHooksFailSoftBranches(_HooksTestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
 
+class TestLifeSurvivesSessionCacheLoss(_HooksTestCase):
+    """#13: 「この session で生を始めたか」は raiya.db の `session_lives` で決まる。sessions/ のキャッシュの
+    書き込みの失敗・刈り込み・置けない dir は、生の数に効かない。"""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["RAIYA_CONFIG"] = ""
+
+    def _life(self):
+        return MemoryEngine(state_dir=self.tmpdir, new_life=False).life
+
+    def _recall(self, session_id):
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.cmd_recall({"prompt": "猫が好きです。よろしく", "session_id": session_id}, self.tmpdir)
+
+    def test_cache_write_failure_does_not_begin_a_life_each_prompt(self):
+        lives = []
+        with mock.patch("builtins.open", side_effect=_selective_open_failure(os.path.join(self.tmpdir, "sessions"))):
+            for _ in range(3):
+                self._recall("sessA")
+                lives.append(self._life())
+        self.assertEqual(lives, [1, 1, 1])
+
+    def test_pruned_cache_does_not_begin_a_second_life(self):
+        sessions = os.path.join(self.tmpdir, "sessions")
+        self._recall("s00")
+        os.utime(os.path.join(sessions, "s00.json"), (1, 1))  # 最も古くする (刈り込みの順は mtime)
+        for i in range(1, 51):
+            self._recall("s%02d" % i)
+        self.assertFalse(os.path.exists(os.path.join(sessions, "s00.json")))
+        self.assertEqual(self._life(), 51)
+        self._recall("s00")
+        self.assertEqual(self._life(), 51)
+
+    def test_no_sessions_dir_is_needed_to_begin_exactly_once(self):
+        with open(os.path.join(self.tmpdir, "sessions"), "w", encoding="utf-8") as f:
+            f.write("not a directory")  # sessions/ を作れなくする
+        for sid in ("sA", "sA", "sB", "sB"):
+            self._recall(sid)
+        self.assertEqual(self._life(), 2)
+
+    def test_session_open_across_upgrade_begins_at_most_one_extra_life(self):
+        # 裁定 4: アップグレードの時点で開いていた session (キャッシュはあるが記帳が無い) は 1 度だけ余分に始まる。
+        sessions = os.path.join(self.tmpdir, "sessions")
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, "sX.json"), "w", encoding="utf-8") as f:
+            json.dump({"prompt": "p", "ts": 1, "recent": []}, f)
+        self._recall("sX")
+        self._recall("sX")
+        self.assertEqual(self._life(), 1)
+
+    def test_state_unreadable_on_first_prompt_begins_on_the_next_one(self):
+        from raiya.storage import StateUnreadable
+
+        real = MemoryEngine.begin_life_for_session
+        calls = []
+
+        def flaky(engine, session_id):
+            calls.append(session_id)
+            if len(calls) == 1:
+                raise StateUnreadable("busy")
+            return real(engine, session_id)
+
+        os.environ["RAIYA_STATE_DIR"] = self.tmpdir
+        os.environ.pop("RAIYA_HOOK_ACTIVE", None)
+        os.environ.pop("RAIYA_HOOKS", None)
+        lives = []
+        original_stdin = sys.stdin
+        try:
+            with mock.patch.object(MemoryEngine, "begin_life_for_session", flaky):
+                for _ in range(2):
+                    sys.stdin = io.StringIO(json.dumps({"prompt": "猫が好きです。よろしく", "session_id": "sQ"}))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        hooks.main(["recall"])
+                    lives.append(self._life())
+        finally:
+            sys.stdin = original_stdin
+        self.assertEqual(lives, [0, 1])
+        with open(os.path.join(self.tmpdir, "hooks.log"), encoding="utf-8") as f:
+            self.assertEqual(f.read().count("状態DB 読めず category=busy"), 1)
+
+
 def _selective_open_failure(blocked_prefix):
     """blocked_prefix 配下のファイルを開くときだけ OSError にする open の代替。"""
     real_open = open
