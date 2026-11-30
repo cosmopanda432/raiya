@@ -24,6 +24,8 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 検査の順は 再帰ガード (`RAIYA_HOOK_ACTIVE=1` / `RAIYA_HOOKS=0` は stdin を読む前に `skip:guard`) → 設定ファイル /
 `state_dir` (失われていれば `skip:state_dir_lost`) → 旧 JSON 版の state (`skip:legacy_state`) → verb → stdin →
 版 → 未知の欄 → 型 で、前の段で止まったときは何も書かない (不明な verb でも旧 state なら exit 2 ではなく skip)。
+例外は `<state_dir>/debug` フラグがあるときの `debug.log` で、再帰ガードで止まった経路も拒否の経路もそこには書く (再帰ガードの経路は設定ファイルを読む前なので、`RAIYA_STATE_DIR` か `./state` の `debug` だけを見る)。
+`compact` の必須欄 (`window_ledger_ids` / `prompt`) の欠けは、型の段の中で `refused:field` になる (`recall` / `record` の必須欄の欠けは `refused:type`)。
 `session_id` / `cwd` は null を受けるが、`tool_refs` / `grounding_text` の null は型違反 (exit 2)。`compact` の `window_ledger_ids` / `prompt` / `budget_chars` も null は型違反 (exit 2)。契約 fixture: `tests/fixtures/raiya_hook_contract_v1/`。
 `compact` は `window_ledger_ids` (int[]・必須・1000 件まで) と `prompt` (必須・skippable でも skip にしない) と任意の `budget_chars` (int ≥ 0。null・bool・負は `refused:type`) を取り、
 `keep` / `elided` / `unknown_ids` / `narrative` / `cut` / `chars` / `budget_chars` / `window_sessions` / `project` / `warnings` を返す (何も書かない)。
