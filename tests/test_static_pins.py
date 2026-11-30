@@ -1008,6 +1008,164 @@ class TestClaudeCodeHooksMainSwallowsEveryException(unittest.TestCase):
                          ["else / finally がある"])
 
 
+# --- 6b: raiya_hook の process を終わらせる名は main の最後の `sys.exit(code)` 1 件だけ -------------------
+def _is_exit_name_node(node):
+    """claude_code.py / core.py の固定と同じ名の集合 (`sys`/`os` の `.exit`/`._exit`、Name の SystemExit/exit/quit)。"""
+    if isinstance(node, ast.Attribute) and node.attr in ("exit", "_exit") and isinstance(node.value, ast.Name) \
+            and node.value.id in ("sys", "os"):
+        return True
+    return isinstance(node, ast.Name) and node.id in ("SystemExit", "exit", "quit")
+
+
+def _raiya_hook_exit_problems(src):
+    """exit の名が `main` の最後の文 `sys.exit(code)` 1 件だけで、`code` が `run(argv)` か handler の `code = 0` だけで決まる形から外れた点。"""
+    tree = ast.parse(src)
+    problems = []
+    hits = [n for n in ast.walk(tree) if _is_exit_name_node(n)]
+    if len(hits) != 1:
+        problems.append("exit の名が 1 件でない ({} 件)".format(len(hits)))
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"]
+    if len(mains) != 1:
+        return problems + ["main が 1 つでない"]
+    body = list(mains[0].body)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    if not body or ast.unparse(body[-1]) != "sys.exit(code)":
+        problems.append("main の最後の文が `sys.exit(code)` でない")
+    if len(body) != 2 or not isinstance(body[0], ast.Try):
+        problems.append("main の本体が try と最後の sys.exit(code) の 2 文でない")
+    else:
+        t = body[0]
+        if [ast.unparse(s) for s in t.body] != ["code = run(argv)"]:
+            problems.append("try の本体が `code = run(argv)` だけでない")
+        if len(t.handlers) != 1 or t.handlers[0].type is None or ast.unparse(t.handlers[0].type) != "Exception":
+            problems.append("handler が `except Exception` 1 つだけでない")
+        if t.handlers:
+            # handler の本体は「内側の try (`except Exception: pass` だけ・else/finally なし) + `code = 0`」の 2 文。
+            # 内側の try の本体 (`_emit(...)`) は中身を縛らない: Exception は内側の handler が受けるので、何を書いても
+            # 次の `code = 0` に届く (BaseException は固定の外)。
+            hb = t.handlers[0].body
+            inner_ok = (len(hb) == 2 and isinstance(hb[0], ast.Try) and len(hb[0].handlers) == 1
+                        and hb[0].handlers[0].type is not None
+                        and ast.unparse(hb[0].handlers[0].type) == "Exception"
+                        and [ast.unparse(x) for x in hb[0].handlers[0].body] == ["pass"]
+                        and not hb[0].orelse and not hb[0].finalbody and ast.unparse(hb[1]) == "code = 0")
+            if not inner_ok:
+                problems.append("handler の本体が「内側の try (except Exception: pass だけ) と `code = 0`」の 2 文でない")
+        if t.orelse or t.finalbody:
+            problems.append("else / finally がある")
+    stores = [n for n in ast.walk(mains[0]) if isinstance(n, ast.Name) and n.id == "code"
+              and isinstance(n.ctx, (ast.Store, ast.Del))]
+    if len(stores) != 2:
+        problems.append("main の中の `code` への代入が 2 つでない ({} 個)".format(len(stores)))
+    if any(isinstance(n, ast.ExceptHandler) and n.name == "code" for n in ast.walk(mains[0])):
+        problems.append("`except … as code` が `code` を束縛する")
+    if any(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(mains[0])):
+        problems.append("main が return / raise を持つ")
+    guard = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'"]
+    if len(guard) != 1 or [ast.unparse(s) for s in guard[0].body] != ["main()"] or guard[0].orelse:
+        problems.append("`if __name__ == '__main__'` が `main()` だけでない")
+    return problems
+
+
+class TestRaiyaHookExitsOnlyAtTheEndOfMain(unittest.TestCase):
+    # raiya-hook は exit 2 (契約拒否) を出す。process を終わらせる名は main の最後の `sys.exit(code)` だけで、
+    # code は `run(argv)` の返り値か、Exception を受けた handler の `code = 0` のどちらかでしか決まらない (不変条件 6)。
+    # BaseException (KeyboardInterrupt・SystemExit)・import の失敗・シグナルは固定の外 (claude_code 側と同じ)。
+    # 別名 import (`from sys import exit as bye`・`import sys as s`)・`getattr(sys, 'exit')` も固定の外 (claude_code 側と同じ)。
+    def test_exit_name_is_only_the_last_statement_of_main(self):
+        with open(os.path.join(RAIYA, "hooks/raiya_hook.py"), "r", encoding="utf-8") as f:
+            self.assertEqual(_raiya_hook_exit_problems(f.read()), [])
+
+    GOOD = ("import sys\n\n"
+            "def helper():\n    return 0\n\n"
+            "def run(argv=None):\n    return 0\n\n"
+            "def main(argv=None):\n"
+            "    try:\n        code = run(argv)\n"
+            "    except Exception as e:  # c\n"
+            "        try:\n            helper()\n        except Exception:\n            pass\n"
+            "        code = 0\n"
+            "    sys.exit(code)\n\n\n"
+            "if __name__ == '__main__':\n    main()\n")
+
+    HANDLER_BODY = "handler の本体が「内側の try (except Exception: pass だけ) と `code = 0`」の 2 文でない"
+    ONE_HANDLER = "handler が `except Exception` 1 つだけでない"
+    ASSIGNS = "main の中の `code` への代入が 2 つでない (3 個)"
+
+    def _mutate(self, old, new):
+        self.assertIn(old, self.GOOD)
+        return self.GOOD.replace(old, new, 1)
+
+    def test_exit_check_rejects_the_violations_it_exists_for(self):
+        self.assertEqual(_raiya_hook_exit_problems(self.GOOD), [])
+        # コメントの変更では落ちない
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("# c", "# 別のコメント")), [])
+        one = "exit の名が 1 件でない (2 件)"
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("def helper():\n    return 0", "def helper():\n    sys.exit(2)")), [one])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("def helper():\n    return 0", "def helper():\n    raise SystemExit(2)")), [one])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("def run(argv=None):\n    return 0", "def run(argv=None):\n    os._exit(2)")), [one])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("            pass\n", "            sys.exit(2)\n")),
+                         [one, self.HANDLER_BODY])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("    sys.exit(code)\n", "    sys.exit(2)\n")),
+                         ["main の最後の文が `sys.exit(code)` でない"])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("        code = 0\n", "        code = 2\n")),
+                         [self.HANDLER_BODY])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("    sys.exit(code)\n", "    code = 2\n    sys.exit(code)\n")),
+                         ["main の本体が try と最後の sys.exit(code) の 2 文でない",
+                          "main の中の `code` への代入が 2 つでない (3 個)"])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("except Exception as e:", "except BaseException as e:")),
+                         ["handler が `except Exception` 1 つだけでない"])
+        self.assertEqual(_raiya_hook_exit_problems(self._mutate("main()\n", "sys.exit(main())\n")),
+                         ["exit の名が 1 件でない (2 件)", "`if __name__ == '__main__'` が `main()` だけでない"])
+        inner = "        try:\n            helper()\n        except Exception:\n            pass\n"
+        p = _raiya_hook_exit_problems
+        self.assertEqual(p(self._mutate("except Exception as e:", "except Exception as code:")),
+                         ["`except … as code` が `code` を束縛する"])
+        self.assertEqual(p(self._mutate(inner, "        helper()\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("        code = 0\n", "        1 / 0\n        code = 0\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("def helper():\n    return 0", "def helper():\n    exit(2)")), [one])
+        self.assertEqual(p(self._mutate("def helper():\n    return 0", "def helper():\n    quit(2)")), [one])
+        self.assertEqual(p(self.GOOD + "\ndef main():\n    pass\n"), ["main が 1 つでない"])
+        self.assertEqual(p(self._mutate("code = run(argv)", "code = run(argv) or 2")),
+                         ["try の本体が `code = run(argv)` だけでない"])
+        self.assertEqual(p(self._mutate("        code = 0\n    sys.exit", "        code = 0\n    except ValueError:\n        pass\n    sys.exit")),
+                         [self.ONE_HANDLER])
+        self.assertEqual(p(self._mutate("        code = 0\n    sys.exit", "        code = 0\n    finally:\n        pass\n    sys.exit")),
+                         ["else / finally がある"])
+        self.assertEqual(p(self._mutate("        code = 0\n    sys.exit", "        code = 0\n    else:\n        pass\n    sys.exit")),
+                         ["else / finally がある"])
+        self.assertEqual(p(self._mutate("except Exception as e:", "except:")), [self.ONE_HANDLER])
+        self.assertEqual(p(self._mutate("            pass\n", "            del code\n")), [self.HANDLER_BODY, self.ASSIGNS])
+        self.assertEqual(p(self._mutate("            pass\n", "            return\n")),
+                         [self.HANDLER_BODY, "main が return / raise を持つ"])
+        guard = "`if __name__ == '__main__'` が `main()` だけでない"
+        self.assertEqual(p(self.GOOD + "if __name__ == '__main__':\n    main()\n"), [guard])
+        self.assertEqual(p(self.GOOD + "else:\n    pass\n"), [guard])
+        # 別の条件の if は guard に数えない (判定式を `__name__ == '__main__'` に限る)
+        self.assertEqual(p(self.GOOD + "if x:\n    main()\n"), [])
+        # main の docstring は本体の形に数えない
+        self.assertEqual(p(self._mutate("def main(argv=None):\n", 'def main(argv=None):\n    """doc"""\n')), [])
+        # docstring でない式 (`helper()`) は飛ばさない: try より前の文として数える
+        self.assertEqual(p(self._mutate("def main(argv=None):\n", "def main(argv=None):\n    helper()\n")),
+                         ["main の本体が try と最後の sys.exit(code) の 2 文でない"])
+        # 内側の try の本体は縛らないが、raise は main 全体の検査で拾う
+        self.assertEqual(p(self._mutate("            helper()\n", "            raise KeyboardInterrupt\n")),
+                         ["main が return / raise を持つ"])
+        # main の本体の形 (try が無い・handler の本体の文の数・内側の try の handler / else / finally)
+        self.assertEqual(p(self._mutate("    try:\n        code = run(argv)\n    except Exception as e:  # c\n" + inner + "        code = 0\n",
+                                        "    code = run(argv)\n")),
+                         ["main の本体が try と最後の sys.exit(code) の 2 文でない",
+                          "main の中の `code` への代入が 2 つでない (1 個)"])
+        self.assertEqual(p(self._mutate("        code = 0\n", "")), [self.HANDLER_BODY, "main の中の `code` への代入が 2 つでない (1 個)"])
+        self.assertEqual(p(self._mutate("        code = 0\n", "        code = 0\n        helper()\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("            pass\n", "            pass\n        except ValueError:\n            pass\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("        except Exception:\n            pass\n", "        except:\n            pass\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("        except Exception:\n            pass\n", "        except BaseException:\n            pass\n")),
+                         [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("            pass\n", "            pass\n        else:\n            pass\n")), [self.HANDLER_BODY])
+        self.assertEqual(p(self._mutate("            pass\n", "            pass\n        finally:\n            pass\n")), [self.HANDLER_BODY])
+
+
 # --- 6d: hooks.log に書く文面は有界な事実だけ -------------------------------------------------------
 class TestHooksLogMessagesAreFixed(unittest.TestCase):
     # `_log(state_dir, message)` は任意の文字列を受ける。何を渡すかは呼ぶ所の書き方に任されているので、hooks の中の 25 か所の
