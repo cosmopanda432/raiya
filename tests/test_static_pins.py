@@ -200,8 +200,14 @@ class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
 #
 # 型は 2c と同じ: (ファイル, 囲む関数, 形 [, 受け手]) -> 件数 の辞書を等号で固定する。新しい呼び出し・書き込み・import が
 # 1 つ増えても減っても落ちる。落ちたら、その場所が不変条件に沿うかを人が読んで、辞書を更新する。
-# 「関数名で数える」固定は、別名 (`f = self.ledger.append`) を迂回路にできる。それを塞ぐため、受け手の属性 (`ledger`・`_backend`
-# など) が「受け手でなく単独で」出る場所も数える。
+# 塞ぐ形と塞がない形 (設計書 §5.2 の裁定 6 の (イ)・(ロ)):
+# - 塞ぐ: ストアそのものの別名 (`led = self.ledger`・`m = self.manas`・`stores = [..., self.ledger]`)。受け手の属性
+#   (`ledger`・`manas`・`alaya`・`_backend`) と、manas.py の中の `self.state` が
+#   「別の属性・呼び出しの受け手でなく、単独で」出る場所を数えて固定するので、別名を作ると数が変わって落ちる。
+# - 塞がない (限定): 束縛したメソッドを値として持ち回る形 (`a = self.ledger.append; a(row)`)。`.ledger` は `.append` の受け手なので
+#   単独の出現に数えず、`a(row)` は名前 `a` の呼び出しなので `.append(` の census にも入らない。わざと迂回しないと書かない形として
+#   限定に置く。塞ぐなら、メソッド名の属性 (`.append` など) が呼び出しの関数位置以外に出ることを禁じる固定を足す (安いが、
+#   `map(self.ledger.append, rows)` のような正当な書き方も禁じることになる)。
 # ---------------------------------------------------------------------------
 _MUTATORS = frozenset(("append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "sort", "reverse",
                        "popitem", "add", "discard", "__setitem__", "__delitem__"))
@@ -282,7 +288,8 @@ def _is_attr(name):
 
 
 def _bare_attr_census(tree_rel, name):
-    """属性 `.name` が「別の属性・呼び出しの受け手でなく」単独で現れる場所 (別名への代入・リストへの格納・引数渡し)。"""
+    """属性 `.name` が「別の属性・呼び出しの受け手でなく」単独で現れる場所 (そのストア・属性自体の別名への代入・リストへの格納・
+    引数渡し)。`.name.method` の形 (受け手) は数えないので、束縛したメソッド (`a = self.ledger.append`) の持ち回りは見ない。"""
     out = Counter()
     tree = _tree(tree_rel)
     parents = _parent_map(tree)
@@ -720,6 +727,137 @@ class TestImprintLogAndManasWritersAreFixed(unittest.TestCase):
             ("storage.py", "flush_alaya", "Store"): 1,
             ("storage.py", "load_alaya", "Store"): 1,
         })
+
+    def test_quarantine_buffer_is_written_only_by_append_quarantine(self):
+        # DB の quarantine の行は `state["quarantine"]` でなく追記バッファ `_quarantine_pending` から INSERT される。
+        self.assertEqual(_writes_census(_is_attr("_quarantine_pending")), {
+            ("alaya.py", "AlayaStore.__init__", "Store"): 1,
+            ("alaya.py", "AlayaStore._append_quarantine", "Call:append"): 1,
+            ("storage.py", "flush_alaya", "Store"): 1,
+            ("storage.py", "load_alaya", "Store"): 1,
+        })
+
+    def test_manas_buffers_are_written_only_by_their_append_methods(self):
+        # DB の manas_log・introspections の行は、`state` でなく追記バッファから INSERT される。
+        self.assertEqual(_writes_census(_is_attr("_log_pending")), {
+            ("manas.py", "ManasStore.__init__", "Store"): 1,
+            ("manas.py", "ManasStore._append_log", "Call:append"): 1,
+            ("storage.py", "flush_manas", "Store"): 1,
+            ("storage.py", "load_manas", "Store"): 1,
+        })
+        self.assertEqual(_writes_census(_is_attr("_introspections_pending")), {
+            ("manas.py", "ManasStore.__init__", "Store"): 1,
+            ("manas.py", "ManasStore._append_introspection", "Call:append"): 1,
+            ("storage.py", "flush_manas", "Store"): 1,
+            ("storage.py", "load_manas", "Store"): 1,
+        })
+
+    def test_manas_state_keys_are_exactly_the_known_three(self):
+        # manas の state の未知の鍵は、そのまま meta の `manas.extra` に書かれる。新しい鍵を書く所が無いことを固定する。
+        from raiya import storage
+        self.assertEqual(storage._MANAS_KNOWN, ("ego_weight", "log", "introspections"))
+        defaults = [sorted(k.value for k in n.keys) for n, scope in _walk_scoped(_tree("manas.py"))
+                    if isinstance(n, ast.Dict) and scope == "_default_state"]
+        self.assertEqual(defaults, [["ego_weight", "introspections", "log"]])
+        # `state` への書き込み (束縛・欄の代入・setdefault・update): 欄の代入は log と ego_weight だけ。
+        writes = {k: v for k, v in _writes_census(_is_attr("state"), files=["manas.py", "storage.py"]).items()
+                  if k[0] == "manas.py" or "manas" in k[1]}
+        self.assertEqual(writes, {
+            ("manas.py", "ManasStore.__init__", "Store"): 1,
+            ("manas.py", "ManasStore._append_log", "SubscriptStore"): 1,
+            ("manas.py", "ManasStore.reduce_ego_weight", "SubscriptStore"): 1,
+            ("storage.py", "load_manas", "Store"): 1,
+        })
+        # manas ストアの外 (`self.manas.state[...] = ...` など) から state を書く形は無い。
+        outside = _writes_census(lambda n: isinstance(n, ast.Attribute) and n.attr == "state"
+                                 and ast.unparse(n.value).split(".")[-1] == "manas")
+        self.assertEqual(outside, {})
+        setdefaults = [(scope, ast.unparse(n)) for n, scope in _walk_scoped(_tree("manas.py"))
+                       if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("setdefault", "update")
+                       and ast.unparse(n.func.value) in ("data", "state", "self.state")]
+        self.assertEqual(setdefaults, [("ManasStore._backfill", "data.setdefault('introspections', [])")])
+
+    def test_manas_state_appears_only_as_a_subscript_or_receiver(self):
+        # `state = self.state; state['newkey'] = 1` や `f(self.state)`・`[self.state]` で鍵の固定を迂回できる。manas.py の `self.state` は、
+        # 添字の対象 (`self.state[...]`) か属性・method の受け手 (`self.state.get(...)`) の形でだけ出てよく、束縛 (Store) は
+        # `__init__` の 1 か所だけ。代入の右辺・引数・リストの要素などの出現は 0 件。
+        tree = _tree("manas.py")
+        parents = _parent_map(tree)
+        offenders, stores = [], []
+        for node, scope in _walk_scoped(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "state":
+                p = parents[node]
+                if isinstance(node.ctx, ast.Store):
+                    stores.append((scope, node.lineno))
+                elif not ((isinstance(p, (ast.Subscript, ast.Attribute)) and p.value is node)):
+                    offenders.append((scope, node.lineno, ast.unparse(p)[:60]))
+        self.assertEqual(offenders, [])
+        self.assertEqual([sc for sc, _ in stores], ["ManasStore.__init__"])
+
+    def test_manas_state_alias_detector_sees_each_form(self):
+        for src in ("def f(self):\n    state = self.state\n", "def f(self):\n    g(self.state)\n",
+                    "def f(self):\n    x = [self.state]\n", "def f(self):\n    return self.state\n"):
+            tree = ast.parse(src)
+            parents = _parent_map(tree)
+            bad = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "state"
+                   and not (isinstance(parents[n], (ast.Subscript, ast.Attribute)) and parents[n].value is n)]
+            self.assertEqual(len(bad), 1, src)
+
+    @staticmethod
+    def _manas_state_offenders(tree):
+        # 受け手の字面の末尾が `manas` の `.state` (`self.manas.state` など) で、添字の対象でも属性・method の受け手でもない出現。
+        parents = _parent_map(tree)
+        out = []
+        for node, scope in _walk_scoped(tree):
+            if (isinstance(node, ast.Attribute) and node.attr == "state"
+                    and ast.unparse(node.value).split(".")[-1] == "manas"):
+                p = parents[node]
+                if not (isinstance(p, (ast.Subscript, ast.Attribute)) and p.value is node):
+                    out.append((scope, node.lineno, ast.unparse(p)[:60]))
+        return out
+
+    def test_manas_state_outside_manas_py_appears_only_as_a_subscript_or_receiver(self):
+        # engine などで `s = self.manas.state; s['newkey'] = 1` や `f(self.manas.state)`・`[self.manas.state]` と別名にして
+        # manas の鍵の固定を迂回できる。受け手が `manas` で終わる `.state` は、全ファイルで添字の対象か受け手の形だけ。
+        # (storage.py の load_manas / flush_manas の受け手は `store` で、この字面には当たらない。)
+        offenders = []
+        for rel in _py_files():
+            offenders += [(rel,) + o for o in self._manas_state_offenders(_tree(rel))]
+        self.assertEqual(offenders, [])
+
+    def test_manas_state_outside_detector_sees_each_form(self):
+        for src in ("def f(self):\n    s = self.manas.state\n", "def f(self):\n    g(self.manas.state)\n",
+                    "def f(self):\n    x = [self.manas.state]\n", "def f(m):\n    return m.manas.state\n"):
+            self.assertEqual(len(self._manas_state_offenders(ast.parse(src))), 1, src)
+        for src in ("def f(self):\n    return self.manas.state['log']\n", "def f(self):\n    return self.manas.state.get('log')\n"):
+            self.assertEqual(self._manas_state_offenders(ast.parse(src)), [], src)
+
+    def test_manas_and_alaya_stores_are_never_aliased(self):
+        # `m = self.manas; m.state['newkey'] = 1` で manas の書き手の固定を迂回できる。ledger と同じ形で、
+        # `.manas`・`.alaya` が受け手でなく単独に出る場所を固定する (束縛・格納)。
+        for name, expected in (("manas", {
+            ("engine.py", "MemoryEngine.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend.open_stores", "Load"): 2,
+            ("storage.py", "SqliteBackend.open_stores", "Store"): 1,
+            ("storage.py", "SqliteBackend.section", "Load"): 1,
+        }), ("alaya", {
+            ("engine.py", "MemoryEngine.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend.__init__", "Store"): 1,
+            ("storage.py", "SqliteBackend._read_imprint_log", "Load"): 1,
+            ("storage.py", "SqliteBackend.open_stores", "Load"): 2,
+            ("storage.py", "SqliteBackend.open_stores", "Store"): 1,
+            ("storage.py", "SqliteBackend.section", "Load"): 1,
+        })):
+            bare = Counter()
+            for rel in _py_files():
+                bare.update(_bare_attr_census(rel, name))
+            self.assertEqual(dict(bare), expected, name)
+
+    def test_correct_verbs_are_called_only_from_correct_cli(self):
+        # replace_seed は `alaya.imprint` を通って imprint_log・隔離を書く。人の訂正の入口 (raiya-correct) だけが呼ぶ。
+        for verb in ("replace_seed", "withdraw_seed", "restore_seed"):
+            self.assertEqual(_call_census(verb), {("correct_cli.py", "main", "engine"): 1}, verb)
 
     def test_manas_log_introspections_and_ego_weight_are_written_only_by_recall_and_record_introspection(self):
         self.assertEqual(_call_census("inject_composed"), {
@@ -1351,6 +1489,33 @@ class TestRmtreeInTestsRemovesOnlyOwnTmpDirs(unittest.TestCase):
                     "        self.s = os.path.join(self.d, 'state')\n"
                     "        self.addCleanup(shutil.rmtree, self.s)\n        shutil.rmtree(self.d)\n")
         self.assertEqual(_undecidable_rmtree_sites(ast.parse(good_src)), (2, [], []))
+
+
+# --- 4g・7b: 生を始める口と session_lives の書き手 -----------------------------------------------
+class TestLifeBeginnersAreFixed(unittest.TestCase):
+    def test_begin_new_life_is_called_only_where_a_life_may_begin(self):
+        # hooks (claude_code・raiya_hook) は `begin_new_life` を直接呼ばない: 生を進める入口は engine の `begin_life_for_session` だけ。
+        # 残る呼び手は、構築の `new_life=True` の経路 (CLI) と、`begin_life_for_session` の書く区間の中。
+        self.assertEqual(_call_census("begin_new_life"), {
+            ("alaya.py", "AlayaStore.begin_life_for_session", "self"): 1,
+            ("engine.py", "MemoryEngine.__init__._begin", "self.alaya"): 1,
+            ("engine.py", "MemoryEngine.begin_new_life._op", "self.alaya"): 1,
+        })
+
+    def test_begin_life_for_session_is_called_only_from_the_recall_hooks_and_its_verb(self):
+        self.assertEqual(_call_census("begin_life_for_session"), {
+            ("engine.py", "MemoryEngine.begin_life_for_session", "self.alaya"): 1,
+            ("hooks/claude_code.py", "_cmd_recall", "engine"): 1,
+            ("hooks/raiya_hook.py", "_do_recall", "engine"): 1,
+        })
+
+    def test_session_lives_buffer_is_written_only_by_begin_life_for_session(self):
+        self.assertEqual(_writes_census(_is_attr("_session_lives_pending")), {
+            ("alaya.py", "AlayaStore.__init__", "Store"): 1,
+            ("alaya.py", "AlayaStore.begin_life_for_session", "Call:append"): 1,
+            ("storage.py", "flush_alaya", "Store"): 1,
+            ("storage.py", "load_alaya", "Store"): 1,
+        })
 
 
 if __name__ == "__main__":
