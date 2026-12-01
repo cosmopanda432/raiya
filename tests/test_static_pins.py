@@ -1782,5 +1782,490 @@ class TestConsolidateCarriesOnlyLocalsAcrossSections(unittest.TestCase):
                                         "MemoryEngine._read_locked": 1})
 
 
+# --- 3d の残り: 区間の数と、区間の外のストアの参照 ----------------------------------------------
+_SECTION_VERBS = ("_locked", "_read_locked")
+_STORE_ATTRS = ("alaya", "manas", "ledger")
+_SECTION_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _is_self_attr(node, names):
+    return (isinstance(node, ast.Attribute) and node.attr in names
+            and isinstance(node.value, ast.Name) and node.value.id == "self")
+
+
+def _engine_methods(src, cls="MemoryEngine"):
+    (c,) = [n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == cls]
+    return [n for n in c.body if isinstance(n, _SECTION_FUNCS)]
+
+
+def _section_calls(func):
+    return [n for n in ast.walk(func) if isinstance(n, ast.Call) and _is_self_attr(n.func, _SECTION_VERBS)]
+
+
+def _op_arg(call):
+    """区間に渡す op: 第 1 引数、無ければキーワード op。"""
+    if call.args:
+        return call.args[0]
+    for k in call.keywords:
+        if k.arg == "op":
+            return k.value
+    return None
+
+
+def _within(node, inside, parents):
+    """node が、inside の入れ子の関数・lambda の本体 (評価が区間の中で起きる所) の中にあるか。
+    入れ子の def のデコレータ・既定引数・注釈、lambda の既定引数は、def・lambda を作る側で評価されるので外。"""
+    prev, cur = node, parents.get(node)
+    while cur is not None:
+        if cur in inside:
+            body = [cur.body] if isinstance(cur, ast.Lambda) else cur.body
+            if any(prev is b for b in body):
+                return True
+        prev, cur = cur, parents.get(cur)
+    return False
+
+
+def _inside_scopes(func):
+    """メソッド func の入れ子の関数・lambda のうち、区間の中でだけ走るもの (と、その親写し)。
+    - 区間に渡す lambda (第 1 引数)。
+    - 入れ子の def で、名前の Load が全部「区間の第 1 引数」であるもの (op)。
+    - 入れ子の def で、名前の Load が 1 つ以上あり、全部が「内側の中での呼び出し」であるもの (補助。固定点まで繰り返す)。
+    Load が 0 個の def は内側に数えない。"""
+    parents = {}
+    for n in ast.walk(func):
+        for c in ast.iter_child_nodes(n):
+            parents[c] = n
+    calls = _section_calls(func)
+    op_args = {id(_op_arg(c)) for c in calls if _op_arg(c) is not None}
+    inside = {a for a in (_op_arg(c) for c in calls) if isinstance(a, ast.Lambda)}
+    defs = [n for n in ast.walk(func) if n is not func and isinstance(n, _SECTION_FUNCS)]
+    loads = {}
+    for n in ast.walk(func):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            loads.setdefault(n.id, []).append(n)
+    names = {d.name for d in defs}
+    changed = True
+    while changed:
+        changed = False
+        for name in names:
+            group = [d for d in defs if d.name == name]
+            if all(d in inside for d in group):
+                continue
+            ls = loads.get(name, [])
+            as_op = bool(ls) and all(id(x) in op_args for x in ls)
+            as_helper = bool(ls) and all(
+                isinstance(parents.get(x), ast.Call) and parents[x].func is x and _within(parents[x], inside, parents)
+                for x in ls)
+            if as_op or as_helper:
+                inside.update(group)
+                changed = True
+    return inside, parents
+
+
+def _section_census_src(src, cls="MemoryEngine"):
+    """(メソッド名, 動詞) -> `self.<動詞>(` の呼び出しの数 (入れ子の関数の中は囲むメソッドに数える)。
+    呼び出しでない `self.<動詞>` の参照 (値として持ち回る形) は (メソッド名, 動詞 + ":非呼び出し") に数える。"""
+    out = Counter()
+    for f in _engine_methods(src, cls):
+        called = {id(c.func) for c in _section_calls(f)}
+        for n in ast.walk(f):
+            if _is_self_attr(n, _SECTION_VERBS):
+                out[(f.name, n.attr + ("" if id(n) in called else ":非呼び出し"))] += 1
+    return dict(out)
+
+
+def _outside_store_refs_src(src, cls="MemoryEngine"):
+    """(メソッド名, 属性) -> 区間の中 (op・内側の補助の本体) の外にある `self.alaya`・`self.manas`・`self.ledger` の数。"""
+    out = Counter()
+    for f in _engine_methods(src, cls):
+        inside, parents = _inside_scopes(f)
+        for n in ast.walk(f):
+            if _is_self_attr(n, _STORE_ATTRS) and not _within(n, inside, parents):
+                out[(f.name, n.attr)] += 1
+    return dict(out)
+
+
+def _helper_call_problems_src(src, helpers, cls="MemoryEngine"):
+    """`self.<補助>` の参照のうち、呼び出しでないもの・区間の中の外にある呼び出しを (メソッド名, 補助, 種類) で返す。"""
+    out = []
+    for f in _engine_methods(src, cls):
+        inside, parents = _inside_scopes(f)
+        for n in ast.walk(f):
+            if _is_self_attr(n, helpers):
+                p = parents.get(n)
+                if not (isinstance(p, ast.Call) and p.func is n):
+                    out.append((f.name, n.attr, "非呼び出し"))
+                elif not _within(p, inside, parents):
+                    out.append((f.name, n.attr, "区間の外"))
+    return sorted(out)
+
+
+def _self_method_refs_src(src, cls="MemoryEngine"):
+    """(呼び手のメソッド名, 呼ばれ手, "呼び出し"|"非呼び出し") -> `self.<cls のメソッド名>` の参照の数 (入れ子の関数の中は囲むメソッドに数える)。"""
+    methods = _engine_methods(src, cls)
+    names = {m.name for m in methods}
+    out = Counter()
+    for f in methods:
+        parents = {}
+        for n in ast.walk(f):
+            for c in ast.iter_child_nodes(n):
+                parents[c] = n
+        for n in ast.walk(f):
+            if _is_self_attr(n, names):
+                p = parents.get(n)
+                out[(f.name, n.attr, "呼び出し" if isinstance(p, ast.Call) and p.func is n else "非呼び出し")] += 1
+    return dict(out)
+
+
+def _self_attr_writes_src(src, cls="MemoryEngine"):
+    """(メソッド名, 形) -> `self.<属性>` を書く式の数。形は 属性 (代入・`+=`・`del`・for/with の対象)・属性[] (添字への代入・del)・
+    属性.<変更の method>() (_MUTATORS。3 つのストアの属性は除く)・"setattr()" (setattr/delattr の第 1 引数が self)。"""
+    out = Counter()
+    for f in _engine_methods(src, cls):
+        parents = {}
+        for n in ast.walk(f):
+            for c in ast.iter_child_nodes(n):
+                parents[c] = n
+        for n in ast.walk(f):
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self":
+                p = parents.get(n)
+                if isinstance(n.ctx, (ast.Store, ast.Del)):
+                    out[(f.name, n.attr)] += 1
+                elif isinstance(p, ast.Subscript) and p.value is n and isinstance(p.ctx, (ast.Store, ast.Del)):
+                    out[(f.name, n.attr + "[]")] += 1
+                elif (n.attr not in _STORE_ATTRS and isinstance(p, ast.Attribute) and p.value is n and p.attr in _MUTATORS
+                      and isinstance(parents.get(p), ast.Call) and parents[p].func is p):
+                    # 3 つのストアの変更の method (`self.ledger.append(` など) は、ストアの書き手の固定 (TestLedgerWritersAreFixed ほか) の仕事。
+                    out[(f.name, n.attr + "." + p.attr + "()")] += 1
+            elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("setattr", "delattr")
+                  and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == "self"):
+                out[(f.name, "setattr()")] += 1
+    return dict(out)
+
+
+def _engine_src():
+    with open(os.path.join(RAIYA, "engine.py"), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+class TestSectionsAndStoreReferencesAreFixed(unittest.TestCase):
+    # E1 §3 の 10 (3d の残り): 区間 (`_locked`・`_read_locked`) の数と、区間の外でのストアの参照を engine.py で固定する。
+    # 新しい動詞・新しい区間・区間の外の参照が足されたら落ちる。人が読んで「なぜ許されるか」を確かめてから表に足す
+    # (6d の EXPECTED_CALLS と同じ流儀)。
+    # 限定 (固定の外): getattr(self, ...)・別名の束縛 (`s = self; s.alaya`)・他のオブジェクト経由 (`other.alaya`)・engine.py の外
+    # (cli.py:138 `engine.alaya.list_seeds()` と inspect_cli.py:294 `engine.alaya.imprint_log_warning` は不変条件 3 に書かれた表示用の既知の例外)。
+    # 区間の中で局所に入れたストアの部分 (`seeds = self.alaya.list_seeds()` の戻り) を区間の外で使う形も見ない。
+    # op の判定は名前で行う (同じ名前の入れ子の def が 1 メソッドに 2 つ以上あれば、まとめて 1 つの名前として扱う)。
+    # 加えて固定する (中 1・2・あわせて): `self.<メソッド>` の参照 (動詞から別の動詞を呼ぶ形を許さない)、`self.<属性>` への書き
+    # (区間の値を self の属性に退避しない)、`section`・`lock`・`_locked`・`_read_locked` の呼び手 (全ファイル)。
+    # 属性の書きの限定: `vars(self)`・別名経由の書きは見ない (`self.__dict__['k'] = …` の添字の書きは `__dict__[]` として数える)。
+    # op の中で作った閉包・生成式を返して外で評価する形も見ない。
+    # 型・クラス・ストアの物・モジュールを経由する迂回も固定の外: `MemoryEngine.<動詞>(self)`・`type(self).<動詞>(self)` で動詞を呼ぶ形、
+    # engine.py のモジュール関数が engine を受けて動詞を呼ぶ形、クラス属性への代入 (`type(self)._c = …`)、ストアの物への退避
+    # (`self.alaya._stash = …`)、モジュールの大域の状態への退避 (`_STASH['s'] = …`)。
+
+    # (メソッド, 動詞) -> 呼び出しの数。0 は載せない。
+    EXPECTED_SECTIONS = {
+        # 構築: new_life=True なら書く区間 `_begin`、False なら読む区間 `_current` (どちらか一方だけが走る)。
+        ("__init__", "_locked"): 1,
+        ("__init__", "_read_locked"): 1,
+        # 生を進める (hooks 専用)。1 つの書く区間。
+        ("begin_new_life", "_locked"): 1,
+        # 先に読む区間で照会、在れば終わり、無いときだけ書く区間 (#13。2 区間で、間の値は bool と ts だけ)。
+        ("begin_life_for_session", "_read_locked"): 1,
+        ("begin_life_for_session", "_locked"): 1,
+        # 書く動詞は 1 区間ずつ (不変条件 3: flock → reload → op → 1 回の save)。
+        ("recall", "_locked"): 1,
+        ("imprint", "_locked"): 1,
+        ("record_turn", "_locked"): 1,
+        ("record_introspection", "_locked"): 1,
+        ("withdraw_seed", "_locked"): 1,
+        ("replace_seed", "_locked"): 1,
+        ("restore_seed", "_locked"): 1,
+        # 読む動詞 (save しない) は 1 区間ずつ。
+        ("introspect_material", "_read_locked"): 1,
+        ("audit", "_read_locked"): 1,
+        ("inspect_seeds", "_read_locked"): 1,
+        ("injection_log", "_read_locked"): 1,
+        ("imprint_log_rows", "_read_locked"): 1,
+        ("seed_provenance", "_read_locked"): 1,
+        ("explain_recall", "_read_locked"): 1,
+        ("compact", "_read_locked"): 1,
+        # consolidate だけが 2 つの書く区間 (`_read` → 区間の外の LLM → `_write`。区間の外は TestConsolidateCarriesOnlyLocalsAcrossSections)。
+        ("consolidate", "_locked"): 2,
+    }
+
+    # (メソッド, 属性) -> 区間の中の外にある `self.<属性>` の数。
+    EXPECTED_OUTSIDE_REFS = {
+        # 構築: `with self._backend.lock():` の中の `self.alaya, self.manas, self.ledger = open_stores()` の代入 (区間 `_begin`/`_current` の前)。
+        # `_snapshot_warnings` (入れ子の補助) は `_begin`・`_current` の中からだけ呼ばれるので、その本体の参照は内側。
+        ("__init__", "alaya"): 1,
+        ("__init__", "manas"): 1,
+        ("__init__", "ledger"): 1,
+        # 区間を終えた後の `self.life = self.alaya.current_life` (#14。区間ごとに life を読み直す)。書く区間・読む区間に 1 つずつ。
+        ("_locked", "alaya"): 1,
+        ("_read_locked", "alaya"): 1,
+        # op の中からだけ呼ぶ補助 (withdraw_seed._op・replace_seed._op の中で呼ばれる。下の test)。
+        # alaya 2 = `self.alaya.get_by_ids` (種子の有無の検査) と `self.alaya.current_life` (record の life)。ledger 1 = `self.ledger.rows_by_ids` (台帳の行の検査)。
+        # 取り下げ済みの検査は関数 `is_withdrawn`、根拠の検査は関数 `withdrawal_basis_problem` で、ストアの参照ではない。
+        ("_withdraw_checked", "alaya"): 2,
+        ("_withdraw_checked", "ledger"): 1,
+    }
+    HELPERS = ("_withdraw_checked",)
+
+    def test_section_calls_per_method_and_verb(self):
+        self.assertEqual(_section_census_src(_engine_src()), self.EXPECTED_SECTIONS)
+
+    def test_store_references_outside_sections_are_only_the_allowed_ones(self):
+        self.assertEqual(_outside_store_refs_src(_engine_src()), self.EXPECTED_OUTSIDE_REFS)
+
+    def test_the_helper_that_touches_stores_is_called_only_from_inside_ops(self):
+        src = _engine_src()
+        self.assertEqual(_helper_call_problems_src(src, self.HELPERS), [])
+        # 補助は自分では区間を開かない。
+        self.assertEqual([k for k in _section_census_src(src) if k[0] in self.HELPERS], [])
+        # 区間の外でストアに触れるメソッドは、構築・2 つの区間の枠と補助だけ。
+        outside = {m for m, _ in _outside_store_refs_src(src)}
+        self.assertEqual(outside, {"__init__", "_locked", "_read_locked"} | set(self.HELPERS))
+        # 補助の呼び手は、raiya の全ファイルで 2 つの op の中だけ。
+        self.assertEqual(_call_census("_withdraw_checked"), {
+            ("engine.py", "MemoryEngine.withdraw_seed._op", "self"): 1,
+            ("engine.py", "MemoryEngine.replace_seed._op", "self"): 1,
+        })
+
+    # --- 検出器の自己確認 (小さな良い例と悪い例) ---
+    GOOD = (
+        "class MemoryEngine:\n"
+        "    def __init__(self):\n"
+        "        with self._backend.lock():\n"
+        "            self.alaya = 1\n"
+        "    def _locked(self, op):\n"
+        "        with self._backend.section():\n"
+        "            r = op()\n"
+        "        self.life = self.alaya.current_life\n"
+        "        return r\n"
+        "    def verb(self):\n"
+        "        def _op():\n"
+        "            return self.alaya.x()\n"
+        "        return self._locked(_op)\n"
+        "    def helper(self):\n"
+        "        return self.ledger.y()\n"
+        "    def verb2(self):\n"
+        "        def _op():\n"
+        "            return self.helper()\n"
+        "        return self._locked(_op)\n"
+    )
+    GOOD_SECTIONS = {("verb", "_locked"): 1, ("verb2", "_locked"): 1}
+    GOOD_REFS = {("__init__", "alaya"): 1, ("_locked", "alaya"): 1, ("helper", "ledger"): 1}
+
+    def _mutated(self, old, new):
+        self.assertIn(old, self.GOOD)
+        return self.GOOD.replace(old, new, 1)
+
+    def test_detectors_pass_the_good_example(self):
+        self.assertEqual(_section_census_src(self.GOOD), self.GOOD_SECTIONS)
+        self.assertEqual(_outside_store_refs_src(self.GOOD), self.GOOD_REFS)
+        self.assertEqual(_helper_call_problems_src(self.GOOD, ("helper",)), [])
+
+    def test_section_census_sees_a_second_section_a_swapped_verb_a_new_method_and_a_bare_reference(self):
+        # 区間を 2 つに割る (読む区間 → 区間の外の値 → 書く区間)。
+        split = self._mutated("        return self._locked(_op)\n    def helper",
+                              "        v = self._read_locked(_op)\n        return self._locked(lambda: v)\n    def helper")
+        self.assertEqual(_section_census_src(split), {("verb", "_read_locked"): 1, ("verb", "_locked"): 1, ("verb2", "_locked"): 1})
+        # 同じ動詞の 2 つめの区間。
+        twice = self._mutated("        return self._locked(_op)\n    def helper",
+                              "        self._locked(_op)\n        return self._locked(_op)\n    def helper")
+        self.assertEqual(_section_census_src(twice)[("verb", "_locked")], 2)
+        # `_read_locked` を `_locked` に替える (動詞の取り違え)。
+        swapped = self._mutated("        return self._locked(_op)\n    def helper", "        return self._read_locked(_op)\n    def helper")
+        self.assertEqual(_section_census_src(swapped), {("verb", "_read_locked"): 1, ("verb2", "_locked"): 1})
+        # 新しいメソッドが区間を開く。
+        newm = self.GOOD + "    def fresh(self):\n        return self._locked(lambda: 1)\n"
+        self.assertEqual(_section_census_src(newm), {**self.GOOD_SECTIONS, ("fresh", "_locked"): 1})
+        # 入れ子の関数の中で開く区間は、囲むメソッドに数える。
+        nested = self.GOOD + "    def deep(self):\n        def inner():\n            return self._locked(lambda: 1)\n        return inner\n"
+        self.assertEqual(_section_census_src(nested)[("deep", "_locked")], 1)
+        # 値として持ち回る形 (呼び出しでない参照) は別の欄に出る。
+        bare = self.GOOD + "    def alias(self):\n        f = self._locked\n        return f(lambda: 1)\n"
+        self.assertEqual(_section_census_src(bare)[("alias", "_locked:非呼び出し")], 1)
+        self.assertNotIn(("alias", "_locked"), _section_census_src(bare))
+
+    def test_outside_refs_see_a_read_after_the_section_and_a_non_op_helper_called_outside(self):
+        # 区間の後でストアを読む。
+        after = self._mutated("        return self._locked(_op)\n    def helper",
+                              "        r = self._locked(_op)\n        return self.alaya.z(r)\n    def helper")
+        self.assertEqual(_outside_store_refs_src(after), {**self.GOOD_REFS, ("verb", "alaya"): 1})
+        # op でない入れ子の def でストアを読み、区間の外で呼ぶ。
+        peek = self.GOOD + ("    def peek(self):\n        def _p():\n            return self.manas.m()\n"
+                            "        v = _p()\n        return self._locked(lambda: v)\n")
+        self.assertEqual(_outside_store_refs_src(peek)[("peek", "manas")], 1)
+        # 区間に渡さない lambda でストアを読む。
+        lam = self.GOOD + "    def lam(self):\n        f = lambda: self.alaya.q()\n        return f()\n"
+        self.assertEqual(_outside_store_refs_src(lam)[("lam", "alaya")], 1)
+        # op の def を区間の外でも直接呼ぶ。
+        direct = self._mutated("        return self._locked(_op)\n    def helper", "        _op()\n        return self._locked(_op)\n    def helper")
+        self.assertEqual(_outside_store_refs_src(direct)[("verb", "alaya")], 1)
+        # 既定引数・デコレータは def を作る側 (区間の外) で評価される。
+        dflt = self._mutated("        def _op():\n            return self.alaya.x()\n",
+                             "        def _op(a=self.alaya):\n            return a\n")
+        self.assertEqual(_outside_store_refs_src(dflt)[("verb", "alaya")], 1)
+        # 補助の def が内側の補助だけから呼ばれる鎖 (a は op から、b は a から) は内側、b を区間の外からも呼べば外。
+        chain = ("    def chain(self):\n        def _b():\n            return self.manas.m()\n"
+                 "        def _a():\n            return _b()\n        def _op():\n            return _a()\n"
+                 "        return self._locked(_op)\n")
+        self.assertNotIn(("chain", "manas"), _outside_store_refs_src(self.GOOD + chain))
+        self.assertEqual(_outside_store_refs_src(self.GOOD + chain.replace("        return self._locked(_op)\n",
+                                                                           "        _b()\n        return self._locked(_op)\n"))[("chain", "manas")], 1)
+        # 補助の def が op の中で呼ばれず、値として (返す・渡す) 持ち出されれば、区間の外で走りうるので外。
+        escape = self.GOOD + ("    def esc(self):\n        def _h():\n            return self.manas.m()\n"
+                              "        def _op():\n            return _h\n        return self._locked(_op)\n")
+        self.assertEqual(_outside_store_refs_src(escape)[("esc", "manas")], 1)
+        # 区間に渡さない def が 1 度も呼ばれなければ、内側には数えない。
+        unused = self.GOOD + "    def unused(self):\n        def _u():\n            return self.alaya.u()\n        return 1\n"
+        self.assertEqual(_outside_store_refs_src(unused)[("unused", "alaya")], 1)
+        # キーワード `op=` で渡す op は op。
+        kw = self._mutated("        return self._locked(_op)\n    def helper", "        return self._locked(op=_op)\n    def helper")
+        self.assertEqual(_outside_store_refs_src(kw), self.GOOD_REFS)
+        # 区間に渡す lambda の中は内側。
+        inlam = self.GOOD + "    def inlam(self):\n        return self._locked(lambda: self.alaya.w())\n"
+        self.assertEqual(_outside_store_refs_src(inlam), self.GOOD_REFS)
+        # (i) self でない受け手 (`other.alaya`) は数えない。
+        other = self.GOOD + "    def o(self):\n        return other.alaya.q()\n"
+        self.assertEqual(_outside_store_refs_src(other), self.GOOD_REFS)
+        # (ii) async def のメソッドも数える (区間の外の参照・区間)。
+        asy = self.GOOD + "    async def ar(self):\n        return self.alaya.z()\n"
+        self.assertEqual(_outside_store_refs_src(asy)[("ar", "alaya")], 1)
+        self.assertEqual(_section_census_src(self.GOOD + "    async def av(self):\n        return self._locked(lambda: 1)\n")[("av", "_locked")], 1)
+        # (iii) 区間に渡す lambda の既定引数は lambda を作る側 (区間の外) で評価される。
+        dl = self.GOOD + "    def dl(self):\n        return self._locked(lambda a=self.alaya.x(): a)\n"
+        self.assertEqual(_outside_store_refs_src(dl)[("dl", "alaya")], 1)
+        # (iv) op の中で補助の def を別の関数に渡すだけ (呼ばない) なら、区間の外で走りうるので外。
+        fh = self.GOOD + ("    def fh(self):\n        def _h():\n            return self.manas.m()\n"
+                          "        def _op():\n            return foo(_h)\n        return self._locked(_op)\n")
+        self.assertEqual(_outside_store_refs_src(fh)[("fh", "manas")], 1)
+
+    def test_helper_call_pin_sees_a_call_outside_an_op_and_a_bare_reference(self):
+        # 補助を op の外から呼ぶ。
+        outer = self.GOOD + "    def bad(self):\n        v = self.helper()\n        return self._locked(lambda: v)\n"
+        self.assertEqual(_helper_call_problems_src(outer, ("helper",)), [("bad", "helper", "区間の外")])
+        # op でない入れ子の def の中で呼び、その def を区間の外で呼ぶ。
+        viadef = self.GOOD + ("    def bad(self):\n        def _h():\n            return self.helper()\n"
+                              "        v = _h()\n        return self._locked(lambda: v)\n")
+        self.assertEqual(_helper_call_problems_src(viadef, ("helper",)), [("bad", "helper", "区間の外")])
+        # 値として持ち回る。
+        bare = self.GOOD + "    def bad(self):\n        h = self.helper\n        return self._locked(lambda: h())\n"
+        self.assertEqual(_helper_call_problems_src(bare, ("helper",)), [("bad", "helper", "非呼び出し")])
+        # 補助が補助から呼ばれる (メソッドどうし) と区間の外。
+        chain = self.GOOD + "    def helper2(self):\n        return self.helper()\n"
+        self.assertEqual(_helper_call_problems_src(chain, ("helper",)), [("helper2", "helper", "区間の外")])
+        # 区間に渡す lambda の中は良い。
+        ok = self.GOOD + "    def ok(self):\n        return self._locked(lambda: self.helper())\n"
+        self.assertEqual(_helper_call_problems_src(ok, ("helper",)), [])
+        # 呼ばずに別の関数へ渡す (op の中でも) 形は非呼び出し。
+        arg = self.GOOD + "    def arg(self):\n        return self._locked(lambda: foo(self.helper))\n"
+        self.assertEqual(_helper_call_problems_src(arg, ("helper",)), [("arg", "helper", "非呼び出し")])
+
+    # (呼び手, 呼ばれ手, 形) -> `self.<MemoryEngine のメソッド>` の参照の数。区間の行は EXPECTED_SECTIONS と同じ (全部呼び出し)。
+    EXPECTED_SELF_METHOD_REFS = {
+        **{(m, v, "呼び出し"): n for (m, v), n in EXPECTED_SECTIONS.items()},
+        # 宣言・根拠の整形 (`_clean_declaration`・`_clean_basis`。state を読まない静的メソッド) と、取り下げの検査の補助。
+        ("withdraw_seed", "_clean_declaration", "呼び出し"): 1,
+        ("withdraw_seed", "_clean_basis", "呼び出し"): 1,
+        ("withdraw_seed", "_withdraw_checked", "呼び出し"): 1,  # `_op` の中
+        ("replace_seed", "_clean_declaration", "呼び出し"): 1,
+        ("replace_seed", "_clean_basis", "呼び出し"): 2,  # ledger_ids と window_ledger_ids
+        ("replace_seed", "_withdraw_checked", "呼び出し"): 1,  # `_op` の中
+        ("restore_seed", "_clean_declaration", "呼び出し"): 1,
+    }
+    # (メソッド, 形) -> `self.<属性>` を書く式の数。
+    EXPECTED_SELF_ATTR_WRITES = {
+        # 構築: state_dir・_backend・3 つのストア (lock の中)・警告の一覧 (構築時と入れ子の補助 `_snapshot_warnings` の 2 回)・
+        # life (new_life の 2 つの枝のどちらかで 1 回ずつ書く記述が 2 つ)。
+        ("__init__", "state_dir"): 1,
+        ("__init__", "_backend"): 1,
+        ("__init__", "alaya"): 1,
+        ("__init__", "manas"): 1,
+        ("__init__", "ledger"): 1,
+        ("__init__", "warnings"): 2,
+        ("__init__", "life"): 2,
+        # 区間を終えた後の life の読み直し (#14)。
+        ("_locked", "life"): 1,
+        ("_read_locked", "life"): 1,
+    }
+
+    def test_engine_methods_call_only_these_self_methods(self):
+        refs = _self_method_refs_src(_engine_src())
+        self.assertEqual(refs, self.EXPECTED_SELF_METHOD_REFS)
+        # 動詞から動詞への呼び出し (区間の入れ子・区間の前の読み) は無い: 呼ばれ手は区間の 2 つと整形・検査の補助だけ。
+        self.assertEqual({callee for _, callee, _ in refs},
+                         {"_locked", "_read_locked", "_clean_declaration", "_clean_basis", "_withdraw_checked"})
+        self.assertEqual({form for _, _, form in refs}, {"呼び出し"})
+
+    def test_engine_self_attribute_stores_are_fixed(self):
+        # life の書きは test_no_op_reads_self_life も別の角度で固定する (重なる)。ここは属性ぜんぶ。
+        self.assertEqual(_self_attr_writes_src(_engine_src()), self.EXPECTED_SELF_ATTR_WRITES)
+
+    def test_sections_are_opened_only_by_the_two_section_methods(self):
+        # 区間を開く `backend.section` は `_locked`・`_read_locked` の 1 つずつだけ。`backend.lock` は構築と storage 自身の中だけ。
+        # `_locked`・`_read_locked` の呼び手は (囲む関数つきで) EXPECTED_SECTIONS の動詞だけ: engine.py の中のモジュール関数・サブクラスや
+        # 別のファイルが区間を開けば落ちる。(recall の 1 区間は TestRecallPathDoesNotReachTheLedgerOrSpawnProcesses も固定する。重ねている。)
+        self.assertEqual(_call_census("section"), {
+            ("engine.py", "MemoryEngine._locked", "self._backend"): 1,
+            ("engine.py", "MemoryEngine._read_locked", "self._backend"): 1,
+        })
+        self.assertEqual(_call_census("lock"), {
+            ("engine.py", "MemoryEngine.__init__", "self._backend"): 1,  # 構築時の open_stores
+            ("storage.py", "SqliteBackend.commit_store", "self"): 1,
+            ("storage.py", "SqliteBackend.reload_store", "self"): 1,
+            ("storage.py", "SqliteBackend.section", "self"): 1,
+            ("storage.py", "_open_standalone", "backend"): 1,
+        })
+        for verb in ("_locked", "_read_locked"):
+            self.assertEqual(_call_census(verb), {("engine.py", "MemoryEngine." + m, "self"): n
+                                                  for (m, v), n in self.EXPECTED_SECTIONS.items() if v == verb}, verb)
+
+    def test_self_method_ref_and_attribute_write_detectors_on_small_examples(self):
+        calls = {("verb", "_locked", "呼び出し"): 1, ("verb2", "_locked", "呼び出し"): 1, ("verb2", "helper", "呼び出し"): 1}
+        self.assertEqual(_self_method_refs_src(self.GOOD), calls)
+        self.assertEqual(_self_attr_writes_src(self.GOOD), {("__init__", "alaya"): 1, ("_locked", "life"): 1})
+        # 区間の中から別の動詞を呼ぶ。
+        nest = self._mutated("            return self.alaya.x()\n", "            return self.verb2()\n")
+        self.assertEqual(_self_method_refs_src(nest)[("verb", "verb2", "呼び出し")], 1)
+        # 区間の前に別の動詞で値を持つ。
+        pre = self.GOOD + "    def restore(self):\n        pre = self.verb()\n        return self._locked(lambda: pre)\n"
+        self.assertEqual(_self_method_refs_src(pre)[("restore", "verb", "呼び出し")], 1)
+        # 呼び出しでない参照・async・入れ子の関数の中 (囲むメソッドに数える)。
+        bare = self.GOOD + "    def b(self):\n        f = self.verb\n        return f\n"
+        self.assertEqual(_self_method_refs_src(bare)[("b", "verb", "非呼び出し")], 1)
+        argv = self.GOOD + "    def c(self):\n        return foo(self.verb)\n"
+        self.assertEqual(_self_method_refs_src(argv)[("c", "verb", "非呼び出し")], 1)
+        asy = self.GOOD + "    async def a(self):\n        return self.verb()\n"
+        self.assertEqual(_self_method_refs_src(asy)[("a", "verb", "呼び出し")], 1)
+        inner = self.GOOD + "    def n(self):\n        def i():\n            return self.verb()\n        return i\n"
+        self.assertEqual(_self_method_refs_src(inner)[("n", "verb", "呼び出し")], 1)
+        # self でない受け手は数えない。
+        oth = self.GOOD + "    def o(self):\n        return other.verb()\n"
+        self.assertEqual(_self_method_refs_src(oth), calls)
+        # 属性への書き: 区間の中の退避・+=・添字・del・変更の method・setattr。読みと self でない受け手は数えない。
+        def writes(body):
+            return _self_attr_writes_src(self.GOOD + "    def w(self):\n" + body)
+        base = {("__init__", "alaya"): 1, ("_locked", "life"): 1}
+        self.assertEqual(writes("        self.c = self.alaya.x()\n"), {**base, ("w", "c"): 1})
+        self.assertEqual(writes("        def _op():\n            self.c = self.alaya.x()\n        return self._locked(_op)\n"),
+                         {**base, ("w", "c"): 1})
+        self.assertEqual(writes("        self.n += 1\n"), {**base, ("w", "n"): 1})
+        self.assertEqual(writes("        self.d['k'] = 1\n"), {**base, ("w", "d[]"): 1})
+        self.assertEqual(writes("        del self.d['k']\n"), {**base, ("w", "d[]"): 1})
+        self.assertEqual(writes("        return self.d['k']\n"), base)  # 添字の読みは書きに数えない
+        self.assertEqual(writes("        del self.a\n"), {**base, ("w", "a"): 1})
+        self.assertEqual(writes("        self.l.append(1)\n"), {**base, ("w", "l.append()"): 1})
+        self.assertEqual(writes("        setattr(self, 'a', 1)\n"), {**base, ("w", "setattr()"): 1})
+        self.assertEqual(writes("        self.ledger.append(1)\n"), base)  # ストアの変更の method は別の固定の仕事
+        self.assertEqual(writes("        delattr(self, 'a')\n"), {**base, ("w", "setattr()"): 1})
+        self.assertEqual(writes("        x = self.a\n        other.a = 1\n        other.l.append(1)\n        return self.l.count(1)\n"), base)
+        # 書きでない形: 添字の中・setattr の別の受け手・呼ばずに持ち回る変更の method・属性の属性への変更。
+        self.assertEqual(writes("        x[self.d] = 1\n        setattr(other, 'a', 1)\n        f = self.l.append\n        self.l.v.append(1)\n        foo(self.l.append)\n"), base)
+
+
 if __name__ == "__main__":
     unittest.main()
