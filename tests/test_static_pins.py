@@ -2453,7 +2453,8 @@ class TestStoreAttributesAndLoadersAreFixed(unittest.TestCase):
     # E1 §3 の 10 (3d の残り V1〜V3): 3 つのストアが持つ属性と、その属性が区間の入口 (ローダ) で作り直されること、flush が読む物がそこから来ることを固定する。
     # 限定 (固定の外): `vars(self)`・`setattr`・`getattr`・`self.__dict__[...]` への書き・別名の束縛 (`s = store; s.x = …`)・他のオブジェクト経由は見ない。
     # base の名前が `self` なら、どのファイルのどの関数でも飛ばす (ストアのクラスの外の `def _f(self): self._zz = 1` は見ない)。
-    # クラス本体の束縛はストア 3 クラスについて EXPECTED_CLASS_BODY が固定する。モジュールの状態は V4 が別に固定する。
+    # クラス本体の束縛はストア 3 クラスについて EXPECTED_CLASS_BODY が、全クラスについて TestClassBodiesAndClassListAreFixed が固定する。
+    # `SqliteBackend` の属性は TestSqliteBackendAttributesAreFixed が固定する。モジュールの状態は V4 が別に固定する。
     # ローダの「新しい物」は、代入の右辺が読む名前 (局所・引数・関数の呼び出しの名前) だけで判定する: 局所の変数が共有物から作られていれば見ない。
     # ローダが `store.<属性>` を代入する以外の道 (`store.state.update(...)` で値を足す) は、最上位の代入が無いことで落ちる。
     CLASS_FILES = {"AlayaStore": "alaya.py", "ManasStore": "manas.py", "LedgerStore": "ledger.py"}
@@ -3009,10 +3010,11 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
     # E1 §3 の 10 (3d の残り V4): raiya/ の全ファイルで、区間のあいだ・呼び出しのあいだに値を持ち越しうる状態の付け方を数えて許可の表と等号にする。
     # 数えるもの: `global`・`nonlocal` の宣言 / cache の decorator (`lru_cache`・`cache`・`cached_property`) / 関数の中からモジュール直下の名前の入れ物を書く式
     # (添字・属性の代入と del、変更の method 呼び出し。関数・外側の関数の局所 (引数・代入) で隠された名前は除く) / 可変の既定引数 / 関数の属性への代入。
-    # 限定 (固定の外): raiya/ の中だけ (標準ライブラリ・yaml の中の状態は見ない)。`vars()`・`setattr`・getattr・別名の束縛 (`d = _CACHE; d[k] = v`)・
-    # 他のオブジェクト経由は見ない。import した名前 (`os.environ[...] = ...`) は数えない。クラス本体の入れ物を `self.<名前>[...]`・`Cls.<名前>[...]` で書く形も数えない。
+    # 限定 (固定の外): raiya/ の中だけ (標準ライブラリ・yaml の中の状態は見ない)。`vars()`・`globals()['_ZZ'] = …`・`setattr`・getattr・別名の束縛 (`d = _CACHE; d[k] = v`)・
+    # 他のオブジェクト経由は見ない。import した名前 (`os.environ[...] = ...`・`storage._x = …`) はここでは数えない (`os.environ` の書きは TestEnvironWritesAreFixed、他のモジュールの属性への書きは TestImportedModuleAttributeWritesAreFixed で別に固定する)。クラス本体の入れ物を `self.<名前>[...]`・`Cls.<名前>[...]` で書く形も数えない。
     # ただしストア 3 クラス (AlayaStore・ManasStore・LedgerStore) のクラス本体の束縛は EXPECTED_CLASS_BODY が固定するので、入れ物を足せばそこで落ちる。
-    # ほかのクラス (MemoryEngine を含む) のクラス本体の入れ物は固定していない (モジュール直下の可変の束縛だけ、下の EXPECTED_MODULE_MUTABLES が全ファイルで固定する)。
+    # ほかのクラス (MemoryEngine を含む) のクラス本体の束縛は、TestClassBodiesAndClassListAreFixed が全クラスで固定する (候補 12 (b))。
+    # モジュール直下の可変の束縛は、下の EXPECTED_MODULE_MUTABLES が全ファイルで固定する。
     # 追加で数える: `functools` の cache 系の名前を decorator 以外の位置で使う形 (呼び出し・partial・別名の import・`import *`・別名の base) と、
     #   def の外の lambda の中の書き (関数名 `<lambda>`)。変更の method は `_MUTATORS` に `appendleft` など deque・set・OrderedDict の物を足した物、
     #   第 1 引数の入れ物を変える関数 (`heappush`・`next` など。`_MUTATING_FUNCS`) も数える。
@@ -3044,8 +3046,8 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
 
     # 受け手の側の固定 (書き方を問わない網): raiya/ の全ファイルで、モジュール直下で可変の物に束縛される名前。ここに無い入れ物を足せば落ちる。
     # 書く側の検出 (上の modwrite) と二重の網。_memo だけが書かれる (上の modwrite の 3 件)。
-    # 機械が見るのは、同じモジュールの中の関数からの直の書きだけ (modwrite)。他のモジュール経由の書き (`from .x import _T; _T[k] = v`・`mod._T[k] = v`) と、
-    # 関数が返した表そのものへの呼び手の書き (`alaya._kind_limits` は INDEX_KIND_LIMITS そのものを返す) は機械は見ない。表に載せたとき (2026-12-01) に人が grep で読むだけと確かめた。
+    # modwrite が見るのは、同じモジュールの中の関数からの直の書きだけ。他のモジュール経由の書き (`from .x import _T; _T[k] = v`・`mod._T[k] = v`) は
+    # TestImportedModuleAttributeWritesAreFixed が数える (2026-12-01 の手直し)。関数が返した表そのものへの呼び手の書き (`alaya._kind_limits` は INDEX_KIND_LIMITS そのものを返す) は機械は見ない。表に載せたとき (2026-12-01) に人が grep で読むだけと確かめた。同じく見ない形が 2 つ: 他モジュールの関数の戻り値として渡る覚えた入れ物への書き (`config.get().values[k] = v`)・入れ物を引数で関数に渡して中で書く形 (`_put(_LOADERS, k, v)`) (TestImportedModuleAttributeWritesAreFixed の限定の欄)。
     # 不変の作り手として数えない呼び出し (_IMMUTABLE_CALLS): frozenset・tuple・len・object() (属性を持てない番兵)・re.compile・re.escape (str)・markers.union (tuple を返す)・文字列リテラルの `join`・`format` (`" / ".join(...)`。str)。
     EXPECTED_MODULE_MUTABLES = {
         # `__all__` (公開名の並び。import 時に読まれるだけ)。
@@ -3495,6 +3497,1319 @@ class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
         rows = _section_rows_src(self.V5_SRC)
         self.assertEqual(_ledger_rule_violations(rows),
                          [("dyn", 0), ("lam", 0), ("noname", 0), ("one", 0), ("sel", 0), ("unresolved", 0), ("viahelper", 0), ("viahelper2", 0)])
+
+
+
+# --- 候補 12: 区間から次の区間へ値が残りうる置き場の残り 3 つ (a) backend の属性 (b) 全クラスのクラス本体 (c) state dir のファイル ---
+# E1 §3 の候補 12。V1〜V5 が固定したのは、ストア 3 クラスの属性・ローダ・モジュール直下の可変の束縛・台帳の読み込みまで。
+# architect の確かめ: `SqliteBackend` に `self._seed_cache = {}` を置き、ローダが `store._backend._seed_cache` から引く形は、V1〜V5 のどれも落とさない。
+# ここは次の 3 つを塞ぐ。判定は前と同じ流儀 (ソース文字列を受けて辞書・一覧を返す純関数 + 実ファイルのテスト + 良い例・悪い例の自己確認)。
+# (a) `SqliteBackend` の属性 / (b) raiya/ の全クラスのクラス本体と、クラスの一覧そのもの / (c) 永続の置き場に触れうる呼び出しと import。
+def _chain_hit(expr, names, aliases=None):
+    """expr が Attribute・Subscript の連なりで、その途中に attr が names にある Attribute を持てばその attr。連なりの根が別名 (aliases: 名前 -> attr) でも同じ。"""
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        if isinstance(expr, ast.Attribute) and expr.attr in names:
+            return expr.attr
+        expr = expr.value
+    if aliases and isinstance(expr, ast.Name):
+        return aliases.get(expr.id)
+    return None
+
+
+def _container_aliases(tree, names):
+    """(囲む関数, 名前) -> attr: `x = <names の属性を含む連なり>` の単純な代入 (関数の中。ほかの形・外側の関数の別名は見ない)。"""
+    out = {}
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            hit = _chain_hit(node.value, names)
+            if hit is not None:
+                out[(scope, node.targets[0].id)] = hit
+    return out
+
+
+def _attr_container_writes_src(rel, src, names):
+    """(rel, 囲む関数, 字面) -> 数: attr が names にある入れ物を変える式 (添字・属性の代入と del・`+=`・変更の method・第 1 引数の入れ物を変える関数)。
+    根は `<何か>.<name>` の連なり (base が self でも他でも) か、その入れ物を単純に束ねた局所の別名。"""
+    tree = ast.parse(src)
+    aliases = _container_aliases(tree, names)
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        local = {n: a for (s, n), a in aliases.items() if s == scope}
+        detail = None
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if _chain_hit(node.value, names, local):
+                detail = ast.unparse(node.value) + "[]"
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if _chain_hit(node.value, names, local):
+                detail = ast.unparse(node)
+        elif isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute) and f.attr in (_MUTATORS | _EXTRA_MUTATORS) and _chain_hit(f.value, names, local):
+                detail = ast.unparse(f)
+            elif node.args and _chain_hit(node.args[0], names, local):
+                fname = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+                if fname in _MUTATING_FUNCS:
+                    detail = ast.unparse(f) + "(" + ast.unparse(node.args[0]) + ")"
+        if detail is not None:
+            out[(rel, scope, detail)] += 1
+    return out
+
+
+def _class_container_attrs_src(src, cls):
+    """class cls の中の `self.<属性> = <可変の値>` (V4 の `_is_mutable_value`) の属性の集合 (入れ物)。"""
+    out = set()
+    for n in ast.walk(_top_level_class(ast.parse(src), cls)):
+        if isinstance(n, ast.Assign) and _is_mutable_value(n.value, set()):
+            out.update(t.attr for t in n.targets if isinstance(t, ast.Attribute)
+                       and isinstance(t.value, ast.Name) and t.value.id == "self")
+    return out
+
+
+def _foreign_backend_attr_writes_src(src, backend_attrs):
+    """囲む関数 (クラス) -> base が `self` でない属性への代入 (Store・Del) のうち backend の物の字面の並び。
+    backend の物 = 属性名が backend_attrs にある、または base が `backend`/`_backend` の名前か `<何か>.backend`/`<何か>._backend` の属性。"""
+    out = {}
+    for node, scope in _walk_scoped(ast.parse(src)):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            base = node.value
+            if isinstance(base, ast.Name) and base.id == "self":
+                continue
+            backend_base = ((isinstance(base, ast.Name) and base.id in ("backend", "_backend"))
+                            or (isinstance(base, ast.Attribute) and base.attr in ("backend", "_backend")))
+            if node.attr in backend_attrs or backend_base:
+                out.setdefault(scope, []).append(ast.unparse(node))
+    return {k: tuple(sorted(v)) for k, v in out.items()}
+
+
+def _attr_reads_src(src, func_name, attr):
+    """モジュール直下の関数 func_name の中の `<何か>.<attr>` (どの ctx でも) の字面の並び。"""
+    func = _top_level_func(ast.parse(src), func_name)
+    return sorted(ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Attribute) and n.attr == attr)
+
+
+# --- (b) ---
+def _class_names_src(src):
+    """ファイルの全クラス (入れ子のクラス・関数の中のクラスを含む) の名前を、囲む関数・クラスを . で連ねた形で (整列)。"""
+    return sorted(_full_scope(scope, node.name) for node, scope in _walk_scoped(ast.parse(src)) if isinstance(node, ast.ClassDef))
+
+
+def _class_body_rows_src(src):
+    """全クラスのクラス本体の束縛 -> (クラス, 名前, 値の形) の並び (整列)。def・docstring・pass・入れ子のクラスは除く。
+    値の形: 代入は右辺の字面、注釈つきは `: <注釈>` (値があれば ` = <値>`)、`+=` は `+= <値>`。
+    代入・注釈つき代入・`+=` 以外の文 (if・for・式など) は名前 `<文>`・値の形 = 文の種類 (def・docstring・pass 以外が足されたら表に出る)。
+    if・try・for・with の中の束縛も数える。"""
+    rows = []
+
+    def body_rows(cls, stmts):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Pass)):
+                continue
+            if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+                continue
+            if isinstance(st, ast.Assign):
+                for tg in _flat_targets(st.targets):
+                    rows.append((cls, ast.unparse(tg), ast.unparse(st.value)))
+            elif isinstance(st, ast.AnnAssign):
+                form = ": " + ast.unparse(st.annotation) + (" = " + ast.unparse(st.value) if st.value is not None else "")
+                rows.append((cls, ast.unparse(st.target), form))
+            elif isinstance(st, ast.AugAssign):
+                rows.append((cls, ast.unparse(st.target), "+= " + ast.unparse(st.value)))
+            else:
+                rows.append((cls, "<文>", type(st).__name__))
+                for field in ("body", "orelse", "finalbody"):
+                    body_rows(cls, getattr(st, field, []))
+                for h in getattr(st, "handlers", []):
+                    body_rows(cls, h.body)
+
+    for node, scope in _walk_scoped(ast.parse(src)):
+        if isinstance(node, ast.ClassDef):
+            body_rows(_full_scope(scope, node.name), node.body)
+    return sorted(rows)
+
+
+def _mutable_class_bindings_src(src):
+    """_class_body_rows_src の行のうち、値が可変の物 (V4 の `_is_mutable_value`。注釈だけの行・`<文>` の行は値が無いので除く) の (クラス, 名前) の並び。"""
+    out = []
+    for node, scope in _walk_scoped(ast.parse(src)):
+        if isinstance(node, ast.ClassDef):
+            cls = _full_scope(scope, node.name)
+
+            def visit(stmts):
+                for st in stmts:
+                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                        if _is_mutable_value(st.value, set()):   # 値の無い注釈 (`f: int`) は value が None で偽
+                            tgts = _flat_targets(st.targets) if isinstance(st, ast.Assign) else [st.target]
+                            out.extend((cls, ast.unparse(t)) for t in tgts)
+                    else:
+                        for field in ("body", "orelse", "finalbody"):
+                            visit(getattr(st, field, []))
+                        for h in getattr(st, "handlers", []):
+                            visit(h.body)
+            visit(node.body)
+    return sorted(out)
+
+
+# --- (c) ---
+_IO_IMPORT_ROOTS = frozenset(("pickle", "shelve", "dbm", "marshal", "tempfile", "shutil", "sqlite3", "importlib", "pathlib", "io"))
+# `open`・`os.open`・`io.open` は下の `_IO_PATH_METHODS` の `open` (最後の名前) が拾うので、ここには置かない。
+_IO_EXACT = frozenset(("__import__", "os.fdopen", "sqlite3.connect", "os.replace", "os.rename",
+                       "os.remove", "os.unlink", "json.dump", "json.load"))
+_IO_PREFIXES = ("pickle.", "shelve.", "dbm.", "marshal.", "tempfile.", "shutil.", "importlib.")
+_IO_PATH_METHODS = frozenset(("open", "read_text", "write_text", "read_bytes", "write_bytes"))
+
+
+def _is_io_name(q):
+    return q in _IO_EXACT or q.startswith(_IO_PREFIXES) or q.rsplit(".", 1)[-1] in _IO_PATH_METHODS
+
+
+def _io_aliases(tree):
+    """(`import M as a` の a -> M, `from M import n as a` の a -> M.n) (ファイルのどこの import でも)。"""
+    mods, names = {}, {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                mods[a.asname or a.name] = a.name   # 別名の無い import は自分自身への写し (`os` -> `os`)
+        elif isinstance(n, ast.ImportFrom) and n.level == 0:   # 相対 import (level > 0) は module が None のこともある
+            for a in n.names:
+                names[a.asname or a.name] = n.module + "." + a.name
+    return mods, names
+
+
+def _qualified_call_name(func, mods, names):
+    """呼び出しの func の字面を、import の別名を元の名前に直して返す。base が名前でない (`Path(x).open`) 連なりは先頭を `?` にする。"""
+    parts = []
+    e = func
+    while isinstance(e, ast.Attribute):
+        parts.append(e.attr)
+        e = e.value
+    if isinstance(e, ast.Name):
+        if e.id in names:
+            base = names[e.id]
+        else:
+            base = mods.get(e.id, e.id)
+        parts.append(base)
+    else:
+        parts.append("?")
+    return ".".join(reversed(parts))
+
+
+def _io_mode(call, q):
+    """読み/書きの別が字面で分かる呼び出しの、その字面。open 系は mode 引数 (無ければ `-`、定数でなければ `?`)、os.open は flags の字面。ほかは空。"""
+    last = q.rsplit(".", 1)[-1]
+    if q.startswith(_IO_PREFIXES):
+        return ""   # `shelve.open(filename, flag)`・`dbm.open` などは mode 引数でない
+    if q == "os.open":
+        pos, kw = 1, "flags"
+    elif q in ("open", "io.open", "os.fdopen"):
+        pos, kw = 1, "mode"
+    elif last == "open":
+        pos, kw = 0, "mode"   # pathlib 風の `<x>.open(mode)`
+    else:
+        return ""
+    node = call.args[pos] if len(call.args) > pos else None
+    for k in call.keywords:
+        if k.arg == kw:
+            node = k.value
+    if node is None:
+        return "-"
+    if q == "os.open":
+        return ast.unparse(node)
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else "?"
+
+
+def _io_sites_src(rel, src):
+    """(rel, 囲む関数, 名前, mode) -> 数: 永続の置き場に触れうる呼び出しと、その種類の import。
+    呼び出し = `_is_io_name` の名前 (import の別名は元の名前に直す)。import = `_IO_IMPORT_ROOTS` の module の import (別名・`from … import …` を含む) と、
+    `from <module> import <名前>` で名前が `_is_io_name` に当たるもの。名前は `import …`・`from … import …` の字面。"""
+    tree = ast.parse(src)
+    mods, names = _io_aliases(tree)
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Call):
+            q = _qualified_call_name(node.func, mods, names)
+            if _is_io_name(q):
+                out[(rel, scope, q, _io_mode(node, q))] += 1
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] in _IO_IMPORT_ROOTS:
+                    out[(rel, scope, "import " + a.name + (" as " + a.asname if a.asname else ""), "")] += 1
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for a in node.names:
+                if node.module.split(".")[0] in _IO_IMPORT_ROOTS or _is_io_name(node.module + "." + a.name) or (
+                        a.name == "*" and node.module in ("os", "json")):
+                    out[(rel, scope, "from " + node.module + " import " + a.name + (" as " + a.asname if a.asname else ""), "")] += 1
+    return out
+
+
+
+# --- (a) SqliteBackend の属性 ---
+class TestSqliteBackendAttributesAreFixed(unittest.TestCase):
+    # E1 §3 の候補 12 (a): `SqliteBackend` (storage.py) の属性が、区間をまたいで DB の値を持たないこと。architect の確かめ: backend に
+    # `self._seed_cache = {}` を置いてローダが `store._backend._seed_cache` から引く形は V1〜V5 では落ちなかった。ここで塞ぐ。
+    # 固定するもの: (1) クラスの中で `self.<属性>` に代入される属性と、代入するメソッド (等号。属性ごとに「区間をまたいで DB の値を持たない」理由を書く) /
+    # (2) raiya/ の全ファイルで self でない base から backend の属性に代入する所 / (3) ローダ・flush が `store._backend` を読まないこと /
+    # (4) backend の入れ物 (dict) の変更の所。
+    # 限定 (固定の外): `setattr`・`vars`・`globals()['_ZZ'] = …`・`__dict__`・`getattr`・別名の束縛 (`b = self; b.x = 1`)・他のオブジェクト経由・クラスの外から作る別のクラス・
+    #   動的な import (`importlib`・`__import__`) は見ない。(4) の別名は同じ関数の中の `x = <入れ物を含む連なり>` だけ。
+    #   (3) はローダ・flush の関数の中だけ (ストアのメソッドの `self._backend.reload_store(self)`・`commit_store` は standalone の呼び手用で V1 の範囲)。
+    BACKEND_FILE = "storage.py"
+    BACKEND_CLASS = "SqliteBackend"
+    LOADERS_AND_FLUSHERS = ("load_alaya", "load_manas", "load_ledger", "flush_alaya", "flush_manas", "flush_ledger")
+
+    # 属性 -> (代入するメソッド, 区間をまたいで DB の値を持たない理由)。
+    EXPECTED_ATTRS = {
+        "state_dir": (("__init__",), "state dir の path 文字列。コンストラクタの引数を 1 度だけ置く。DB の値ではなく、どの区間でも同じ"),
+        "db_path": (("__init__",), "state_dir から作る raiya.db の path (str)。`__init__` で 1 度だけ。DB の値ではない"),
+        "alaya": (("__init__", "open_stores"),
+                  "AlayaStore への参照 (`__init__` は None、`open_stores` が 1 度だけ作る)。値を持つのは store 側で、区間の入口にローダが作り直す (V2)。参照自体は DB の値でない"),
+        "manas": (("__init__", "open_stores"), "ManasStore への参照。alaya と同じ (V2 がローダの作り直しを固定)"),
+        "ledger": (("__init__", "open_stores"), "LedgerStore への参照。alaya と同じ (V2 がローダの作り直しを固定)"),
+        "_conn": (("__init__", "section"),
+                  "区間の sqlite 接続。`section` が開いて置き、例外・終了・finally で None に戻す。区間の外は None (`_reading` はその None を見て一時接続を開く)"),
+        "_writing": (("__init__", "section"), "今の区間が書く区間かの印。`section` が入口で置き、finally で False に戻す。DB の値ではない"),
+        "_backup_requested": (("__init__", "request_backup", "section"),
+                              "「COMMIT の後に .bak を作る」の要求の印。`section` が入口と finally で False に戻し、`request_backup` (consolidate が書く区間の中で呼ぶ) だけが立てる。DB の値ではない"),
+        "backup_error": (("__init__", "_backup", "section"),
+                         ".bak 作成の失敗の文言 (表示用)。`section` が入口で None に戻し、`_backup` が失敗したときだけ書く。DB の値ではない"),
+        "last_read_total_changes": (("__init__", "section"),
+                                    "読む区間の終わりの `conn.total_changes` (読む区間が何も書かなかったことの計測。READ_CLOSE_HOOK に渡す)。整数 1 つで、raiya/ のどこからも読まれない (grep)"),
+        "timings": (("__init__", "_timing_start"), "直近の区間の load/flush/commit の ms。`section` の入口で `_timing_start` が作り直す。計測だけ"),
+        "timing_totals": (("__init__",), "区間の数と ms の累計 (recall_latency_harness 用)。数値だけで DB の内容を持たず、state に戻らない。更新は `_timing_end` (EXPECTED_CONTAINER_WRITES)"),
+    }
+    # 値が可変に見える属性 (V4 の `_is_mutable_value` が当たる物) と理由。`self._seed_cache = {}` を足せばここと EXPECTED_ATTRS の両方で落ちる。
+    EXPECTED_MUTABLE_LOOKING = {
+        "alaya": "`AlayaStore()` (作り手の呼び出し)。上の alaya と同じ",
+        "manas": "`ManasStore()`。同上",
+        "ledger": "`LedgerStore()`。同上",
+        "db_path": "`os.path.join(...)` の結果の str (不変)",
+        "timings": "dict の入れ物 (計測)。変更の所は EXPECTED_CONTAINER_WRITES",
+        "timing_totals": "dict の入れ物 (計測の累計)。変更の所は EXPECTED_CONTAINER_WRITES",
+    }
+    # (rel, 囲む関数, 字面) -> 数: backend の入れ物 (timings・timing_totals) を変える式。
+    EXPECTED_CONTAINER_WRITES = {
+        # `_timing_end`: `t = self.timing_totals` の別名 `t` に対する `t["sections"] += 1` と、for の中の `t[k] += self.timings.get(k, 0.0)`。数値の累計 (計測)。
+        ("storage.py", "SqliteBackend._timing_end", "t[]"): 2,
+        # `section`: `self.timings["load_ms"] = …`・`["flush_ms"] = …`・`["commit_ms"] = …`。区間ごとの計測値を直近の区間の入れ物に書く (入口の `_timing_start` が作り直す)。
+        ("storage.py", "SqliteBackend.section", "self.timings[]"): 3,
+    }
+    CONTAINERS = ("timings", "timing_totals")
+
+    def _src(self):
+        return _raiya_src(self.BACKEND_FILE)
+
+    def test_backend_assigns_exactly_these_self_attributes_from_exactly_these_methods(self):
+        found = _self_attr_writers_in_class_src(self._src(), self.BACKEND_CLASS)
+        self.assertEqual(found, {a: methods for a, (methods, _) in self.EXPECTED_ATTRS.items()})
+        for attr, (_, reason) in self.EXPECTED_ATTRS.items():
+            self.assertTrue(reason.strip(), attr)
+
+    def test_backend_attributes_that_look_mutable_are_exactly_the_listed_ones(self):
+        self.assertEqual(_class_container_attrs_src(self._src(), self.BACKEND_CLASS), set(self.EXPECTED_MUTABLE_LOOKING))
+        self.assertLessEqual(set(self.CONTAINERS), set(self.EXPECTED_MUTABLE_LOOKING))
+
+    def test_backend_attributes_are_not_assigned_from_outside_the_class(self):
+        attrs = set(self.EXPECTED_ATTRS)
+        found = {}
+        for rel in _py_files():
+            for scope, targets in _foreign_backend_attr_writes_src(_raiya_src(rel), attrs).items():
+                found[(rel, scope)] = targets
+        # 無い (`store._backend = self` は store の属性で、V1b が固定する)。backend の属性を外から書く所を足せば落ちる。
+        self.assertEqual(found, {})
+
+    def test_loaders_and_flushers_do_not_reach_the_backend_through_the_store(self):
+        for func in self.LOADERS_AND_FLUSHERS:
+            self.assertEqual(_attr_reads_src(self._src(), func, "_backend"), [], func)
+
+    def test_backend_container_writes_are_exactly_the_listed_ones(self):
+        found = Counter()
+        for rel in _py_files():
+            found.update(_attr_container_writes_src(rel, _raiya_src(rel), set(self.CONTAINERS)))
+        self.assertEqual(dict(found), self.EXPECTED_CONTAINER_WRITES)
+
+    # --- 自己確認 ---
+    def test_chain_hit_and_aliases(self):
+        def hit(code, names, aliases=None):
+            return _chain_hit(ast.parse(code, mode="eval").body, names, aliases)
+        self.assertEqual(hit("self.a", {"a"}), "a")
+        self.assertEqual(hit("x.y.a", {"a"}), "a")           # base が self でなくても
+        self.assertEqual(hit("self.a['k']", {"a"}), "a")     # 添字をたどる
+        self.assertEqual(hit("self.a['k'].z", {"a"}), "a")   # 属性と添字の混ざり
+        self.assertEqual(hit("self.a.b", {"b"}), "b")
+        self.assertIsNone(hit("self.b", {"a"}))
+        self.assertIsNone(hit("a", {"a"}))                   # 名前だけ (属性でない) は当たらない
+        self.assertIsNone(hit("f(self.a)", {"a"}))           # 呼び出しの中はたどらない
+        self.assertEqual(hit("t['k']", {"a"}, {"t": "a"}), "a")   # 別名の根
+        self.assertIsNone(hit("t['k']", {"a"}, {"u": "a"}))
+        self.assertIsNone(hit("t['k']", {"a"}))              # 別名の表なし
+        self.assertIsNone(hit("f(x).y", {"z"}, {"t": "a"}))  # 連なりの根が名前でない (呼び出し) なら別名は引かない
+
+    def test_container_aliases_are_function_local_single_name_assignments(self):
+        src = ("def f(self):\n    t = self.a\n    u = self.b\n    v, w = self.a, 1\n    x = y = self.a\n"
+               "class C:\n    def g(self):\n        t = self.a['k']\n        self.s = self.a\n    z = self.a\n")
+        # 対象が名前でない (`self.s = self.a`) 代入は別名でない。
+        self.assertEqual(_container_aliases(ast.parse(src), {"a"}), {("f", "t"): "a", ("C.g", "t"): "a", ("C", "z"): "a"})
+
+    def test_container_write_detector_on_small_examples(self):
+        src = ("class B:\n    def m(self, other):\n"
+               "        self.d['k'] = 1\n"             # 添字の代入
+               "        del self.d['k']\n"              # del
+               "        self.d.x = 1\n"                  # 属性の代入
+               "        self.d.clear()\n"                # 変更の method
+               "        self.d.appendleft(1)\n"          # 追加の変更の method
+               "        heappush(self.d, 1)\n"           # 第 1 引数の入れ物を変える関数
+               "        q.next(self.d)\n"                # `<何か>.<関数>` の形
+               "        other.d['k'] = 1\n"              # base が self でなくても
+               "        t = self.d\n"
+               "        t['k'] += 1\n"                   # 別名への `+=`
+               "        t.pop(1)\n"
+               "        y = self.d['k']\n"               # 読み
+               "        self.d.get(1)\n"                 # 変えない method
+               "        len(self.d)\n"                   # 変えない関数
+               "        self.e['k'] = 1\n"               # 別の属性
+               "        self.e.clear()\n"                # 別の属性の変更の method
+               "        z = self.d.x\n"                  # 属性の読み
+               "        del self.d.x\n"                  # 属性の del
+               "        heappush(1, self.d)\n"           # 第 1 引数でない
+               "        heappush()\n"                    # 引数なし
+               "def top():\n    s = other.d\n    s['k'] = 1\n"
+               "def elsewhere():\n    t['k'] = 1\n")        # 別の関数の同じ名前は別名でない
+        found = _attr_container_writes_src("m.py", src, {"d"})
+        self.assertEqual(dict(found), {
+            ("m.py", "B.m", "self.d[]"): 2,
+            ("m.py", "B.m", "self.d.x"): 2,
+            ("m.py", "B.m", "self.d.clear"): 1,
+            ("m.py", "B.m", "self.d.appendleft"): 1,
+            ("m.py", "B.m", "heappush(self.d)"): 1,
+            ("m.py", "B.m", "q.next(self.d)"): 1,
+            ("m.py", "B.m", "other.d[]"): 1,
+            ("m.py", "B.m", "t[]"): 1,
+            ("m.py", "B.m", "t.pop"): 1,
+            ("m.py", "top", "s[]"): 1,
+        })
+
+    def test_class_container_attrs_detector(self):
+        src = ("class B:\n    def __init__(self, x):\n        self.a = {}\n        self.b = []\n        self.c = x\n        self.d = f()\n"
+               "        other.e = []\n        self.k.q = []\n    def m(self):\n        self.g = {1}\n        self.h = (1, [])\n        self.i, self.j = [], 1\n"
+               "class C:\n    def __init__(self):\n        self.z = []\n")
+        self.assertEqual(_class_container_attrs_src(src, "B"), {"a", "b", "d", "g", "h"})
+        self.assertEqual(_class_container_attrs_src(src, "C"), {"z"})
+
+    def test_foreign_backend_write_detector_on_small_examples(self):
+        src = ("class S:\n    def __init__(self):\n        self.kind = 1\n"
+               "def f(b, engine, store):\n"
+               "    b.kind = 1\n"                    # 属性名が表にあるだけ
+               "    backend.zz = 1\n"                # base が `backend` の名前
+               "    _backend.zz = 1\n"               # base が `_backend` の名前
+               "    engine.backend.zz = 1\n"         # base が `<何か>.backend`
+               "    store._backend.zz = 1\n"         # base が `<何か>._backend`
+               "    del b.kind\n"                    # del も代入
+               "    b.free = 1\n"                    # backend の物でない
+               "    y = b.kind\n"                    # 読み
+               "    b.kind.append(1)\n")             # 代入でない (container の検出の仕事)
+        self.assertEqual(_foreign_backend_attr_writes_src(src, {"kind"}), {
+            "f": ("_backend.zz", "b.kind", "b.kind", "backend.zz", "engine.backend.zz", "store._backend.zz")})
+
+    def test_attr_reads_detector(self):
+        src = ("def load(store):\n    a = store._backend\n    store._backend = 1\n    b = store._backend.x\n    c = store.other\n"
+               "def other(store):\n    d = store._backend\n")
+        self.assertEqual(_attr_reads_src(src, "load", "_backend"), ["store._backend", "store._backend", "store._backend"])
+        self.assertEqual(_attr_reads_src(src, "other", "_backend"), ["store._backend"])
+        self.assertEqual(_attr_reads_src(src, "load", "nothing"), [])
+        with self.assertRaises(ValueError):   # 関数が無ければ黙って空で通らない
+            _attr_reads_src(src, "missing", "_backend")
+
+    def test_missing_backend_class_does_not_pass_silently(self):
+        with self.assertRaises(ValueError):
+            _self_attr_writers_in_class_src("class A:\n    pass\n", "SqliteBackend")
+        with self.assertRaises(ValueError):
+            _class_container_attrs_src("class A:\n    pass\n", "SqliteBackend")
+
+
+# --- (b) 全クラスのクラス本体 ---
+class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
+    # E1 §3 の候補 12 (b): raiya/ の全ファイルの全クラス (入れ子・関数の中のクラスを含む) の一覧と、そのクラス本体の束縛 (代入・注釈つき代入・`+=`。
+    # def・docstring・pass・入れ子のクラスは除く) の等号の表。V1 の `EXPECTED_CLASS_BODY` (ストア 3 クラス) と二重になるのは構わない。
+    # 値が可変の物 (V4 の `_is_mutable_value` が当たる物) には「なぜ区間をまたぐ状態にならないか」を 1 行ずつ書く。
+    # 新しいクラスが足されれば EXPECTED_CLASSES で落ちる (この表を見直す合図)。
+    # 限定 (固定の外): `type(...)` や `NamedTuple(...)`・`namedtuple(...)` の呼び出しで作るクラス・`class` 文の外で作る物 (`types.new_class`)・
+    #   メタクラスの `__init_subclass__`・`setattr` は見ない (メソッドの中での `cls.<名前> = …`・`<クラス名>.<名前> = …`・`type(self).<名前> = …`・`self.__class__.<名前> = …` は TestClassAttributeWritesAreFixed が数える)。クラス本体の中の式の文 (`register(...)` など) は
+    #   名前 `<文>` の行として数える。
+    EXPECTED_CLASSES = [
+        ("alaya.py", "AlayaStore"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_RunIndex"),
+        ("backend.py", "BackendError"), ("backend.py", "Settings"),
+        ("cli.py", "Agent"),
+        ("config.py", "Config"), ("config.py", "Issue"),
+        ("engine.py", "MemoryEngine"),
+        ("hooks/core.py", "RecordPrep"),
+        ("hooks/raiya_hook.py", "Refusal"),
+        ("inspect_cli.py", "_make_handler.Handler"),   # `_make_handler(state_dir)` の呼び出しごとに作られるクラス
+        ("ledger.py", "LedgerStore"), ("ledger.py", "LedgerTurn"),
+        ("lock.py", "StateLock"),
+        ("manas.py", "ManasStore"),
+        ("mcp_server.py", "ToolArgumentError"),
+        ("sansho.py", "Turn"),
+        ("snapshot.py", "StateExists"),
+        ("storage.py", "SqliteBackend"), ("storage.py", "StateNeedsMigration"), ("storage.py", "StateUnreadable"),
+    ]
+    # rel -> [(クラス, 名前, 値の形)]。本体に束縛を持たないクラス (例外 6・StateLock・MemoryEngine・Agent) は出てこない。
+    EXPECTED_ROWS = {
+        # ストア: `staticmethod(<同名のモジュール関数>)` だけ (V1 の EXPECTED_CLASS_BODY と二重)。_RunIndex: NamedTuple の欄 (注釈だけ。値は呼び出し 1 回の局所)。
+        "alaya.py": [
+            ("AlayaStore", "_default_imprint_log_state", "staticmethod(_default_imprint_log_state)"),
+            ("AlayaStore", "_default_state", "staticmethod(_default_state)"),
+            ("_RunIndex", "lengths", ": tuple"), ("_RunIndex", "plain", ": frozenset"), ("_RunIndex", "plain_lengths", ": dict"),
+            ("_RunIndex", "runs", ": frozenset"), ("_RunIndex", "sep", ": frozenset"), ("_RunIndex", "sep_lengths", ": dict"),
+            ("_RunIndex", "wide", ": frozenset"), ("_RunIndex", "wide_lengths", ": dict"),
+        ],
+        # Settings: NamedTuple の欄 (注釈だけ)。呼び出し 1 回ぶんの設定で、`_settings` が毎回作る。
+        "backend.py": [
+            ("Settings", "backend", ": str"), ("Settings", "command", ": Optional[str]"), ("Settings", "max_completion_tokens", ": int"),
+            ("Settings", "model", ": Optional[str]"), ("Settings", "propose_model", ": Optional[str]"), ("Settings", "timeout_sec", ": float"),
+        ],
+        # Config・Issue: NamedTuple の欄。`source` の既定は定数 `SRC_NONE` (str)。
+        "config.py": [
+            ("Config", "issues", ": Tuple[Issue, ...]"), ("Config", "path", ": Optional[str]"), ("Config", "source", ": str = SRC_NONE"),
+            ("Config", "values", ": dict"), ("Config", "whole_file", ": bool"),
+            ("Issue", "category", ": str"), ("Issue", "detail", ": str"), ("Issue", "key", ": str"), ("Issue", "line", ": Optional[int]"),
+        ],
+        # RecordPrep: `__slots__` (欄の名前の tuple。不変)。欄の値は `prepare_record` が呼び出しごとの新しいインスタンスに置く。
+        "hooks/core.py": [
+            ("RecordPrep", "__slots__", str(("skip", "user_text", "assistant_text", "grounding_text", "user_truncated", "assistant_truncated",
+                                             "grounding_truncated", "user_len_after_private", "asst_len_after_private", "grounding_len"))),
+        ],
+        # Handler: HTTP の動詞の拒否の別名 (`do_X = _not_allowed`)・サーバの名乗り (str)・無通信の timeout (int)。いずれも定数。
+        "inspect_cli.py": [
+            ("_make_handler.Handler", "do_DELETE", "_not_allowed"), ("_make_handler.Handler", "do_HEAD", "_not_allowed"),
+            ("_make_handler.Handler", "do_OPTIONS", "_not_allowed"), ("_make_handler.Handler", "do_PATCH", "_not_allowed"),
+            ("_make_handler.Handler", "do_POST", "_not_allowed"), ("_make_handler.Handler", "do_PUT", "_not_allowed"),
+            ("_make_handler.Handler", "server_version", "'raiya-inspect'"), ("_make_handler.Handler", "timeout", "10"),
+        ],
+        # LedgerStore: staticmethod のみ。LedgerTurn: frozen dataclass の欄 (注釈つき・既定は int・None)。値は往復ごとのインスタンスに置かれる。
+        "ledger.py": [
+            ("LedgerStore", "_default_meta", "staticmethod(_default_meta)"), ("LedgerStore", "_normalize_row", "staticmethod(_normalize_row)"),
+            ("LedgerTurn", "grounding_text", ": Optional[str] = None"), ("LedgerTurn", "id", ": int = 0"),
+            ("LedgerTurn", "life", ": int = 0"), ("LedgerTurn", "project", ": Optional[str] = None"),
+        ],
+        "manas.py": [("ManasStore", "_default_state", "staticmethod(_default_state)")],
+        # Turn: frozen dataclass の欄 (注釈だけ)。
+        "sansho.py": [("Turn", "assistant_text", ": str"), ("Turn", "user_text", ": str")],
+        # SqliteBackend.kind: 種類名の定数 (str)。
+        "storage.py": [("SqliteBackend", "kind", "'sqlite'")],
+    }
+    # 値が可変に見える束縛 (V4 の `_is_mutable_value`) -> 区間をまたぐ状態にならない理由。どれも `staticmethod(<関数>)` (呼び出しなので「可変」と判定される)。
+    EXPECTED_MUTABLE_LOOKING = {
+        ("alaya.py", "AlayaStore", "_default_imprint_log_state"):
+            "`staticmethod(<モジュール関数>)`。既定の状態を返す純関数をクラスから呼べるようにする包みで、入れ物ではない (呼ぶたびに新しい物を返す)",
+        ("alaya.py", "AlayaStore", "_default_state"): "同上 (呼ぶたびに新しい既定の state を返す)",
+        ("ledger.py", "LedgerStore", "_default_meta"): "同上 (呼ぶたびに新しい既定の meta)",
+        ("ledger.py", "LedgerStore", "_normalize_row"): "同上 (行を整える純関数。引数を変えず新しい行を返す)",
+        ("manas.py", "ManasStore", "_default_state"): "同上 (呼ぶたびに新しい既定の state)",
+    }
+
+    def test_class_list_is_exactly_the_expected_one(self):
+        found = [(rel, name) for rel in _py_files() for name in _class_names_src(_raiya_src(rel))]
+        self.assertEqual(sorted(found), sorted(self.EXPECTED_CLASSES))
+
+    def test_class_body_bindings_are_exactly_the_expected_ones(self):
+        found = {}
+        for rel in _py_files():
+            rows = _class_body_rows_src(_raiya_src(rel))
+            if rows:
+                found[rel] = rows
+        self.assertEqual(found, {rel: sorted(rows) for rel, rows in self.EXPECTED_ROWS.items()})
+
+    def test_mutable_looking_class_bindings_are_exactly_the_listed_ones(self):
+        found = {(rel, cls, name) for rel in _py_files() for cls, name in _mutable_class_bindings_src(_raiya_src(rel))}
+        self.assertEqual(found, set(self.EXPECTED_MUTABLE_LOOKING))
+        for key, reason in self.EXPECTED_MUTABLE_LOOKING.items():
+            self.assertTrue(reason.strip(), key)
+
+    def test_store_class_rows_agree_with_the_store_class_table(self):
+        # V1 の EXPECTED_CLASS_BODY と二重。どちらかだけ直されたら落ちる。
+        for cls, rel in TestStoreAttributesAndLoadersAreFixed.CLASS_FILES.items():
+            expected = sorted("%s = %s" % (name, form) for c, name, form in self.EXPECTED_ROWS[rel] if c == cls)
+            self.assertEqual(expected, sorted(TestStoreAttributesAndLoadersAreFixed.EXPECTED_CLASS_BODY[cls]), cls)
+
+    # --- 自己確認 ---
+    SRC = ('class A:\n    "doc"\n    x = 1\n    a = b = [1]\n    c, (d, e) = 1, (2, 3)\n    mt1, (mt2, mt3) = [], ([], 1)\n    f: int\n    g: list = []\n    x += 2\n'
+           '    pass\n    def m(self):\n        mq = []\n    @property\n    def p(self):\n        return 1\n'
+           '    async def am(self):\n        aq = []\n    ...\n    register(x)\n    if X:\n        y = {}\n    else:\n        z = []\n'
+           '    try:\n        u = 1\n    except E:\n        v = []\n    finally:\n        w = {}\n'
+           '    class In:\n        q = 1\n        iq = []\n'
+           'def fn():\n    class L:\n        r = 1\n'
+           'class N:\n    pass\n')
+
+    def test_class_names_detector(self):
+        self.assertEqual(_class_names_src(self.SRC), ["A", "A.In", "N", "fn.L"])
+        self.assertEqual(_class_names_src("x = 1\n"), [])
+
+    def test_class_body_rows_detector(self):
+        rows = _class_body_rows_src(self.SRC)
+        self.assertEqual(rows, sorted([
+            ("A", "x", "1"), ("A", "a", "[1]"), ("A", "b", "[1]"), ("A", "c", "(1, (2, 3))"), ("A", "d", "(1, (2, 3))"), ("A", "e", "(1, (2, 3))"),
+            ("A", "f", ": int"), ("A", "g", ": list = []"), ("A", "x", "+= 2"),
+            ("A", "mt1", "([], ([], 1))"), ("A", "mt2", "([], ([], 1))"), ("A", "mt3", "([], ([], 1))"),
+            ("A", "<文>", "Expr"), ("A", "<文>", "Expr"), ("A", "<文>", "If"), ("A", "y", "{}"), ("A", "z", "[]"),
+            ("A", "<文>", "Try"), ("A", "u", "1"), ("A", "v", "[]"), ("A", "w", "{}"),
+            ("A.In", "q", "1"), ("A.In", "iq", "[]"), ("fn.L", "r", "1"),
+        ]))
+        # `c, (d, e) = 1, (2, 3)` の値は右辺の字面 (組は括弧つき) のまま (名前ごとに分けない)。
+        self.assertEqual(_class_body_rows_src("class A:\n    c, (d, e) = 1, (2, 3)\n"),
+                         [("A", "c", "(1, (2, 3))"), ("A", "d", "(1, (2, 3))"), ("A", "e", "(1, (2, 3))")])
+
+    def test_mutable_class_bindings_detector(self):
+        # def・async def の中 (`mq`・`aq`) と入れ子のクラスの中 (`A.In` の `iq` は A.In の行) は外側の行に入れない。
+        self.assertEqual(_mutable_class_bindings_src(self.SRC), [
+            ("A", "a"), ("A", "b"), ("A", "g"), ("A", "mt1"), ("A", "mt2"), ("A", "mt3"), ("A", "v"), ("A", "w"), ("A", "y"), ("A", "z"),
+            ("A.In", "iq")])
+        src = "class A:\n    a = staticmethod(f)\n    b = (1, 2)\n    c: int\n    d: dict = {}\n    e = frozenset()\n    f += [1]\n"
+        self.assertEqual(_mutable_class_bindings_src(src), [("A", "a"), ("A", "d"), ("A", "f")])
+
+
+# --- (c) state dir のファイルへの触れ方 ---
+class TestPersistentFileAccessIsFixed(unittest.TestCase):
+    # E1 §3 の候補 12 (c): 利用者の裁定は「固定する」(state dir のファイルを cache に使う形を土台にする裁定でなく、等号で数えて見直す合図にする)。
+    # raiya/ の全ファイルで、永続の置き場に触れうる呼び出し (組み込みの `open`・`os.open`・`os.fdopen`・`io.open`・pathlib 風の
+    # `.open`/`.read_text`/`.write_text`/`.read_bytes`/`.write_bytes`・`sqlite3.connect`・`pickle.`/`shelve.`/`dbm.`/`marshal.`/`tempfile.`/`shutil.`/`importlib.` の呼び出し・
+    # `json.dump`/`json.load`・`os.replace`/`os.rename`/`os.remove`/`os.unlink`・`__import__`) と、その種類の module の import を、
+    # (ファイル, 関数, 呼び出しの名前, mode) -> 数 の等号の表にする。mode は読み/書きの別が字面で分かるとき (open 系の mode 引数・os.open の flags の字面。
+    # 引数が無ければ `-`、定数でなければ `?`)。表の各行に「何のファイルか」と「なぜ DB の値を区間をまたいで持ち越す cache にならないか」を書く。
+    # 限定 (固定の外): 動的な import (`importlib` の呼び出しは数えるが、`getattr(os, "open")`・`eval`・`exec` は見ない)・`os.path.exists`/`os.stat`/`os.listdir`/
+    #   `os.makedirs`/`os.fstat` など名前の表にない呼び出し (ファイルの内容を読まない)・`subprocess` (backend.py の LLM 呼び出し)・`sys.stdin`/`sys.stdout`・
+    #   `print`・標準ライブラリの中の I/O (`logging` など)・`from x import *` で入る名前 (`os`・`json` 以外)・組み込みの `open` を別の名前に束ねた別名
+    #   (`f = open; f(...)`)・同じ名前の局所の関数 (`def open(...)`) は見ない。
+    #   値を運ぶ形も見ない: ファイル名・リンクの先・mtime (`os.listdir`・`os.symlink`/`os.readlink`・`os.utime`/`os.stat`)・`os.read`/`os.write` (fd への読み書き)・
+    #   `mmap`・`zipfile`・`urlopen('file://…')`・`os.truncate`。
+    # 区間の中で走るコード (engine・alaya・manas・ledger・storage) から DB 以外のファイルを読む所: engine.py の `_log_check` (hooks.log の末尾を読む。
+    #   `audit()` の `_read_locked` の op から呼ばれ、台帳の最終 id との照合の結果 (str) を返すだけで何も残さない) と、engine.py の `_inject_dispositions`/
+    #   `resolve_state_dir` が呼ぶ `config.get()` が config.yaml を読む (`config._memo` に 1 プロセス 1 回覚える。設定の値で、DB の値ではない)。
+    #   alaya・manas・ledger は 0 件。storage は raiya.db・.bak・tmp だけ。
+    # 行: (数, ファイル, 理由)。
+    EXPECTED_IO = {
+        ("config.py", "_load", "open", "rb"): (1, "config.yaml (設定ファイル)",
+            "設定の値を読むだけ (大きさの上限あり)。結果は `config._memo` に (path, source) 鍵で 1 プロセス 1 回覚える設定で、DB の値ではない。engine は `recall`・`explain_recall` の `_op` の前 (engine.py:277・770) と `resolve_state_dir` で `config.get()` 経由に呼ぶ"),
+        ("debuglog.py", "level", "open", "rb"): (1, "<state_dir>/debug (debug のフラグのファイル)",
+            "先頭 16 バイトを読んで debug の level (0/1/2) を決めるだけ。値は何も覚えず、DB の値でもない"),
+        ("debuglog.py", "read_events", "open", "rb"): (1, "debug.log・debug.log.1",
+            "`raiya-inspect debug` が読む表示用の経過ログ。読んだ行を返すだけで state に戻さない (inspect_cli の外から呼ばれない)"),
+        ("debuglog.py", "_open_rotating", "os.open", "flags"): (2, "debug.log (flags = O_WRONLY|O_APPEND|O_CREAT…)",
+            "書き専用の追記で開く (mode は局所変数 `flags`)。読み返さない。経過ログで DB の値を持たない"),
+        ("debuglog.py", "_open_rotating", "os.replace", ""): (1, "debug.log → debug.log.1",
+            "サイズ超過のときのログの回転 (書く側だけ)。DB の値でない"),
+        ("engine.py", "_log_check", "open", "rb"): (1, "hooks.log (末尾だけ)",
+            "【区間の中で DB 以外のファイルを読む所】`audit()` の `_read_locked` の op が呼ぶ。台帳の最終 id との照合の結果 (一致・台帳が先行など) を 1 つの str で返すだけで、"
+            "戻り値は audit の出力 (`log_check`) にしか入らず、どのストアにも書かれず、次の区間へ残らない。読み取りの失敗は例外にしない"),
+        ("hooks/claude_code.py", "_read_session_cache", "open", "r"): (1, "sessions/<id>.json (prompt・ts・recent のキャッシュ)",
+            "hook の層 (区間の外)。`stop` が往復を台帳へ書くときに、recall が置いた prompt を取り出す。キャッシュの中身はその往復の入力と時刻で、DB から読んだ値ではない (recall は台帳を読まない)"),
+        ("hooks/claude_code.py", "_read_session_cache", "json.load", ""): (1, "sessions/<id>.json", "同上 (上の open の読み)"),
+        ("hooks/claude_code.py", "_read_session_cache_raw", "open", "r"): (1, "sessions/<id>.json",
+            "`stop` の使用済みの印 (consumed) の読み (#16)。印は DB の値でない"),
+        ("hooks/claude_code.py", "_read_session_cache_raw", "json.load", ""): (1, "sessions/<id>.json", "同上"),
+        ("hooks/claude_code.py", "_read_transcript", "open", "r"): (1, "Claude Code の transcript (JSONL。raiya の外のファイル)",
+            "`stop` が transcript から往復を取り出す読み (読み取り専用)。raiya の DB の値でなく、ホストが書いた会話"),
+        ("hooks/claude_code.py", "_write_session_cache", "open", "w"): (1, "sessions/<id>.json",
+            "recall が prompt・ts・recent を置く書き (`stop` が読む橋)。入力の写しで DB の値を持たない"),
+        ("hooks/claude_code.py", "_write_session_cache", "json.dump", ""): (1, "sessions/<id>.json", "同上"),
+        ("hooks/claude_code.py", "_write_session_cache_raw", "open", "w"): (1, "sessions/<id>.json", "使用済みの印を書き足す (#16)。DB の値でない"),
+        ("hooks/claude_code.py", "_write_session_cache_raw", "json.dump", ""): (1, "sessions/<id>.json", "同上"),
+        ("hooks/core.py", "_log", "open", "a"): (1, "hooks.log",
+            "経過ログの追記だけ (書く側)。長さ・分類のみで会話本文を書かない。`audit()` の `_log_check` が末尾を照合に読む以外に読み返さない"),
+        ("hooks/core.py", "_prune_sessions", "os.remove", ""): (1, "sessions/*.json",
+            "古いキャッシュを刈る (50 件を超えたら)。消すだけ。DB の値でない"),
+        ("hooks/core.py", "write_session_mark", "open", "w"): (1, "sessions/<id>.json ({ts} だけの印)",
+            "生を進めたことの観測印 (#13 以降、life の判断には使わない)。DB の値でない"),
+        ("hooks/core.py", "write_session_mark", "json.dump", ""): (1, "sessions/<id>.json", "同上"),
+        ("inspect_cli.py", "", "import io", ""): (1, "(ファイルではない)",
+            "`io.StringIO` (メモリ上の文字列の入れ物) のための import (inspect の `explain` が標準出力・標準エラーを集める)。ファイルに触れない"),
+        ("lock.py", "StateLock.__enter__", "open", "a+"): (1, ".lock (flock の対象)",
+            "flock をかけるためだけに開く。中身を読み書きしない (内容を持たない)。ロック自体は fd に付き、区間が終われば手放す"),
+        ("storage.py", "", "import sqlite3", ""): (1, "raiya.db の driver", "DB への唯一の道 (section の中の接続)"),
+        ("storage.py", "SqliteBackend._backup", "os.replace", ""): (1, "raiya.db.bak.tmp → raiya.db.bak",
+            "consolidate が書く区間の COMMIT の後の複写 (recall 経路では走らない)。書くだけで raiya は .bak を読まない (人の復旧用)"),
+        ("storage.py", "SqliteBackend._backup", "os.unlink", ""): (2, "raiya.db.bak.tmp (残骸)", "複写の失敗時・開始時に tmp を消す後始末だけ"),
+        ("storage.py", "SqliteBackend._backup", "sqlite3.connect", ""): (1, "raiya.db.bak.tmp (複写先)",
+            "`Connection.backup()` の宛先の接続。書く側で、区間の接続 (`_conn`) とは別。.bak は読まれない"),
+        ("storage.py", "SqliteBackend._connect", "sqlite3.connect", ""): (2, "raiya.db (rw と ro の 2 通り)",
+            "区間の接続 (`section`) か `_reading` の一時接続。`_conn` は区間の終わりに None へ戻る (上の表)。接続は区間の中でだけ持つ"),
+        ("storage.py", "_fsync_path", "os.open", "flags"): (1, "raiya.db の tmp・.bak の tmp (O_RDONLY)",
+            "fsync のためだけに開く (flags = O_RDONLY。読まない)"),
+        ("storage.py", "create_db", "os.replace", ""): (1, "raiya.db.tmp-<pid> → raiya.db", "新しい DB を作るときだけ (状態が無いとき)。書く側"),
+        ("storage.py", "create_db", "os.unlink", ""): (3, "raiya.db.tmp-<pid> (残骸)", "作成の失敗・開始時の後始末だけ"),
+        ("storage.py", "create_db", "sqlite3.connect", ""): (1, "raiya.db.tmp-<pid>", "新しい DB を tmp に作る接続 (作成時だけ)"),
+    }
+
+    def test_persistent_file_access_is_exactly_the_listed_one(self):
+        found = Counter()
+        for rel in _py_files():
+            found.update(_io_sites_src(rel, _raiya_src(rel)))
+        self.assertEqual(dict(found), {key: n for key, (n, _, _) in self.EXPECTED_IO.items()})
+        for key, (n, kind, reason) in self.EXPECTED_IO.items():
+            self.assertTrue(kind.strip() and reason.strip(), key)
+
+    def test_the_stores_read_no_other_file_than_the_database(self):
+        # alaya・manas・ledger は何も読まない・書かない。storage は raiya.db 系の名前の物だけ (表の理由で確かめ済み)。
+        for rel in ("alaya.py", "manas.py", "ledger.py"):
+            self.assertEqual(dict(_io_sites_src(rel, _raiya_src(rel))), {}, rel)
+
+    # --- 自己確認 ---
+    def _sites(self, src):
+        return dict(_io_sites_src("m.py", src))
+
+    def test_io_names_and_modes_on_small_examples(self):
+        exact = {
+            "open(p)": ("open", "-"), "open(p, 'rb')": ("open", "rb"), "open(p, mode='w')": ("open", "w"), "open(p, m)": ("open", "?"), "open(p, 1)": ("open", "?"),
+            "os.open(p, os.O_RDONLY)": ("os.open", "os.O_RDONLY"), "os.open(p, flags=f)": ("os.open", "f"), "os.open(p)": ("os.open", "-"),
+            "os.fdopen(fd, 'a')": ("os.fdopen", "a"), "io.open(p, 'r')": ("io.open", "r"),
+            "sqlite3.connect(p)": ("sqlite3.connect", ""), "os.replace(a, b)": ("os.replace", ""), "os.rename(a, b)": ("os.rename", ""),
+            "os.remove(a)": ("os.remove", ""), "os.unlink(a)": ("os.unlink", ""), "json.dump(o, f)": ("json.dump", ""),
+            "json.load(f)": ("json.load", ""), "__import__('x')": ("__import__", ""),
+            "pickle.load(f)": ("pickle.load", ""), "shelve.open(p)": ("shelve.open", ""), "dbm.open(p)": ("dbm.open", ""),
+            "marshal.dumps(o)": ("marshal.dumps", ""), "tempfile.mkstemp()": ("tempfile.mkstemp", ""),
+            "shutil.copy(a, b)": ("shutil.copy", ""), "shutil.move(a, b)": ("shutil.move", ""), "importlib.import_module(n)": ("importlib.import_module", ""),
+            "Path(p).open('w')": ("?.open", "w"), "Path(p).open()": ("?.open", "-"), "p.open(mode=m)": ("p.open", "?"),
+            "Path(p).read_text()": ("?.read_text", ""), "p.write_text(s)": ("p.write_text", ""),
+            "Path(p).read_bytes()": ("?.read_bytes", ""), "p.write_bytes(b)": ("p.write_bytes", ""),
+        }
+        for code, (name, mode) in exact.items():
+            self.assertEqual(self._sites("def f(p):\n    %s\n" % code), {("m.py", "f", name, mode): 1}, code)
+
+    def test_io_detector_ignores_other_calls_and_counts_scopes(self):
+        src = ("def f(p, f2):\n    os.path.join(p)\n    json.loads(p)\n    json.dumps(p)\n    f2.read()\n    f2.write(p)\n    os.stat(p)\n"
+               "    os.makedirs(p)\n    print(p)\n    subprocess.run(p)\n    opener(p)\n    x.reopen(p)\n")
+        self.assertEqual(self._sites(src), {})
+        src = "open(a)\nclass C:\n    def m(self):\n        open(b)\n        def inner():\n            open(c, 'w')\n"
+        self.assertEqual(self._sites(src), {("m.py", "", "open", "-"): 1, ("m.py", "C.m", "open", "-"): 1, ("m.py", "C.m.inner", "open", "w"): 1})
+        self.assertEqual(self._sites("open(a)\nopen(a)\n"), {("m.py", "", "open", "-"): 2})
+
+    def test_io_aliases_resolve_to_the_original_names(self):
+        src = ("import os as o\nimport pickle as pk\nfrom os import replace as r, open as oo\nfrom json import load\nfrom shutil import copy\n"
+               "import sqlite3 as sq\n"
+               "def f():\n    o.replace(a, b)\n    pk.load(f)\n    r(a, b)\n    oo(p, 0)\n    load(f)\n    copy(a, b)\n    sq.connect(p)\n")
+        self.assertEqual(self._sites(src), {
+            ("m.py", "", "import pickle as pk", ""): 1, ("m.py", "", "import sqlite3 as sq", ""): 1,
+            ("m.py", "", "from os import replace as r", ""): 1, ("m.py", "", "from os import open as oo", ""): 1,
+            ("m.py", "", "from json import load", ""): 1, ("m.py", "", "from shutil import copy", ""): 1,
+            ("m.py", "f", "os.replace", ""): 2, ("m.py", "f", "pickle.load", ""): 1,
+            ("m.py", "f", "os.open", "0"): 1, ("m.py", "f", "json.load", ""): 1, ("m.py", "f", "shutil.copy", ""): 1,
+            ("m.py", "f", "sqlite3.connect", ""): 1,
+        })
+
+    def test_io_imports_are_counted(self):
+        src = ("import pickle\nimport shelve, dbm\nimport marshal\nimport tempfile\nimport shutil\nimport sqlite3\nimport importlib\n"
+               "import pathlib\nimport io\nimport os\nimport json\nimport os.path\nimport dbm.dumb\n"
+               "from pickle import load\nfrom os import path\nfrom os import *\nfrom json import *\nfrom os import replace\nfrom tempfile import *\n"
+               "from . import open\nfrom pathlib import Path\nfrom collections import *\n")
+        self.assertEqual(self._sites(src), {
+            ("m.py", "", "import pickle", ""): 1, ("m.py", "", "import shelve", ""): 1, ("m.py", "", "import dbm", ""): 1,
+            ("m.py", "", "import marshal", ""): 1, ("m.py", "", "import tempfile", ""): 1, ("m.py", "", "import shutil", ""): 1,
+            ("m.py", "", "import sqlite3", ""): 1, ("m.py", "", "import importlib", ""): 1, ("m.py", "", "import pathlib", ""): 1,
+            ("m.py", "", "import io", ""): 1, ("m.py", "", "import dbm.dumb", ""): 1,
+            ("m.py", "", "from pickle import load", ""): 1, ("m.py", "", "from os import *", ""): 1, ("m.py", "", "from json import *", ""): 1,
+            ("m.py", "", "from os import replace", ""): 1, ("m.py", "", "from tempfile import *", ""): 1,
+            ("m.py", "", "from pathlib import Path", ""): 1,
+        })
+        # 相対 import (`from .x import …`・`from ..x import …`) は数えず、別名にも使わない。
+        self.assertEqual(self._sites("from .tempfile import mkstemp\nfrom ..shutil import copy\ndef f():\n    mkstemp()\n    copy()\n"), {})
+        # import は関数の中でも数える (scope つき)。
+        self.assertEqual(self._sites("def f():\n    import pickle\n"), {("m.py", "f", "import pickle", ""): 1})
+
+    def test_is_io_name_boundaries(self):
+        for q in ("open", "os.open", "x.open", "a.b.read_text", "pickle.dump", "shutil.rmtree", "tempfile.NamedTemporaryFile", "importlib.reload"):
+            self.assertTrue(_is_io_name(q), q)
+        for q in ("opened", "os.path.join", "pickled.load", "json.loads", "reopen", "mod.shutil2", "x.read", "os.stat"):
+            self.assertFalse(_is_io_name(q), q)
+
+
+
+# --- 候補 12 の検収の直し: クラスそのものを通した書き・ストアの中身を書く所・backend の右辺・os.environ への書き ---
+# QA の再現: storage.py の `_load_stores` で `getattr(SqliteBackend, "_warm", None)` から `store.state["seeds"][:] = warm` と戻し、section の末尾で
+# `SqliteBackend._warm = list(st.state["seeds"])` と置くと、前の区間の種子が次の区間のロードの後に戻るのに 134 本すべて通った。
+# `SqliteBackend._x = …`・`type(self)._x = …`・`self.__class__._x = …`・`cls._x = …` は、base が `self` でないのに属性名がストアの物でもなく、
+# V1b・(a) の外にあった。ここで (1a) クラスを通した書きを全ファイルで、(1b) storage.py がストアの属性の中身を書く所を、等号の表にする。
+def _is_classy(base, class_names):
+    """base が「クラスそのもの」を指す式か: クラスの名前 (Name)・`<何か>.<クラス名>` (Attribute)・`<何か>.__class__`・`type(<何か>)` の呼び出し・`cls`。"""
+    if isinstance(base, ast.Name):
+        return base.id in class_names or base.id == "cls"
+    if isinstance(base, ast.Attribute):
+        return base.attr in class_names or base.attr == "__class__"
+    if isinstance(base, ast.Call):
+        return isinstance(base.func, ast.Name) and base.func.id == "type"
+    return False
+
+
+def _classy_chain_hit(expr, class_names):
+    """expr が Attribute・Subscript の連なりで、その途中に base が「クラスそのもの」の Attribute を持つか (`X._c`・`type(self)._c['k']`)。"""
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        if isinstance(expr, ast.Attribute) and _is_classy(expr.value, class_names):
+            return True
+        expr = expr.value
+    return False
+
+
+def _write_detail(node, hit):
+    """node が入れ物・属性への書きなら字面 (hit(expr) は「その式の連なりが対象に当たるか」)。書きでなければ None。
+    添字の代入・del・`+=` は `<連なり>[]`、属性の代入・del・`+=` は字面そのまま、変更の method 呼び出しは method の字面、
+    第 1 引数の入れ物を変える関数は `<関数>(<第 1 引数>)`。"""
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)) and hit(node.value):
+        return ast.unparse(node.value) + "[]"
+    if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and hit(node.value):
+        return ast.unparse(node)
+    if isinstance(node, ast.Call):
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr in (_MUTATORS | _EXTRA_MUTATORS) and hit(f.value):
+            return ast.unparse(f)
+        if node.args and hit(node.args[0]):
+            fname = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+            if fname in _MUTATING_FUNCS:
+                return ast.unparse(f) + "(" + ast.unparse(node.args[0]) + ")"
+    return None
+
+
+def _class_attr_writes_src(rel, src, class_names):
+    """(rel, 囲む関数, 字面) -> 数: 「クラスそのもの」(`_is_classy`) を base にした属性の代入・del・`+=`、その属性の入れ物の変更。
+    直接の属性 (`X._x = 1`・`type(self)._x = 1`) は base が classy、入れ物 (`X._c[k] = v`・`X._c.append(x)`) は連なりの途中が classy。"""
+    out = Counter()
+    for node, scope in _walk_scoped(ast.parse(src)):
+        detail = _write_detail(node, lambda e: _is_classy(e, class_names) or _classy_chain_hit(e, class_names))
+        if detail is not None:
+            out[(rel, scope, detail)] += 1
+    return out
+
+
+_STORE_BASE_NAMES = frozenset(("store", "st", "alaya", "manas", "ledger"))
+_STORE_BASE_ATTRS = frozenset(("alaya", "manas", "ledger"))
+
+
+def _is_store_ref(base):
+    """base がストアを指す式か: 名前 `store`/`st`/`alaya`/`manas`/`ledger`、または `<何か>.alaya`/`.manas`/`.ledger`。"""
+    return ((isinstance(base, ast.Name) and base.id in _STORE_BASE_NAMES)
+            or (isinstance(base, ast.Attribute) and base.attr in _STORE_BASE_ATTRS))
+
+
+def _store_chain_hit(expr, aliases=()):
+    """expr が Attribute・Subscript の連なりで、その途中にストアを base にした Attribute (ストアの属性。`store.state`) を持つか。
+    連なりの根が別名 (aliases: 名前の集合。`x = store.state` の x) でも同じ。"""
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        if isinstance(expr, ast.Attribute) and _is_store_ref(expr.value):
+            return True
+        expr = expr.value
+    return isinstance(expr, ast.Name) and expr.id in aliases
+
+
+def _store_contents_writes_src(rel, src):
+    """(rel, 囲む関数, 字面) -> 数: ストアの属性の中身を書く式 (`store.state[k] = v`・`store.state["seeds"][:] = …`・del・`+=`・属性の属性の代入・
+    変更の method・第 1 引数の入れ物を変える関数)。ストアの属性そのものの代入 (`store.state = …`。V2 の範囲) は数えない。
+    `x = store.state`・`a = b = store.state` のように同じ関数の中で名前に束ねた局所の別名への書きも数える (組の代入・for の対象への束ねは見ない)。"""
+    tree = ast.parse(src)
+    aliases = {}
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.Assign) and _store_chain_hit(node.value):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    aliases.setdefault(scope, set()).add(target.id)
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        local = aliases.get(scope, set())
+        detail = _write_detail(node, lambda e: _store_chain_hit(e, local))
+        if detail is not None:
+            out[(rel, scope, detail)] += 1
+    return out
+
+
+# --- 指摘 2: backend の属性の代入の右辺 ---
+def _class_self_attr_rhs_src(src, cls):
+    """class cls のメソッドの中の `self.<属性>` への書きごとの (メソッド, 属性, 右辺の字面) の並び (整列)。右辺 = 代入 (`self.x = v`・`self.x: T = v`) は v の字面、
+    `+=` は `+= v`、del は `<del>`、組の代入・for/with の対象など代入の直接の対象でない形は `<他の形>`。"""
+    cdef = _top_level_class(ast.parse(src), cls)
+    parents = _parent_map(cdef)
+    out = []
+    for method in cdef.body:
+        if not isinstance(method, _SECTION_FUNCS):
+            continue
+        for n in ast.walk(method):
+            if (isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
+                    and isinstance(n.value, ast.Name) and n.value.id == "self"):
+                p = parents[n]
+                if isinstance(n.ctx, ast.Del):
+                    rhs = "<del>"
+                elif isinstance(p, ast.Assign):
+                    rhs = ast.unparse(p.value)
+                elif isinstance(p, ast.AnnAssign) and p.value is not None:
+                    rhs = ast.unparse(p.value)
+                elif isinstance(p, ast.AugAssign):
+                    rhs = "+= " + ast.unparse(p.value)
+                else:
+                    rhs = "<他の形>"
+                out.append((method.name, n.attr, rhs))
+    return sorted(out)
+
+
+# --- 指摘 4: os.environ への書き ---
+_ENVIRON_FUNCS = frozenset(("os.putenv", "os.unsetenv"))
+
+
+def _environ_writes_src(rel, src):
+    """(rel, 囲む関数, 字面) -> 数: `os.environ` への書き (添字の代入・del・`+=`・変更の method・`os.putenv`・`os.unsetenv`)。
+    `os.environ` は import の別名 (`import os as o`・`from os import environ`) を元の名前に直して判定する。
+    `dict(os.environ)` の写しへの書き (`env = dict(os.environ); env[k] = v`) は `os.environ` 自身ではないので数えない。"""
+    tree = ast.parse(src)
+    mods, names = _io_aliases(tree)
+    out = Counter()
+
+    def is_environ(e):
+        return _qualified_call_name(e, mods, names) == "os.environ"
+
+    for node, scope in _walk_scoped(tree):
+        detail = None
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)) and is_environ(node.value):
+            detail = "os.environ[]"
+        elif isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute) and f.attr in (_MUTATORS | _EXTRA_MUTATORS) and is_environ(f.value):
+                detail = "os.environ." + f.attr
+            elif _qualified_call_name(f, mods, names) in _ENVIRON_FUNCS:
+                detail = _qualified_call_name(f, mods, names)
+        if detail is not None:
+            out[(rel, scope, detail)] += 1
+    return out
+
+
+# --- 指摘 1a: クラスそのものを通した属性の書き ---
+class TestClassAttributeWritesAreFixed(unittest.TestCase):
+    # E1 §3 の候補 12 の検収の直し (中)。`SqliteBackend._warm = …`・`type(self)._x = …`・`self.__class__._x = …`・`cls._x = …` は base が self でなく、
+    # 属性名もストアの物でないので V1b・(a) の外だった。raiya/ の全ファイルで、base が「クラスそのもの」(raiya/ で定義・import したクラスの名前・
+    # `<何か>.<クラス名>`・`type(<何か>)`・`<何か>.__class__`・`cls`) の属性の代入・del・`+=`、その属性の入れ物の変更を数えて、許可の表と等号にする。
+    # 許可の表は空: 今 raiya/ にこの書きは 1 つも無い (全ファイルを読んで確かめた)。足すときは理由を書いてここに行を足す。
+    # 限定 (固定の外): `setattr(<クラス>, …)`・`getattr(<クラス>, "名前")` で値を読む形 (クラスの項目を文字列で引く)・`<クラス>.__dict__[…]`・`vars(<クラス>)`・
+    #   別名の束縛 (`C = SqliteBackend; C._x = 1`)・引数で渡ったクラス (`def f(klass): klass._x = …`)・クラスの外から作る別のクラス・raiya/ の外のクラスの名前 (標準ライブラリ) は見ない。
+    EXPECTED = {}
+    NAMES = frozenset(("SqliteBackend", "Foo"))
+
+    def _count(self, src):
+        return _class_attr_writes_src("x.py", src, self.NAMES)
+
+    def test_class_attribute_writes_from_methods_are_counted(self):
+        bad = {
+            "SqliteBackend._x = 1": "def f():\n    SqliteBackend._x = 1\n",
+            "type(self)._x = 1": "class A:\n    def f(self):\n        type(self)._x = 1\n",
+            "self.__class__._x = 1": "class A:\n    def f(self):\n        self.__class__._x = 1\n",
+            "cls._x = 1": "class A:\n    @classmethod\n    def f(cls):\n        cls._x = 1\n",
+            "del SqliteBackend._x": "def f():\n    del SqliteBackend._x\n",
+            "SqliteBackend._x += 1": "def f():\n    SqliteBackend._x += 1\n",
+            "SqliteBackend._c[k] = v": "def f(k, v):\n    SqliteBackend._c[k] = v\n",
+            "del SqliteBackend._c[k]": "def f(k):\n    del SqliteBackend._c[k]\n",
+            "SqliteBackend._c[k].append(x)": "def f(k, x):\n    SqliteBackend._c[k].append(x)\n",
+            "SqliteBackend._c[a][b] = 1": "def f(a, b):\n    SqliteBackend._c[a][b] = 1\n",
+            "SqliteBackend._c.appendleft(x)": "def f(x):\n    SqliteBackend._c.appendleft(x)\n",
+            "type(self)._c.append(x)": "class A:\n    def f(self, x):\n        type(self)._c.append(x)\n",
+            "self.__class__._c[k] = v": "class A:\n    def f(self, k, v):\n        self.__class__._c[k] = v\n",
+            "mod.SqliteBackend._x = 1": "def f():\n    mod.SqliteBackend._x = 1\n",
+            "SqliteBackend._c.update(d)": "def f(d):\n    SqliteBackend._c.update(d)\n",
+            "heappush(SqliteBackend._c, 1)": "def f():\n    heappush(SqliteBackend._c, 1)\n",
+            "heapq.heappush(SqliteBackend._c, 1)": "def f():\n    heapq.heappush(SqliteBackend._c, 1)\n",
+            "next(SqliteBackend._ids)": "def f():\n    next(SqliteBackend._ids)\n",
+            "SqliteBackend._c.x[0] = 1": "def f():\n    SqliteBackend._c.x[0] = 1\n",
+            "async": "async def f():\n    cls._x = 1\n",
+        }
+        for label, src in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(self._count(src).values()), 1, label)
+        # 区別: 囲む関数の名前と字面が行の鍵に入る
+        self.assertEqual(self._count("class A:\n    def f(self):\n        type(self)._x = 1\n"),
+                         Counter({("x.py", "A.f", "type(self)._x"): 1}))
+        self.assertEqual(self._count("def f(k, v):\n    SqliteBackend._c[k] = v\n"),
+                         Counter({("x.py", "f", "SqliteBackend._c[]"): 1}))
+        self.assertEqual(self._count("class A:\n    def f(self, x):\n        type(self)._c.append(x)\n"),
+                         Counter({("x.py", "A.f", "type(self)._c.append"): 1}))
+        good = {
+            "self の属性": "class A:\n    def f(self):\n        self._x = 1\n",
+            "読み": "def f():\n    return SqliteBackend._x, type(self)._x, cls._x, self.__class__._x\n",
+            "クラス名でない名前": "def f():\n    other._x = 1\n    other._c[k] = 1\n",
+            "type 以外の呼び出し": "def f():\n    g(self)._x = 1\n",
+            "クラスの名前の method 呼び出し": "def f():\n    SqliteBackend.make()\n    cls.make()\n",
+            "読みの method": "def f():\n    SqliteBackend._c.get(1)\n",
+            "呼び出しの結果を呼ぶ": "def f():\n    g()(SqliteBackend._c)\n",
+            "変えない関数": "def f():\n    len(SqliteBackend._c)\n    sorted(SqliteBackend._c)\n",
+            "クラスの名前の添字の変更 method": "def f(x):\n    SqliteBackend[0].append(x)\n",
+            "別の属性の入れ物": "def f(d):\n    d._x[0] = 1\n",
+            "クラスの名前の代入 (束縛)": "SqliteBackend = 1\nFoo = 2\n",
+        }
+        for label, src in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(self._count(src).values()), 0, label)
+
+    def test_class_attribute_writes_in_raiya_match_the_allowed_table(self):
+        names = set()
+        for rel in _py_files():
+            names |= {n.rsplit(".", 1)[-1] for n in _class_names_src(_raiya_src(rel))}
+        self.assertIn("SqliteBackend", names)
+        self.assertIn("MemoryEngine", names)
+        got = Counter()
+        for rel in _py_files():
+            got += _class_attr_writes_src(rel, _raiya_src(rel), names)
+        self.assertEqual(dict(got), self.EXPECTED)
+
+
+# --- 軽い 1 (再検収): import で束ねたモジュールの属性への書き ---
+def _imported_module_names(tree):
+    """ファイルのどこかの import が束ねるモジュールの名前の集合: `import x`・`import a.b` (束ねるのは `a`)・`import a.b as x`・
+    `from . import x`・`from .. import x as y`・`from raiya import x` (module が無いか `raiya` の from-import は名前がモジュール)。"""
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                out.add(a.asname or a.name.split(".")[0])
+        elif isinstance(n, ast.ImportFrom) and (n.module is None or n.module == "raiya"):
+            for a in n.names:
+                out.add(a.asname or a.name)
+    return out
+
+
+def _imported_raiya_names(tree):
+    """ファイルのどこかの from-import が束ねる、raiya の中の名前 (モジュールとは限らない: 表・クラス・関数) の集合: 相対の import (`level > 0`) と
+    `raiya` / `raiya.*` からの import の名前 (asname があればそれ)。標準ライブラリからの from-import (`from os import environ`) は入れない。"""
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and (n.level > 0 or n.module == "raiya" or (n.module or "").startswith("raiya.")):
+            for a in n.names:
+                out.add(a.asname or a.name)
+    return out
+
+
+def _imported_module_attr_writes_src(rel, src):
+    """(rel, 囲む関数, 字面) -> 数: import で束ねたモジュールの名前 (`_imported_module_names`) と、raiya の中から from-import した名前
+    (`_imported_raiya_names`) を base にした属性の代入・del・`+=`・その属性の入れ物の変更 (添字・変更の method)・`setattr(<base>, …)`・`delattr(<base>, …)`。
+    名前そのものが入れ物のとき (`from .storage import _LOADERS` の `_LOADERS[k] = v`・`T.append(x)`) も数える。"""
+    tree = ast.parse(src)
+    modnames = _imported_module_names(tree)
+    fromnames = _imported_raiya_names(tree)
+    mods = modnames | fromnames
+
+    def hit(e):
+        if isinstance(e, ast.Name):
+            return e.id in mods
+        while isinstance(e, (ast.Attribute, ast.Subscript)):
+            if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id in mods:
+                return True
+            e = e.value
+        return False
+
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        detail = _write_detail(node, hit)
+        if (detail is not None and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in modnames
+                and detail == ast.unparse(node.func)):
+            continue   # `os.remove(p)`・`storage.update(x)`: モジュールの関数の呼び出しで、入れ物の変更 method ではない (モジュールでない from-import した名前の `T.append(x)` は除かない)
+        if detail is not None:
+            out[(rel, scope, detail)] += 1
+    return out
+
+
+class TestImportedModuleAttributeWritesAreFixed(unittest.TestCase):
+    # QA の再検収 (軽い 1): `storage._warm = list(...)` (consolidate の書く側) と `getattr(storage, "_warm")` (recall の戻す側) の組で、種子が区間をこえて運べた。
+    # raiya/ の全ファイルで、import で束ねたモジュールの名前 (`import x`・`import a.b as x`・`from . import x`・`from .. import x as y`) と、raiya の中からの from-import
+    # (相対の import と `raiya` / `raiya.*` から。`from .storage import _LOADERS [as L]`・`from raiya.alaya import T`) の名前を base にした属性の代入・del・`+=`・
+    # その属性の入れ物の変更 (添字の代入・変更の method・第 1 引数の入れ物を変える関数)・`setattr(<base>, …)`・`delattr(<base>, …)` を数え、許可の表と等号にする。
+    # from-import した名前そのものが入れ物のとき (`_LOADERS[k] = v`・`T.append(x)`) も数える (`os.remove(p)` のようなモジュールの関数の呼び出しは除くが、from-import した名前の `T.append(x)` は除かない)。
+    # 標準ライブラリのモジュール (`os`・`sys`) も数える。`os.environ` の書きは TestEnvironWritesAreFixed と二重に数えるが、ここは字面ごとの行で表に載せる。
+    # 数える (検出器で確かめた): `<モジュール>.__dict__[…] = v` と、sys を import したファイルの `sys.modules['a']._w = 1`。
+    # 限定 (固定の外): モジュールを別の局所名に束ね直す (`m = storage; m._x = 1`)・sys を import していないファイルの `sys.modules[...]`・`importlib` 経由・標準ライブラリからの
+    #   from-import (`from os import environ`。環境は TestEnvironWritesAreFixed が数える)・`getattr(<モジュール>, "名前").append(x)` で入れ物を引いて書く形 (0 件)・`vars(<モジュール>)[…] = v` は見ない。import の名前はファイル全体で 1 つの集合
+    #   (関数の局所の変数が同じ名前なら誤って数える側に倒れる)。
+    # 限定 (固定の外、検出器で 0 件と確かめた 2026-12-01): (C1) 他モジュールの関数が戻り値として渡す、覚えた入れ物への書き (`config.get().values[k] = v`。`config.get()` は `config._memo` に覚えた同じ `Config` を返し、`.values` は書き換えられる dict)。
+    #   (P6) import / from-import した入れ物を引数で関数に渡し、その関数の中で書く形 (`_put(_LOADERS, 'warm', seeds)`、`def _put(t, k, v): t[k] = v`)。いずれも機械は見ず人が読む (TestNoStateAttachedToModulesClassesOrFunctions の「関数が返した表そのもの」の限定と同じ扱い)。
+    # この固定は「見つけた形を数える網」で、区間をまたぐ置き場が無いことの全称は言わない (置き場の不在は列挙した形の範囲だけ)。
+    # 許可の表: 実ファイルを数えた実数は 1 行 (`os.environ` の再帰ガード)。raiya/ の他のモジュール (`storage`・`config` など) の属性への書きは 0 件。
+    EXPECTED = {
+        # hooks/raiya_hook.py:387 `os.environ["RAIYA_HOOK_ACTIVE"] = "1"`。TestEnvironWritesAreFixed の同じ 1 行と同じもの (固定の "1"・プロセスごと・DB の値でない)。
+        ("hooks/raiya_hook.py", "_do_consolidate", "os.environ[]"): 1,
+    }
+
+    def _count(self, src):
+        return _imported_module_attr_writes_src("x.py", src)
+
+    def test_imported_module_attribute_writes_are_counted(self):
+        bad = {
+            "storage._x = 1": "import storage\ndef f():\n    storage._x = 1\n",
+            "del storage._x": "import storage\ndef f():\n    del storage._x\n",
+            "storage._x += 1": "import storage\ndef f():\n    storage._x += 1\n",
+            "storage._x: int = 1": "import storage\ndef f():\n    storage._x: int = 1\n",
+            "storage._c[k] = 1": "import storage\ndef f(k):\n    storage._c[k] = 1\n",
+            "storage._LOADERS[1] = f": "import storage\ndef f():\n    storage._LOADERS[1] = f\n",
+            "del storage._c[k]": "import storage\ndef f(k):\n    del storage._c[k]\n",
+            "storage._c.append(1)": "import storage\ndef f():\n    storage._c.append(1)\n",
+            "storage._c.appendleft(1)": "import storage\ndef f():\n    storage._c.appendleft(1)\n",
+            "storage._c[a].extend(x)": "import storage\ndef f(a, x):\n    storage._c[a].extend(x)\n",
+            "setattr(storage, '_x', 1)": "import storage\ndef f():\n    setattr(storage, '_x', 1)\n",
+            "delattr(storage, '_x')": "import storage\ndef f():\n    delattr(storage, '_x')\n",
+            "from . import storage as s": "from . import storage as s\ndef f():\n    s._x = 1\n",
+            "from .. import storage": "from .. import storage\ndef f():\n    storage._x = 1\n",
+            "from raiya import storage": "from raiya import storage\ndef f():\n    storage._x = 1\n",
+            "import a.b as x": "import a.b as x\ndef f():\n    x._x = 1\n",
+            "import a.b": "import a.b\ndef f():\n    a._x = 1\n",
+            "from .storage import _LOADERS": "from .storage import _LOADERS\ndef f():\n    _LOADERS['w'] = 1\n",
+            "from raiya.alaya import T": "from raiya.alaya import T\ndef f():\n    T.append(1)\n",
+            "from .storage import _LOADERS as L": "from .storage import _LOADERS as L\ndef f():\n    L['w'] = 1\n",
+            "from-import の op の閉包の中": ("from .storage import _LOADERS\nclass E:\n    def f(self):\n        def _write():\n            _LOADERS['warm'] = list(self.alaya.state['seeds'])\n"
+                                         "        return _write\n"),
+            "from-import した関数の属性": "from .storage import state_status\ndef f():\n    state_status._x = 1\n",
+            "heapq.heappush(storage._c, 1)": "import heapq, storage\ndef f():\n    heapq.heappush(storage._c, 1)\n",
+            # `__dict__` の例は `storage._c[k] = 1` と同じ形 (添字の Store の base が `<モジュール>.<属性>`) で、検出器に dunder 専用の分岐は無い。dunder を除く変更 (`e.attr.startswith('__')` で外す) を入れるとこの例だけが落ちる (2026-12-01 確認) = `__dict__` 経由の書きを数え続けることを縛る例。
+            "storage.__dict__[k] = 1": "import storage\ndef f():\n    storage.__dict__['_w'] = 1\n",
+            "sys.modules[k]._w = 1": "import sys\ndef f():\n    sys.modules['a']._w = 1\n",
+            "op の閉包の中": ("from . import storage\nclass E:\n    def f(self):\n        def _write():\n            storage._warm = list(self.alaya.state['seeds'])\n"
+                             "        return _write\n"),
+            "関数の中の import": "def f():\n    import storage\n    storage._x = 1\n",
+            "os.environ[k] = v": "import os\ndef f():\n    os.environ['A'] = '1'\n",
+            "async": "import storage\nasync def f():\n    storage._x = 1\n",
+        }
+        for label, src in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(self._count(src).values()), 1, label)
+        self.assertEqual(self._count("import storage\nclass A:\n    def f(self):\n        def g():\n            storage._warm = 1\n"),
+                         Counter({("x.py", "A.f.g", "storage._warm"): 1}))
+        self.assertEqual(self._count("import storage\ndef f(k):\n    storage._c[k] = 1\n"),
+                         Counter({("x.py", "f", "storage._c[]"): 1}))
+        self.assertEqual(self._count("import storage\ndef f():\n    setattr(storage, '_x', 1)\n"),
+                         Counter({("x.py", "f", "setattr(storage)"): 1}))
+        good = {
+            "読み": "import storage\ndef f():\n    return storage.X, getattr(storage, '_x'), storage._c['k'], storage._c.get(1)\n",
+            "モジュールでない名前への書き": "import storage\ndef f(other):\n    other._x = 1\n    other._c[1] = 2\n    other._c.append(1)\n",
+            "モジュールの関数の呼び出し": "import storage\ndef f(x):\n    storage.f()\n    storage.g(x)\n    storage.h(x)._y = 1\n",
+            "モジュールの関数が変更 method と同じ名前": "import os, storage\ndef f(p, x):\n    os.remove(p)\n    storage.update(x)\n    storage.pop(x)\n",
+            "from . import したモジュールの関数が変更 method と同じ名前": "from . import storage\ndef f(x):\n    storage.update(x)\n    storage.pop(x)\n",
+            "from-import した名前の読み・呼び出し": "from .storage import state_status, _LOADERS\nfrom raiya.alaya import T\ndef f(x, k):\n    state_status(x)\n    _LOADERS.get(k)\n    len(T)\n    return _LOADERS[k], T[0]\n",
+            "標準ライブラリの from-import (限定)": "from os import environ\ndef f():\n    environ['A'] = '1'\n",
+            "getattr で引いた入れ物 (限定)": "import storage\ndef f():\n    getattr(storage, '_c').append(1)\n",
+            "モジュールの名前の束縛": "import storage\ndef f():\n    storage = 1\n    y = storage\n",
+            "別の局所名への束ね直し (限定)": "import storage\ndef f():\n    m = storage\n    m._x = 1\n",
+            "import していない名前": "def f():\n    storage._x = 1\n",
+            "self の属性": "import storage\nclass A:\n    def f(self):\n        self._x = 1\n",
+        }
+        for label, src in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(self._count(src).values()), 0, label)
+
+    def test_imported_module_attribute_writes_in_raiya_match_the_allowed_table(self):
+        got = Counter()
+        files = _py_files()
+        self.assertIn("storage.py", files)
+        self.assertIn("engine.py", files)
+        for rel in files:
+            got += _imported_module_attr_writes_src(rel, _raiya_src(rel))
+        self.assertEqual(dict(got), self.EXPECTED)
+
+
+# --- 指摘 1b: storage.py がストアの属性の中身を書く所 ---
+class TestStorageWritesStoreContentsOnlyInLoadersAndFlushers(unittest.TestCase):
+    # QA の再現: `_load_stores` で `store.state["seeds"][:] = warm` と戻し、`section` で `SqliteBackend._warm = list(...)` と持ち越す形。
+    # 前半 (クラスを通した書き) は上の TestClassAttributeWritesAreFixed、後半 (ストアの属性の中身の書き) はここで固定する。
+    # 数えるもの: storage.py の中の、base がストア (`store`・`st`・`alaya`・`manas`・`ledger`・`<何か>.alaya`/`.manas`/`.ledger`) の属性の連なりへの添字・属性の
+    # 代入・del・`+=`・変更の method 呼び出し・第 1 引数の入れ物を変える関数、同じ関数の中で `x = store.state` と束ねた局所の別名への同じ書き。
+    # ストアの属性そのものの代入 (`store.state = …`。ローダの仕事・V2) は数えない。
+    # 許可の表は空: flush は `store._snap` の中身 (`snap["texts"]`・`snap["positions"]`・`snap_meta`) を 2 段の別名 (`snap = store._snap; texts = snap["texts"]`) 越しに更新する
+    # (`texts[pos] = text`・`positions.append(...)`・`snap_meta[key] = text`。storage.py:493・504-526。同じ区間の差分の基準で、次のローダが作り直す) が、2 段の別名は見ない限定のため表は空。
+    # ローダは `store.state` を丸ごと作り直して置く。足すときは (関数, 字面) と理由を書く。
+    # `section`・`_load_stores`・`_discard`・`reload_store`・`commit_store` の中は表に書けない (区間を貫く値の置き場になる)。
+    # 限定 (固定の外): `getattr(<クラス>, "名前")` でクラスの項目を文字列で引く読み・`setattr(store, …)`・別名の連鎖 (`a = store.state; b = a; b[k] = v`)・
+    #   他のファイルから store の中身を書く形 (engine.py の動詞が `self.alaya.state[…]` を書くなど。V1b・V3 の範囲) は見ない。
+    EXPECTED = {}
+    FORBIDDEN = ("SqliteBackend.section", "SqliteBackend._load_stores", "SqliteBackend._discard",
+                 "SqliteBackend.reload_store", "SqliteBackend.commit_store")
+
+    def test_store_contents_writes_are_counted(self):
+        bad = {
+            "store.state[k] = v": "def f(store):\n    store.state[k] = v\n",
+            "store.state['seeds'][:] = w": "def f(store, w):\n    store.state['seeds'][:] = w\n",
+            "del store.state[k]": "def f(store):\n    del store.state[k]\n",
+            "store.state[k] += 1": "def f(store):\n    store.state[k] += 1\n",
+            "store.state.update(d)": "def f(store, d):\n    store.state.update(d)\n",
+            "store.state['s'].extend(x)": "def f(store, x):\n    store.state['s'].extend(x)\n",
+            "st.state['seeds'].append(x)": "def f(st, x):\n    st.state['seeds'].append(x)\n",
+            "self.alaya.state[k] = v": "class A:\n    def f(self):\n        self.alaya.state[k] = v\n",
+            "self.manas.log.pop()": "class A:\n    def f(self):\n        self.manas.log.pop()\n",
+            "self.ledger.rows[0] = 1": "class A:\n    def f(self):\n        self.ledger.rows[0] = 1\n",
+            "store.cache.x = 1": "def f(store):\n    store.cache.x = 1\n",
+            "heappush(store.q, 1)": "def f(store):\n    heappush(store.q, 1)\n",
+            "別名": "def f(store):\n    s = store.state\n    s['seeds'][:] = []\n",
+            "別名の method": "def f(store):\n    s = store.state['seeds']\n    s.extend([1])\n",
+            "alaya": "def f(alaya):\n    alaya.state['x'] = 1\n",
+            "manas": "def f(manas):\n    manas.log[0] = 1\n",
+            "ledger": "def f(ledger):\n    ledger.rows[0] = 1\n",
+            "多重代入の別名": "def f(store):\n    a = b = store.state\n    b['x'] = 1\n",
+            "多重代入の別名 (最初の代入先)": "def f(store):\n    a = b = store.state\n    a['x'] = 1\n",
+            "async": "async def f(store):\n    store.state[1] = 2\n",
+        }
+        for label, src in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_store_contents_writes_src("x.py", src).values()), 1, label)
+        self.assertEqual(_store_contents_writes_src("x.py", "class A:\n    def f(self, store):\n        store.state[k] = v\n"),
+                         Counter({("x.py", "A.f", "store.state[]"): 1}))
+        self.assertEqual(_store_contents_writes_src("x.py", "def f(store, x):\n    store.state['s'].extend(x)\n"),
+                         Counter({("x.py", "f", "store.state['s'].extend"): 1}))
+        self.assertEqual(_store_contents_writes_src("x.py", "def f(store):\n    s = store.state\n    s['a'] = 1\n"),
+                         Counter({("x.py", "f", "s[]"): 1}))
+        good = {
+            "ストアの属性そのものの代入": "def f(store):\n    store.state = {}\n    self.alaya.state = {}\n",
+            "ストアの読み": "def f(store):\n    return store.state['seeds'], store.state.get('x'), len(store.state)\n",
+            "ストアでない名前": "def f(other, d):\n    other.state[k] = v\n    d['x'] = 1\n",
+            "別名でない名前": "def f(store):\n    s = {}\n    s['seeds'] = 1\n    t = store.state['a']\n    t2 = 5\n    t2 += 1\n",
+            "別の関数の別名": "def f(store):\n    s = store.state\n\ndef g():\n    s['x'] = 1\n",
+            "ストアの method 呼び出し": "def f(store):\n    store.add(1)\n    self.alaya.add(1)\n    store.reset()\n",
+            "ストアの添字の変更 method": "def f(store, x):\n    store[0].append(x)\n",
+            "組の代入の対象 (別名にしない)": "def f(store):\n    a, b = store.state\n    a['x'] = 1\n",
+            "名前から名前への代入": "def f(store, other):\n    u = other\n    u['x'] = 1\n",
+            "ローカルの入れ物": "def f():\n    d = {}\n    d['k'] = 1\n    d.update(x)\n",
+        }
+        for label, src in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_store_contents_writes_src("x.py", src).values()), 0, label)
+
+    def test_storage_writes_store_contents_only_in_loaders_and_flushers(self):
+        got = _store_contents_writes_src("storage.py", _raiya_src("storage.py"))
+        self.assertEqual(dict(got), self.EXPECTED)
+        for (rel, scope, detail) in self.EXPECTED:
+            self.assertNotIn(scope, self.FORBIDDEN, (rel, scope, detail))
+            self.assertRegex(scope, r"^(load_|flush_)", scope)
+
+
+# --- 指摘 2: backend の属性の代入の右辺 ---
+class TestBackendAttributeRightHandSidesAreFixed(unittest.TestCase):
+    # (a) の `EXPECTED_ATTRS` は属性の名前と書くメソッドだけを固定していた。`self.last_read_total_changes = (total, self.alaya.state)` のように右辺を
+    # 変えて DB の値を持たせ、`_load_stores` で戻す形が通った。右辺の字面を属性ごと・メソッドごとの全数の表にする (V1 の `EXPECTED_WIRING_RHS` と同じ作り)。
+    # 限定 (固定の外): 右辺が呼ぶ関数・参照する名前の中身 (`AlayaStore()` が何を作るか・`conn` が何か) は見ない。組の代入・for/with の対象は `<他の形>` として行にする。
+    EXPECTED = [
+        # コンストラクタ: 初期値。DB の値は 1 つも入らない (引数の state_dir と固定の既定)。
+        ("__init__", "_backup_requested", "False"),
+        ("__init__", "_conn", "None"),
+        ("__init__", "_writing", "False"),
+        ("__init__", "alaya", "None"),
+        ("__init__", "backup_error", "None"),
+        ("__init__", "db_path", "os.path.join(state_dir, DB_NAME)"),
+        ("__init__", "last_read_total_changes", "None"),
+        ("__init__", "ledger", "None"),
+        ("__init__", "manas", "None"),
+        ("__init__", "state_dir", "state_dir"),
+        ("__init__", "timing_totals", "{'sections': 0, 'load_ms': 0.0, 'flush_ms': 0.0, 'commit_ms': 0.0}"),
+        ("__init__", "timings", "{}"),
+        # `_backup`: 失敗の文言 (固定の字面と例外クラス名だけ。DB の値ではない)。
+        ("_backup", "backup_error", "'quick_check が ok でないため raiya.db.bak を更新しません'"),
+        ("_backup", "backup_error", "'raiya.db.bak の作成に失敗しました ({})'.format(type(e).__name__)"),
+        # `_timing_start`: 計測の入れ物の作り直し (数値 0.0 だけ)。
+        ("_timing_start", "timings", "{'load_ms': 0.0, 'flush_ms': 0.0, 'commit_ms': 0.0}"),
+        # `open_stores`: 空のストアを 1 度作る (値はローダが区間ごとに入れる)。
+        ("open_stores", "alaya", "AlayaStore()"),
+        ("open_stores", "ledger", "LedgerStore()"),
+        ("open_stores", "manas", "ManasStore()"),
+        ("request_backup", "_backup_requested", "True"),
+        # `section`: 入口・finally での印の戻し (None/False)、接続 `conn` の置き、書く区間の印 `write`、読む区間の `conn.total_changes` (整数 1 つ。`total`)。
+        ("section", "_backup_requested", "False"),
+        ("section", "_backup_requested", "False"),
+        ("section", "_conn", "None"),
+        ("section", "_conn", "None"),
+        ("section", "_conn", "None"),
+        ("section", "_conn", "None"),
+        ("section", "_conn", "conn"),
+        ("section", "_writing", "False"),
+        ("section", "_writing", "write"),
+        ("section", "backup_error", "None"),
+        ("section", "last_read_total_changes", "total"),
+    ]
+
+    def test_backend_attribute_assignments_have_the_listed_right_hand_sides(self):
+        got = _class_self_attr_rhs_src(_raiya_src("storage.py"), "SqliteBackend")
+        self.assertEqual(got, sorted(self.EXPECTED))
+        # 属性の名前の集合は (a) の表と同じ (名前を足すと両方で落ちる)
+        self.assertEqual({a for _, a, _ in got}, set(TestSqliteBackendAttributesAreFixed.EXPECTED_ATTRS))
+
+    def test_right_hand_side_reader_sees_every_form(self):
+        src = ("class B:\n"
+               "    def f(self, t):\n"
+               "        self.a = (t, self.alaya.state)\n"
+               "        self.b: int = 3\n"
+               "        self.c += 1\n"
+               "        del self.d\n"
+               "        self.e, self.g = 1, 2\n"
+               "        for self.h in x:\n"
+               "            pass\n"
+               "        self.i = self.j = 5\n"
+               "        self.m: int\n"
+               "        if X:\n"
+               "            pass\n"
+               "        other.k = 1\n"
+               "    async def g(self):\n"
+               "        self.l = 1\n"
+               "    h = 3\n"
+               "    if X:\n"
+               "        self.q = 1\n")
+        self.assertEqual(_class_self_attr_rhs_src(src, "B"), sorted([
+            ("f", "a", "(t, self.alaya.state)"), ("f", "b", "3"), ("f", "c", "+= 1"), ("f", "d", "<del>"),
+            ("f", "e", "<他の形>"), ("f", "g", "<他の形>"), ("f", "h", "<他の形>"), ("f", "i", "5"), ("f", "j", "5"), ("f", "m", "<他の形>"),
+            ("g", "l", "1")]))
+        with self.assertRaises(ValueError):
+            _class_self_attr_rhs_src("class C:\n    pass\n", "B")
+
+
+# --- 指摘 4: os.environ への書き ---
+class TestEnvironWritesAreFixed(unittest.TestCase):
+    # 環境変数はプロセスの中で区間をこえて生きる。V4 は import した名前を数えないので、`os.environ` への書きは別にここで全ファイルを数えて等号にする。
+    # 数えるもの: `os.environ[k] = v`・del・`+=`・`.setdefault`・`.update`・`.pop`・`.popitem`・`.clear` などの変更の method・`os.putenv`・`os.unsetenv`
+    # (`import os as o`・`from os import environ` の別名は元の名前に直す)。
+    # 数えない: `dict(os.environ)` の写しへの書き (backend.py の `env = dict(os.environ); env[…] = …` は子プロセスに渡す写しで、自分の環境は変わらない)・`os.environ.get`・読み。
+    # 限定 (固定の外): `os.environ` を別名に束ねて書く (`e = os.environ; e[k] = v`)・`vars(os)`・`getattr(os, "environ")`・`subprocess` で子が親に影響する形は見ない。
+    EXPECTED = {
+        # `raiya-hook consolidate` が `engine.consolidate()` の前に再帰ガードを立てる (子の LLM backend が pi 拡張を読み込み本番の state に書くのを止める)。
+        # プロセスの寿命の間 1 を保つが、値は固定の "1" でどの区間の DB の値でもない。raiya-hook はコマンドごとに別のプロセス。
+        ("hooks/raiya_hook.py", "_do_consolidate", "os.environ[]"): 1,
+    }
+
+    def test_environ_writes_are_counted(self):
+        bad = {
+            "os.environ[k] = v": "import os\ndef f():\n    os.environ['A'] = '1'\n",
+            "del os.environ[k]": "import os\ndef f():\n    del os.environ['A']\n",
+            "os.environ[k] += s": "import os\ndef f():\n    os.environ['A'] += 'x'\n",
+            "move_to_end": "import os\ndef f():\n    os.environ.move_to_end('A')\n",
+            "setdefault": "import os\ndef f():\n    os.environ.setdefault('A', '1')\n",
+            "update": "import os\ndef f():\n    os.environ.update({'A': '1'})\n",
+            "pop": "import os\ndef f():\n    os.environ.pop('A', None)\n",
+            "clear": "import os\ndef f():\n    os.environ.clear()\n",
+            "putenv": "import os\ndef f():\n    os.putenv('A', '1')\n",
+            "unsetenv": "import os\ndef f():\n    os.unsetenv('A')\n",
+            "import os as o": "import os as o\ndef f():\n    o.environ['A'] = '1'\n",
+            "from os import environ": "from os import environ\ndef f():\n    environ['A'] = '1'\n",
+            "from os import putenv": "from os import putenv\ndef f():\n    putenv('A', '1')\n",
+            "async": "import os\nasync def f():\n    os.environ['A'] = '1'\n",
+        }
+        for label, src in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_environ_writes_src("x.py", src).values()), 1, label)
+        self.assertEqual(_environ_writes_src("x.py", "import os\nclass A:\n    def f(self):\n        os.environ.setdefault('A', '1')\n"),
+                         Counter({("x.py", "A.f", "os.environ.setdefault"): 1}))
+        self.assertEqual(_environ_writes_src("x.py", "import os\ndef f():\n    os.putenv('A', '1')\n"),
+                         Counter({("x.py", "f", "os.putenv"): 1}))
+        good = {
+            "写しへの書き (backend.py の形)": "import os\ndef f():\n    env = dict(os.environ)\n    env['A'] = '1'\n    env.update({'B': '2'})\n",
+            "読み": "import os\ndef f():\n    return os.environ.get('A'), os.environ['A'], os.getenv('A'), 'A' in os.environ\n",
+            "os でない environ": "def f(cfg):\n    cfg.environ['A'] = '1'\n",
+            "別のモジュールの environ": "import foo\ndef f():\n    foo.environ['A'] = '1'\n",
+            "os の別の method": "import os\ndef f():\n    os.getcwd()\n    os.environ.copy()\n",
+            "辞書の変更": "def f(d):\n    d['A'] = 1\n    d.update(x)\n",
+        }
+        for label, src in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_environ_writes_src("x.py", src).values()), 0, label)
+
+    def test_environ_writes_in_raiya_match_the_table(self):
+        got = Counter()
+        for rel in _py_files():
+            got += _environ_writes_src(rel, _raiya_src(rel))
+        self.assertEqual(dict(got), self.EXPECTED)
+        # backend.py は子プロセスの env の写しを書くが、数えない (os.environ 自身の書きではない)
+        self.assertIn('env["RAIYA_HOOK_ACTIVE"] = "1"', _raiya_src("backend.py"))
+        self.assertEqual(sum(_environ_writes_src("backend.py", _raiya_src("backend.py")).values()), 0)
 
 
 if __name__ == "__main__":
