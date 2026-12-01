@@ -2267,5 +2267,1235 @@ class TestSectionsAndStoreReferencesAreFixed(unittest.TestCase):
         self.assertEqual(writes("        x[self.d] = 1\n        setattr(other, 'a', 1)\n        f = self.l.append\n        self.l.v.append(1)\n        foo(self.l.append)\n"), base)
 
 
+# --- 3d の残り (V1〜V5): 区間から次の区間へ値が残る置き場が無いこと ------------------------------------
+# E1 §3 の 10 (3d): 「複数の書き手が交互に走っても lost update が無い」は、どの区間も入口のロードから始まり、区間から次の区間へ
+# 値が残る置き場が無いことに支えられる。engine の側 (区間の数・区間の外のストアの参照・self の属性への書き) は
+# TestSectionsAndStoreReferencesAreFixed が固定済み。ここは残りの 5 つ。
+#   V1 ストアの属性の集合 / V2 ローダの代入 (最上位・無条件・新しい物) / V3 flush が読む属性 ⊆ ローダが代入する属性 /
+#   V4 モジュール・クラス・関数に付く状態の許可の一覧 / V5 `with_ledger` (op が台帳に触れる区間は台帳を読み込む)。
+# 判定は「ソース文字列を受けて辞書や問題の一覧を返す純関数」で、実ファイルを見るテストと、小さな良い例・悪い例の自己確認を分ける。
+def _raiya_src(rel):
+    with open(os.path.join(RAIYA, rel), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _top_level_class(tree, cls):
+    (c,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls]
+    return c
+
+
+def _top_level_func(tree, name):
+    (f,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    return f
+
+
+def _full_scope(scope, name):
+    return scope + "." + name if scope else name
+
+
+# --- V1 ---
+def _self_attr_writers_in_class_src(src, cls):
+    """class cls の中で `self.<属性>` に代入される (Store・Del。`+=`・for/with の対象・組の代入・入れ子の関数の中を含む) 属性 -> それを代入するメソッドの名前 (整列)。"""
+    out = {}
+    for method in _top_level_class(ast.parse(src), cls).body:
+        for n in ast.walk(method):
+            if (isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
+                    and isinstance(n.value, ast.Name) and n.value.id == "self"):
+                out.setdefault(n.attr, set()).add(method.name)
+    return {k: tuple(sorted(v)) for k, v in out.items()}
+
+
+def _class_body_bindings_src(src, cls):
+    """class cls の本体 (メソッドと docstring を除く) の文の字面の並び。クラス属性の入れ物 (`_cache = {}`) を足せば増える。"""
+    out = []
+    for st in _top_level_class(ast.parse(src), cls).body:
+        if isinstance(st, _SECTION_FUNCS):
+            continue
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+            continue
+        out.append(ast.unparse(st))
+    return out
+
+
+_STORE_VAR_NAMES = frozenset(("store", "alaya", "manas", "ledger"))
+
+
+def _is_store_like(base):
+    return ((isinstance(base, ast.Name) and base.id in _STORE_VAR_NAMES)
+            or (isinstance(base, ast.Attribute) and base.attr in _STORE_VAR_NAMES))
+
+
+def _foreign_store_attr_writes_src(src, store_attrs):
+    """囲む関数 (クラス) -> base が `self` でない属性への代入 (Store・Del) のうちストアの物の字面の並び。
+    ストアの物 = 属性名が store_attrs にある、または base が `store`/`alaya`/`manas`/`ledger` の名前か `<何か>.alaya` 等の属性。"""
+    out = {}
+    for node, scope in _walk_scoped(ast.parse(src)):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            base = node.value
+            if isinstance(base, ast.Name) and base.id == "self":
+                continue
+            if node.attr in store_attrs or _is_store_like(base):
+                out.setdefault(scope, []).append(ast.unparse(node))
+    return {k: tuple(sorted(v)) for k, v in out.items()}
+
+
+# --- V2・V3 ---
+def _store_param(func):
+    return func.args.args[1].arg
+
+
+def _store_attr_nodes(func, store):
+    return [n for n in ast.walk(func) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == store]
+
+
+def _bare_store_names(func, store, attrs):
+    """`store` が `store.<属性>` の base でない形で使われている Name (関数に渡す・別名に束縛する)。"""
+    bases = {id(a.value) for a in attrs}
+    return [n for n in ast.walk(func) if isinstance(n, ast.Name) and n.id == store and id(n) not in bases]
+
+
+def _top_level_assigns(func, store):
+    """属性 -> (本体の何番目の文か, その文, 対象のノード): 関数の本体の最上位の `store.<属性> = ...` のうち最初のもの。"""
+    first = {}
+    for i, st in enumerate(func.body):
+        if isinstance(st, ast.Assign):
+            for t in st.targets:
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == store:
+                    first.setdefault(t.attr, (i, st, t))
+    return first
+
+
+def _loader_top_assigned_src(src, func_name):
+    func = _top_level_func(ast.parse(src), func_name)
+    return set(_top_level_assigns(func, _store_param(func)))
+
+
+def _loader_problems_src(src, func_name, needed):
+    """ローダ func_name の問題の一覧 (種類, 属性)。needed の各属性について:
+    missing = 本体の最上位に `store.X = ...` が無い (if・for・try の中だけ・`.clear()`/`.update()` で使い回す形を含む) /
+    early = 最初の最上位の代入より前の文 (その文の右辺を含む) に `store.X` の参照がある (代入より前の Load・早い条件つきの代入) /
+    shared = 関数の中のすべての `store.X = ...` (深さを問わない。区間の後に残るのは最後の代入の値) の右辺が、ローダの局所・引数でも
+    関数の呼び出しの名前でもない名前 (モジュールの共有物) を読む。
+    ほかに bare_store = `store` が `store.<属性>` の base でない形で使われている / return = 本体に return がある
+    (最上位の代入より前で抜ける道。`raise` は区間ごと中止なので見ない)。"""
+    func = _top_level_func(ast.parse(src), func_name)
+    store = _store_param(func)
+    local_names = {a.arg for a in func.args.args} | {
+        n.id for n in ast.walk(func) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    stmt_of = {}
+    for i, st in enumerate(func.body):
+        for n in ast.walk(st):
+            stmt_of[id(n)] = i
+    attrs = _store_attr_nodes(func, store)
+    first = _top_level_assigns(func, store)
+    problems = set()
+    for n in _bare_store_names(func, store, attrs):
+        problems.add(("bare_store", store))
+    if any(isinstance(n, ast.Return) for n in ast.walk(func)):
+        problems.add(("return", func_name))
+    for attr in needed:
+        if attr not in first:
+            problems.add(("missing", attr))
+            continue
+        i, st, target = first[attr]
+        if any(a.attr == attr and a is not target and stmt_of[id(a)] <= i for a in attrs):
+            problems.add(("early", attr))
+    for a in ast.walk(func):
+        if not isinstance(a, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or a.value is None:  # 値の無い注釈 (`store.x: int`) は代入でない
+            continue
+        called = {id(n.func) for n in ast.walk(a.value) if isinstance(n, ast.Call)}
+        if any(isinstance(n, ast.Name) and id(n) not in called and n.id not in local_names for n in ast.walk(a.value)):
+            for tgt in _flat_targets(a.targets if isinstance(a, ast.Assign) else [a.target]):
+                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == store:
+                    problems.add(("shared", tgt.attr))
+    return sorted(problems)
+
+
+def _flat_targets(targets):
+    """代入の対象の並びを、組・リスト・`*x` を開いて平らにしたもの (`store.a, (store.b, x) = ...` の各要素)。"""
+    out = []
+    for tg in targets:
+        if isinstance(tg, (ast.Tuple, ast.List)):
+            out.extend(_flat_targets(tg.elts))
+        elif isinstance(tg, ast.Starred):
+            out.extend(_flat_targets([tg.value]))
+        else:
+            out.append(tg)
+    return out
+
+
+def _flush_reads_src(src, func_name):
+    """(flush func_name が `store.<属性>` として読む (Load) 属性の集合, `store` が属性の base でない形で使われた数)。"""
+    func = _top_level_func(ast.parse(src), func_name)
+    store = _store_param(func)
+    attrs = _store_attr_nodes(func, store)
+    return {a.attr for a in attrs if isinstance(a.ctx, ast.Load)}, len(_bare_store_names(func, store, attrs))
+
+
+def _method_attr_assign_rhs_src(src, cls, method, attrs):
+    """class cls の method の中 (入れ子を含む) の `<何か>.<attrs の属性> = <右辺>` を {対象の字面: 右辺の字面} で。"""
+    func = _method(ast.parse(src), cls, method)
+    return {ast.unparse(t): ast.unparse(a.value) for a in ast.walk(func) if isinstance(a, ast.Assign)
+            for t in a.targets if isinstance(t, ast.Attribute) and t.attr in attrs}
+
+
+def _dict_literal_map_src(src, name):
+    """モジュール直下の `name = {k: v, ...}` を {k の字面: v の字面} で返す。"""
+    (d,) = [n.value for n in ast.parse(src).body if isinstance(n, ast.Assign)
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id == name and isinstance(n.value, ast.Dict)]
+    return {ast.unparse(k): ast.unparse(v) for k, v in zip(d.keys, d.values)}
+
+
+_INIT_ONLY = ("__init__",)
+
+
+class TestStoreAttributesAndLoadersAreFixed(unittest.TestCase):
+    # E1 §3 の 10 (3d の残り V1〜V3): 3 つのストアが持つ属性と、その属性が区間の入口 (ローダ) で作り直されること、flush が読む物がそこから来ることを固定する。
+    # 限定 (固定の外): `vars(self)`・`setattr`・`getattr`・`self.__dict__[...]` への書き・別名の束縛 (`s = store; s.x = …`)・他のオブジェクト経由は見ない。
+    # base の名前が `self` なら、どのファイルのどの関数でも飛ばす (ストアのクラスの外の `def _f(self): self._zz = 1` は見ない)。
+    # クラス本体の束縛はストア 3 クラスについて EXPECTED_CLASS_BODY が固定する。モジュールの状態は V4 が別に固定する。
+    # ローダの「新しい物」は、代入の右辺が読む名前 (局所・引数・関数の呼び出しの名前) だけで判定する: 局所の変数が共有物から作られていれば見ない。
+    # ローダが `store.<属性>` を代入する以外の道 (`store.state.update(...)` で値を足す) は、最上位の代入が無いことで落ちる。
+    CLASS_FILES = {"AlayaStore": "alaya.py", "ManasStore": "manas.py", "LedgerStore": "ledger.py"}
+    LOADERS = {"AlayaStore": "load_alaya", "ManasStore": "load_manas", "LedgerStore": "load_ledger"}
+    FLUSHERS = {"AlayaStore": "flush_alaya", "ManasStore": "flush_manas", "LedgerStore": "flush_ledger"}
+
+    # V1: クラスの中で `self.<属性>` に代入される属性と、それを代入するメソッド。ほとんどは `__init__` だけ (= 既定の値を置く)。
+    # LedgerStore の `warning`・`_row_warning`・`_rows_scanned` だけ `_read_rows` も代入する: 最初の行走査 (区間につき 1 度。`_rows_scanned` で守る) の
+    # 結果を書く。次の区間のローダ (`load_ledger`) が 3 つとも最上位で置き直す (V2)。
+    EXPECTED_ATTR_WRITERS = {
+        "AlayaStore": {a: _INIT_ONLY for a in ("warning", "imprint_log_warning", "state", "_imprint_log_pending", "_quarantine_pending",
+                                          "_session_lives_pending", "_backend", "_imprint_log_reader", "_session_began_reader", "_snap")},
+        "ManasStore": {a: _INIT_ONLY for a in ("warning", "state", "_log_pending", "_introspections_pending", "_backend", "_snap")},
+        "LedgerStore": {**{a: ("__init__", "_read_rows") for a in ("warning", "_row_warning", "_rows_scanned")},
+                        **{a: _INIT_ONLY for a in ("_rejects_warning", "_pending_rows", "meta", "_backend", "_row_reader", "_snap")}},
+    }
+    EXPECTED_ATTRS = {cls: set(writers) for cls, writers in EXPECTED_ATTR_WRITERS.items()}
+    # ローダが代入しない属性: 区間をまたいで残ってよい理由を 1 つずつ。
+    # `_backend` = 結ばれた SqliteBackend への参照で、DB の中身を持たない (open_stores が 1 度だけ結ぶ。ストアの `_backend` は区間の外から commit する standalone の道の宛先)。
+    # `_imprint_log_reader`・`_session_began_reader`・`_row_reader` = backend の束縛メソッド (`_read_imprint_log`・`session_began`・`_ledger_bodies`)。
+    #   呼ばれるたびに区間の接続か新しい読む接続で DB を引き直し、自分では何も持たない (open_stores が 1 度だけ結ぶ)。
+    WIRING = {
+        "AlayaStore": {"_backend", "_imprint_log_reader", "_session_began_reader"},
+        "ManasStore": {"_backend"},
+        "LedgerStore": {"_backend", "_row_reader"},
+    }
+    # open_stores の束縛の右辺 (これ以外は束縛でなくなる)。
+    EXPECTED_WIRING_RHS = {
+        "store._backend": "self",
+        "self.alaya._imprint_log_reader": "self._read_imprint_log",
+        "self.alaya._session_began_reader": "self.session_began",
+        "self.ledger._row_reader": "self._ledger_bodies",
+    }
+    # V1: ストアの物への self でない base からの代入。raiya/ の全ファイルで storage.py の中だけ。
+    # (ファイル, 囲む関数) -> 字面。理由:
+    #  - ローダ 3 つ: 区間の入口で全部を作り直す (V2)。`warning` は 2 回 (None で置いた後、読み飛ばしがあれば文言に置き換える。同じ入口の中)。
+    #  - flush 3 つ: 書いたバッファ (`_quarantine_pending` など) を、同じトランザクションで INSERT した後に空にする。COMMIT が失敗すれば `_discard` が読み直す。
+    #  - open_stores: 束縛 (WIRING)。
+    #  - `_read_imprint_log`: 読めない行があったときの表示用の警告文を書く (種子にも state にも触れない。次の区間のローダが None に戻す)。
+    EXPECTED_FOREIGN_WRITES = {
+        ("storage.py", "load_alaya"): (
+            "store._imprint_log_pending", "store._quarantine_pending", "store._session_lives_pending", "store._snap",
+            "store.imprint_log_warning", "store.state", "store.warning", "store.warning"),
+        ("storage.py", "load_manas"): (
+            "store._introspections_pending", "store._log_pending", "store._snap", "store.state", "store.warning", "store.warning"),
+        ("storage.py", "load_ledger"): (
+            "store._pending_rows", "store._rejects_warning", "store._row_warning", "store._rows_scanned", "store._snap",
+            "store.meta", "store.warning"),
+        ("storage.py", "flush_alaya"): ("store._imprint_log_pending", "store._quarantine_pending", "store._session_lives_pending"),
+        ("storage.py", "flush_manas"): ("store._introspections_pending", "store._log_pending"),
+        ("storage.py", "flush_ledger"): ("store._pending_rows",),
+        ("storage.py", "SqliteBackend.open_stores"): (
+            "self.alaya._imprint_log_reader", "self.alaya._session_began_reader", "self.ledger._row_reader", "store._backend"),
+        ("storage.py", "SqliteBackend._read_imprint_log"): ("self.alaya.imprint_log_warning",),
+    }
+
+    # クラス本体の束縛 (メソッド・docstring 以外)。どれも `staticmethod(<同名のモジュール関数>)` で、既定の state・meta・行の整形の純関数を
+    # クラスから呼べるようにするだけ (入れ物ではない)。`class AlayaStore: _cache = {}` を足せば落ちる。
+    EXPECTED_CLASS_BODY = {
+        "AlayaStore": ["_default_state = staticmethod(_default_state)",
+                       "_default_imprint_log_state = staticmethod(_default_imprint_log_state)"],
+        "ManasStore": ["_default_state = staticmethod(_default_state)"],
+        "LedgerStore": ["_normalize_row = staticmethod(_normalize_row)", "_default_meta = staticmethod(_default_meta)"],
+    }
+
+    @classmethod
+    def _all_attrs(cls):
+        return set().union(*cls.EXPECTED_ATTRS.values())
+
+    def test_store_classes_assign_exactly_these_self_attributes_from_exactly_these_methods(self):
+        for cls, rel in self.CLASS_FILES.items():
+            self.assertEqual(_self_attr_writers_in_class_src(_raiya_src(rel), cls), self.EXPECTED_ATTR_WRITERS[cls], cls)
+        # 束縛の許可は V1 の属性の部分集合。
+        for cls, wiring in self.WIRING.items():
+            self.assertLessEqual(wiring, self.EXPECTED_ATTRS[cls], cls)
+
+    def test_store_class_bodies_bind_only_the_pure_function_wrappers(self):
+        for cls, rel in self.CLASS_FILES.items():
+            self.assertEqual(_class_body_bindings_src(_raiya_src(rel), cls), self.EXPECTED_CLASS_BODY[cls], cls)
+
+    def test_class_body_detector_on_small_examples(self):
+        src = ('class S:\n    "doc"\n    a = {}\n    b: list = []\n    def m(self):\n        pass\n'
+               '    @property\n    def p(self):\n        return 1\n    if X:\n        c = 1\n    class In:\n        pass\n'
+               'class T:\n    z = 1\nclass U:\n    ...\n    1\n')
+        self.assertEqual(_class_body_bindings_src(src, "S"), ["a = {}", "b: list = []", "if X:\n    c = 1", "class In:\n    pass"])
+        self.assertEqual(_class_body_bindings_src(src, "T"), ["z = 1"])
+        self.assertEqual(_class_body_bindings_src(src, "U"), ["...", "1"])  # str でない定数の式は docstring でない
+
+    def test_store_attributes_are_assigned_from_outside_only_in_storage_py(self):
+        found = {}
+        for rel in _py_files():
+            for scope, targets in _foreign_store_attr_writes_src(_raiya_src(rel), self._all_attrs()).items():
+                found[(rel, scope)] = targets
+        self.assertEqual(found, self.EXPECTED_FOREIGN_WRITES)
+
+    def test_wiring_attributes_are_bound_once_to_the_backend_and_its_bound_methods(self):
+        rhs = _method_attr_assign_rhs_src(_raiya_src("storage.py"), "SqliteBackend", "open_stores",
+                                          set().union(*self.WIRING.values()))
+        self.assertEqual(rhs, self.EXPECTED_WIRING_RHS)
+
+    def test_loader_and_flusher_tables_map_each_store_class_to_its_own_functions(self):
+        src = _raiya_src("storage.py")
+        self.assertEqual(_dict_literal_map_src(src, "_LOADERS"), self.LOADERS)
+        self.assertEqual(_dict_literal_map_src(src, "_FLUSHERS"), self.FLUSHERS)
+
+    def test_every_loader_assigns_every_non_wiring_attribute_at_top_level_before_any_use(self):
+        src = _raiya_src("storage.py")
+        for cls, loader in self.LOADERS.items():
+            needed = self.EXPECTED_ATTRS[cls] - self.WIRING[cls]
+            self.assertEqual(_loader_problems_src(src, loader, needed), [], loader)
+            # ローダは必要な属性のほかを最上位で代入しない (足したいなら V1 の表と WIRING / 必要の分け方を見直す)。
+            self.assertEqual(_loader_top_assigned_src(src, loader), needed, loader)
+
+    def test_flushers_read_only_what_the_loader_assigns(self):
+        src = _raiya_src("storage.py")
+        for cls, flusher in self.FLUSHERS.items():
+            reads, bare = _flush_reads_src(src, flusher)
+            assigned = _loader_top_assigned_src(src, self.LOADERS[cls])
+            self.assertEqual(reads - assigned, set(), flusher)
+            self.assertEqual(bare, 0, flusher)
+            self.assertIn("_snap", reads, flusher)  # 検出器が空を返していないことの足場
+
+    # --- 検出器の自己確認 ---
+    V1_SRC = (
+        "class S:\n"
+        "    def __init__(self):\n"
+        "        self.a = 1\n"
+        "        self.b, self.c = 1, 2\n"
+        "    def m(self):\n"
+        "        self.d += 1\n"
+        "        del self.e\n"
+        "        for self.f in x:\n"
+        "            pass\n"
+        "        y = self.g\n"
+        "        other.h = 1\n"
+        "        def inner():\n"
+        "            self.i = 1\n"
+        "    def n(self):\n"
+        "        self.i = 2\n"
+        "    x = 1\n"
+        "    @property\n"
+        "    def p(self):\n"
+        "        return self.a\n"
+        "class T:\n"
+        "    def __init__(self):\n"
+        "        self.z = 1\n"
+    )
+
+    def test_self_attribute_detector_on_small_examples(self):
+        self.assertEqual(_self_attr_writers_in_class_src(self.V1_SRC, "S"), {
+            "a": ("__init__",), "b": ("__init__",), "c": ("__init__",), "d": ("m",), "e": ("m",), "f": ("m",), "i": ("m", "n")})
+        self.assertEqual(_self_attr_writers_in_class_src(self.V1_SRC, "T"), {"z": ("__init__",)})
+
+    def test_foreign_write_detector_on_small_examples(self):
+        src = ("class S:\n    def __init__(self):\n        self.state = 1\n"
+               "def f(store, other, engine):\n"
+               "    store.state = 1\n"          # 属性名が表にあり、base も store
+               "    other.state = 1\n"          # 属性名が表にあるだけ
+               "    engine.alaya._stash = 1\n"  # base が `<何か>.alaya` だけ
+               "    store._x = 1\n"             # base が store だけ
+               "    del other.state\n"          # del も代入
+               "    other.free = 1\n"           # ストアの物でない
+               "    other.state.append(1)\n"    # 代入でない (別の固定の仕事)
+               "    y = store.state\n")         # 読み
+        self.assertEqual(_foreign_store_attr_writes_src(src, {"state"}), {
+            "f": ("engine.alaya._stash", "other.state", "other.state", "store._x", "store.state")})
+        for name in ("store", "alaya", "manas", "ledger"):
+            as_name = "def g(%s):\n    %s.zz = 1\n" % (name, name)
+            self.assertEqual(_foreign_store_attr_writes_src(as_name, set()), {"g": (name + ".zz",)}, name)
+            as_attr = "def g(e):\n    e.%s.zz = 1\n" % name
+            self.assertEqual(_foreign_store_attr_writes_src(as_attr, set()), {"g": ("e." + name + ".zz",)}, name)
+        self.assertEqual(_foreign_store_attr_writes_src("def g(e):\n    e.foo.zz = 1\n    foo.zz = 1\n", set()), {})
+
+    LOADER_GOOD = (
+        "_K = {'a': 1}\n"
+        "def _dumps(x):\n    return x\n"
+        "def load_x(conn, store, write=True):\n"
+        "    rows = []\n"
+        "    n = 0\n"
+        "    for r in conn:\n"
+        "        n += 1\n"
+        "    store.state = {'rows': rows, 'n': n}\n"
+        "    store.rej = None\n"
+        "    store.warning = store.rej\n"
+        "    if n:\n"
+        "        store.warning = 'w'\n"
+        "    store.buf = []\n"
+        "    store._snap = {'write': write, 'meta': _dumps(n), 'all': {k: 1 for k in rows}}\n"
+    )
+    LOADER_NEEDED = {"state", "rej", "warning", "buf", "_snap"}
+
+    def _loader_mutated(self, old, new):
+        self.assertIn(old, self.LOADER_GOOD)
+        return self.LOADER_GOOD.replace(old, new, 1)
+
+    def test_loader_detector_passes_the_good_example(self):
+        self.assertEqual(_loader_problems_src(self.LOADER_GOOD, "load_x", self.LOADER_NEEDED), [])
+        self.assertEqual(_loader_top_assigned_src(self.LOADER_GOOD, "load_x"), self.LOADER_NEEDED)
+
+    def test_loader_detector_sees_a_missing_nested_or_reused_assignment(self):
+        def problems(src):
+            return _loader_problems_src(src, "load_x", self.LOADER_NEEDED)
+        # 代入が無い。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "")), [("missing", "buf")])
+        # if の中だけ (最上位でない)。try・for・with も同じ最上位でない形。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    if n:\n        store.buf = []\n")),
+                         [("missing", "buf")])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    try:\n        store.buf = []\n    finally:\n        pass\n")),
+                         [("missing", "buf")])
+        # 前の区間の物を使い回す (`.clear()` + `.update()`)。
+        reuse = self._loader_mutated("    store.state = {'rows': rows, 'n': n}\n",
+                                     "    store.state.clear()\n    store.state.update({'rows': rows, 'n': n})\n")
+        self.assertEqual(problems(reuse), [("missing", "state")])
+        # 受け手が store でない最上位の代入・store の属性の属性への代入は、store の属性の代入に数えない。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    other.buf = []\n")), [("missing", "buf")])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    store.state.x = 1\n")), [])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.state.buf = []\n")), [("missing", "buf")])
+        # 最上位の代入が 2 つあれば、最初のものが入口 (その後の読みは良い)。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    store.buf.append(1)\n    store.buf = []\n")), [])
+        # 組の代入・`+=` は代入に数えない。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf, store.zz = [], 1\n")), [("missing", "buf")])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf += [1]\n")), [("missing", "buf")])
+
+    def test_loader_detector_sees_a_use_before_the_assignment(self):
+        def problems(src):
+            return _loader_problems_src(src, "load_x", self.LOADER_NEEDED)
+        # 代入の前の文での読み。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf.append(1)\n    store.buf = []\n")),
+                         [("early", "buf")])
+        # 同じ文の右辺での読み (`store.buf = store.buf`)。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = store.buf\n")), [("early", "buf")])
+        # 代入の前の、条件つきの代入。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    if n:\n        store.buf = [1]\n    store.buf = []\n")),
+                         [("early", "buf")])
+        # 代入の後の読み・条件つきの再代入は良い (GOOD の `store.rej`・`store.warning`)。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    store.buf.append(1)\n")), [])
+
+    def test_loader_detector_sees_a_shared_value_in_a_later_assignment(self):
+        # 区間の後に残るのは最後の代入の値: 最初の最上位の代入が良くても、後の (条件つきの) 代入の右辺が共有物なら落ちる。
+        bad = self._loader_mutated("        store.warning = 'w'\n", "        store.warning = _K\n")
+        self.assertEqual(_loader_problems_src(bad, "load_x", self.LOADER_NEEDED), [("shared", "warning")])
+        bad2 = self._loader_mutated("        store.warning = 'w'\n", "        store.warning = _K or 'w'\n")
+        self.assertEqual(_loader_problems_src(bad2, "load_x", self.LOADER_NEEDED), [("shared", "warning")])
+        # needed に無い属性への代入でも、右辺が共有物なら落ちる。
+        extra = self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    store.zz = _K\n")
+        self.assertEqual(_loader_problems_src(extra, "load_x", self.LOADER_NEEDED), [("shared", "zz")])
+        # 代入の対象が store の属性でない (局所の代入) なら、共有物を読んでも数えない。
+        local = self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    tmp = _K\n")
+        self.assertEqual(_loader_problems_src(local, "load_x", self.LOADER_NEEDED), [])
+        # 別の名前の属性 (`other.zz = _K`)・store の属性の属性 (`store.state.x = _K`。限定: 区間をまたぐ入れ物の中身の書きは見ない) は数えない。
+        for other in ("    other.zz = _K\n", "    store.state.x = _K\n", "    store.state['x'] = _K\n", "    store.zz: int\n"):
+            ok = self._loader_mutated("    store.buf = []\n", "    store.buf = []\n" + other)
+            self.assertEqual(_loader_problems_src(ok, "load_x", self.LOADER_NEEDED), [], other)
+        # 代入の形: 組の対象 (入れ子を含む)・`*` つき・注釈つき・`+=`。いずれも store の属性の右辺が共有物なら落ちる。
+        for form in ("    store.zz, n2 = _K, 1\n", "    n2, (store.zz, n3) = 1, (_K, 2)\n", "    n2, *store.zz = 1, _K\n",
+                     "    [n2, store.zz] = [1, _K]\n", "    store.zz: list = _K\n", "    store.zz += _K\n", "    n2 = store.zz = _K\n"):
+            bad = self._loader_mutated("    store.buf = []\n", "    store.buf = []\n" + form)
+            self.assertEqual(_loader_problems_src(bad, "load_x", self.LOADER_NEEDED), [("shared", "zz")], form)
+
+    def test_loader_detector_sees_shared_values_a_bare_store_and_an_early_exit(self):
+        def problems(src):
+            return _loader_problems_src(src, "load_x", self.LOADER_NEEDED)
+        # 最上位の代入より前で抜ける道 (return)。raise は中止なので良い。
+        self.assertEqual(problems(self._loader_mutated("    store.state = ", "    if not n:\n        return\n    store.state = ")),
+                         [("return", "load_x")])
+        self.assertEqual(problems(self._loader_mutated("    store.state = ", "    if not n:\n        raise ValueError(n)\n    store.state = ")), [])
+        # 右辺がモジュールの共有物。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = _K\n")), [("shared", "buf")])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = [_K]\n")), [("shared", "buf")])
+        # `store` を関数に渡す・別名にする。
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    helper(store)\n")),
+                         [("bare_store", "store")])
+        self.assertEqual(problems(self._loader_mutated("    store.buf = []\n", "    store.buf = []\n    s = store\n")),
+                         [("bare_store", "store")])
+
+    FLUSH_SRC = (
+        "def flush_x(conn, store):\n"
+        "    snap = store._snap\n"
+        "    for e in store.pending:\n"
+        "        conn.execute(e)\n"
+        "    store.pending = []\n"
+        "    store._tmp = 1\n"
+        "    store.meta['n'] += 1\n"
+        "    if snap:\n"
+        "        x = store.state['a']\n"
+    )
+
+    def test_flush_read_detector_on_small_examples(self):
+        self.assertEqual(_flush_reads_src(self.FLUSH_SRC, "flush_x"), ({"_snap", "pending", "meta", "state"}, 0))
+        self.assertEqual(_flush_reads_src(self.FLUSH_SRC + "        helper(store)\n", "flush_x")[1], 1)
+        self.assertEqual(_flush_reads_src(self.FLUSH_SRC + "        g = getattr(store, 'x')\n", "flush_x")[1], 1)
+
+    def test_method_attribute_assignment_detector_on_small_examples(self):
+        src = ("class C:\n"
+               "    def m(self, x):\n"
+               "        x.a = 1\n"
+               "        self.b.a = f\n"
+               "        self.c = 2\n"
+               "        y = 3\n"
+               "        self.d.a += 1\n"
+               "        def inner():\n"
+               "            x.a2 = 9\n"
+               "        for z.a in q:\n"
+               "            pass\n"
+               "    def other(self, x):\n"
+               "        x.a = 7\n")
+        self.assertEqual(_method_attr_assign_rhs_src(src, "C", "m", {"a", "a2"}), {"x.a": "1", "self.b.a": "f", "x.a2": "9"})
+        self.assertEqual(_method_attr_assign_rhs_src(src, "C", "other", {"a"}), {"x.a": "7"})
+
+    def test_dict_literal_map_reads_class_to_function_pairs(self):
+        src = "_L = {A: f, B: g}\n_M = {A: h}\nz = 1\n_L.x = 2\ndef w():\n    _L = {Z: z}\n"
+        self.assertEqual(_dict_literal_map_src(src, "_L"), {"A": "f", "B": "g"})
+        self.assertEqual(_dict_literal_map_src(src, "_M"), {"A": "h"})
+        # 同じ名前の、辞書でない代入があっても辞書の代入を取る。
+        self.assertEqual(_dict_literal_map_src("_L = None\n_L = {A: f}\n", "_L"), {"A": "f"})
+
+
+# --- V4 ---
+_CACHE_DECORATORS = frozenset(("lru_cache", "cache", "cached_property"))
+_MUTABLE_DEFAULT_NODES = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
+
+
+def _is_mutable_default(node):
+    if isinstance(node, _MUTABLE_DEFAULT_NODES):
+        return True
+    return isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id == "frozenset")
+
+
+def _module_level_names(tree):
+    """モジュール直下 (def・class・lambda の本体の外。if・try・for の中を含む) で代入される名前。import・def・class の名前は含めない。"""
+    names = set()
+
+    def visit(node):
+        for c in ast.iter_child_nodes(node):
+            if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(c, ast.Name) and isinstance(c.ctx, ast.Store):
+                names.add(c.id)
+            visit(c)
+
+    visit(tree)
+    return names
+
+
+def _direct_defs(node, prefix):
+    """node の中にある def のうち、別の def の中でないもの (class の中の method を含む) を (def, 囲むクラス・関数の名前の連なり) で。"""
+    for c in ast.iter_child_nodes(node):
+        if isinstance(c, _SECTION_FUNCS):
+            yield c, prefix
+        elif isinstance(c, ast.ClassDef):
+            yield from _direct_defs(c, _full_scope(prefix, c.name))
+        else:
+            yield from _direct_defs(c, prefix)
+
+
+def _bound_in_function(fn):
+    """def fn が自分の scope で束縛する名前 (引数・Store の Name)。ただし `global` で宣言した名前は除く。"""
+    a = fn.args
+    names = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+    names |= {x.arg for x in (a.vararg, a.kwarg) if x is not None}
+    declared = set()
+    for n in _own_nodes(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names.add(n.id)
+        elif isinstance(n, ast.Global):
+            declared.update(n.names)
+    return names - declared
+
+
+def _root_name(expr):
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+# `_MUTATORS` (ファイル先頭) に無い、deque・set・OrderedDict の変更の method。
+_EXTRA_MUTATORS = frozenset(("appendleft", "popleft", "extendleft", "rotate", "difference_update", "intersection_update",
+                             "symmetric_difference_update", "move_to_end"))
+# 第 1 引数の入れ物を変える関数 (名前か `<何か>.<名前>`)。`heapq.heappush(_H, x)`・`next(_ids)` (`_ids = itertools.count()`) など。
+_MUTATING_FUNCS = frozenset(("heappush", "heappop", "heapify", "heapreplace", "heappushpop", "shuffle", "insort", "insort_left",
+                             "insort_right", "setattr", "delattr", "next"))
+
+
+def _container_write_detail(node, names):
+    """node が names (モジュール直下の名前) を根とする入れ物への書きなら、その字面 (添字の書きは `<入れ物>[]`)。"""
+    if (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+            and _root_name(node.value) in names):
+        return ast.unparse(node.value) + "[]"
+    if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+            and _root_name(node.value) in names):
+        return ast.unparse(node)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in (_MUTATORS | _EXTRA_MUTATORS)
+            and _root_name(node.func.value) in names):
+        return ast.unparse(node.func)
+    if isinstance(node, ast.Call) and node.args and _root_name(node.args[0]) in names:
+        f = node.func
+        if (f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None) in _MUTATING_FUNCS:
+            return ast.unparse(f) + "(" + ast.unparse(node.args[0]) + ")"
+    return None
+
+
+def _module_level_lambdas(tree):
+    """def の外 (モジュール直下・クラス本体) にある lambda (lambda の中の lambda は外側の本体として走る)。"""
+    def visit(node):
+        for c in ast.iter_child_nodes(node):
+            if isinstance(c, _SECTION_FUNCS):
+                continue
+            if isinstance(c, ast.Lambda):
+                yield c
+                continue
+            yield from visit(c)
+    return list(visit(tree))
+
+
+def _lambda_params(lam):
+    a = lam.args
+    names = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+    return names | {x.arg for x in (a.vararg, a.kwarg) if x is not None}
+
+
+def _module_container_writes_src(rel, src):
+    """(種類, rel, 関数, 字面) -> 数: 関数の中から、モジュール直下の名前の入れ物 (その関数・外側の関数の局所で隠されていないもの) を書く式 (modwrite)。
+    def の外の lambda は関数名 `<lambda>`。"""
+    tree = ast.parse(src)
+    module_names = _module_level_names(tree)
+    out = Counter()
+
+    def scan(fn, prefix, inherited):
+        scope = _full_scope(prefix, fn.name)
+        local = inherited | _bound_in_function(fn)
+        visible = module_names - local
+        for n in _own_nodes(fn):
+            detail = _container_write_detail(n, visible)
+            if detail is not None:
+                out[("modwrite", rel, scope, detail)] += 1
+        for d, p in _direct_defs(fn, scope):
+            scan(d, p, local)
+
+    for d, p in _direct_defs(tree, ""):
+        scan(d, p, set())
+    for lam in _module_level_lambdas(tree):
+        params = _lambda_params(lam)
+        for n in ast.walk(lam.body):
+            detail = _container_write_detail(n, module_names - params)
+            if detail is not None:
+                out[("modwrite", rel, "<lambda>", detail)] += 1
+    return out
+
+
+def _state_sites_src(rel, src):
+    """(種類, rel, 囲む関数, 字面) -> 数。種類 = global・nonlocal (宣言)、cache (`lru_cache`・`cache`・`cached_property` の decorator)、
+    mutdefault (可変の既定引数: list・dict・set のリテラルと内包表記・`frozenset()` 以外の呼び出し)、fnattr (ファイルの中の def の名前への属性の代入)、
+    modwrite (関数の中からモジュール直下の名前の入れ物を書く式)。"""
+    tree = ast.parse(src)
+    def_names = {n.name for n in ast.walk(tree) if isinstance(n, _SECTION_FUNCS)}
+    out = Counter()
+    decorator_nodes = set()
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            out[(type(node).__name__.lower(), rel, scope, ", ".join(node.names))] += 1
+        elif isinstance(node, _SECTION_FUNCS):
+            full = _full_scope(scope, node.name)
+            for d in node.decorator_list:
+                f = d.func if isinstance(d, ast.Call) else d
+                name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+                if name in _CACHE_DECORATORS:
+                    out[("cache", rel, full, ast.unparse(f))] += 1
+                    decorator_nodes.add(id(f))
+            for d in node.args.defaults + node.args.kw_defaults:
+                if _is_mutable_default(d):
+                    out[("mutdefault", rel, full, ast.unparse(d))] += 1
+        elif isinstance(node, ast.Lambda):
+            for d in node.args.defaults + node.args.kw_defaults:
+                if _is_mutable_default(d):
+                    out[("mutdefault", rel, scope, ast.unparse(d))] += 1
+        elif (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+              and isinstance(node.value, ast.Name) and node.value.id in def_names):
+            out[("fnattr", rel, scope, ast.unparse(node))] += 1
+    out.update(_module_container_writes_src(rel, src))
+    out.update(_cache_reference_sites_src(rel, tree, decorator_nodes))
+    return out
+
+
+def _cache_reference_sites_src(rel, tree, decorator_nodes):
+    """(cacheref, rel, 囲む関数, 字面) -> 数: `functools` の `lru_cache`・`cache`・`cached_property` を decorator の位置以外 (呼び出し・partial の引数・
+    `from functools import <名前>` (別名・`*` を含む)・`import functools as <別名>`・別名の base の属性) で使う所。"""
+    aliases = {"functools"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            aliases.update(a.asname for a in n.names if a.name == "functools" and a.asname)
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "functools":
+            for a in node.names:
+                if a.name in _CACHE_DECORATORS or a.name == "*":
+                    out[("cacheref", rel, scope, ast.unparse(ast.ImportFrom(module="functools", names=[a], level=0)))] += 1
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "functools" and a.asname:
+                    out[("cacheref", rel, scope, "import functools as " + a.asname)] += 1
+        elif (isinstance(node, ast.Attribute) and node.attr in _CACHE_DECORATORS and isinstance(node.value, ast.Name)
+              and node.value.id in aliases and id(node) not in decorator_nodes):
+            out[("cacheref", rel, scope, ast.unparse(node))] += 1
+    return out
+
+
+# `from functools import ...` の名前・別名の束縛でなく、モジュール直下で可変の物に束縛される名前 (リスト・辞書・集合・内包表記・生成式・
+# 下の不変の作り手以外の呼び出し・それらを含む `+`・`or`・条件式・組・既に可変とされた名前の別名) をファイルごとに数える。
+_IMMUTABLE_CALLS = frozenset(("frozenset", "tuple", "len", "object", "re.compile", "re.escape", "markers.union"))
+
+
+def _is_mutable_value(e, mutable_names):
+    if isinstance(e, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
+        return True
+    if isinstance(e, ast.Call):
+        if (isinstance(e.func, ast.Attribute) and e.func.attr in ("join", "format") and isinstance(e.func.value, ast.Constant)
+                and isinstance(e.func.value.value, str)):
+            return False  # 文字列リテラルの `join`・`format` (`" / ".join(...)`) は str を返す (`"a b".split()` は list なので可変)
+        return ast.unparse(e.func) not in _IMMUTABLE_CALLS
+    if isinstance(e, ast.BinOp):
+        return _is_mutable_value(e.left, mutable_names) or _is_mutable_value(e.right, mutable_names)
+    if isinstance(e, ast.BoolOp):
+        return any(_is_mutable_value(v, mutable_names) for v in e.values)
+    if isinstance(e, ast.IfExp):
+        return _is_mutable_value(e.body, mutable_names) or _is_mutable_value(e.orelse, mutable_names)
+    if isinstance(e, ast.Tuple):
+        return any(_is_mutable_value(v, mutable_names) for v in e.elts)
+    if isinstance(e, ast.Name):
+        return e.id in mutable_names
+    return False
+
+
+def _module_mutable_bindings_src(src):
+    """モジュール直下 (def・class の本体の外。if・try・for の中を含む) で、可変の値に束縛される名前の並び (出現順)。"""
+    found = []
+
+    def visit(node):
+        for c in ast.iter_child_nodes(node):
+            if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):  # lambda の本体は式だけで文を持たない
+                continue
+            if isinstance(c, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = c.targets if isinstance(c, ast.Assign) else [c.target]
+                if _is_mutable_value(c.value, set(found)):  # 値の無い注釈 (`b: list`) は value が None で偽
+                    for tg in targets:
+                        found.extend(n.id for n in ast.walk(tg) if isinstance(n, ast.Name))
+            visit(c)
+
+    visit(ast.parse(src))
+    return found
+
+
+class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
+    # E1 §3 の 10 (3d の残り V4): raiya/ の全ファイルで、区間のあいだ・呼び出しのあいだに値を持ち越しうる状態の付け方を数えて許可の表と等号にする。
+    # 数えるもの: `global`・`nonlocal` の宣言 / cache の decorator (`lru_cache`・`cache`・`cached_property`) / 関数の中からモジュール直下の名前の入れ物を書く式
+    # (添字・属性の代入と del、変更の method 呼び出し。関数・外側の関数の局所 (引数・代入) で隠された名前は除く) / 可変の既定引数 / 関数の属性への代入。
+    # 限定 (固定の外): raiya/ の中だけ (標準ライブラリ・yaml の中の状態は見ない)。`vars()`・`setattr`・getattr・別名の束縛 (`d = _CACHE; d[k] = v`)・
+    # 他のオブジェクト経由は見ない。import した名前 (`os.environ[...] = ...`) は数えない。クラス本体の入れ物を `self.<名前>[...]`・`Cls.<名前>[...]` で書く形も数えない。
+    # ただしストア 3 クラス (AlayaStore・ManasStore・LedgerStore) のクラス本体の束縛は EXPECTED_CLASS_BODY が固定するので、入れ物を足せばそこで落ちる。
+    # ほかのクラス (MemoryEngine を含む) のクラス本体の入れ物は固定していない (モジュール直下の可変の束縛だけ、下の EXPECTED_MODULE_MUTABLES が全ファイルで固定する)。
+    # 追加で数える: `functools` の cache 系の名前を decorator 以外の位置で使う形 (呼び出し・partial・別名の import・`import *`・別名の base) と、
+    #   def の外の lambda の中の書き (関数名 `<lambda>`)。変更の method は `_MUTATORS` に `appendleft` など deque・set・OrderedDict の物を足した物、
+    #   第 1 引数の入れ物を変える関数 (`heappush`・`next` など。`_MUTATING_FUNCS`) も数える。
+    # 受け手の側 (モジュール直下で可変の物に束縛される名前) は EXPECTED_MODULE_MUTABLES が全ファイルで固定する (書き方を問わない網)。
+    # 限定 (追加): factory の閉包のセル (`def make(): c = []; def f(): c.append(1); return f`) は塞がない。呼び出しごとの局所の入れ物を入れ子の関数が書く形が
+    #   raiya/ に約 30 行あり (alaya.py の `_note`・`parse` など)、関数が呼び出しより長く生きるかは AST では分からない。モジュール直下の可変の束縛を許可表にしたので、
+    #   閉包が呼び出しをまたいで持つ状態は factory がモジュール直下で呼ばれて束縛された名前 (`_f = make()` = 作り手の呼び出し) として表に出る。
+    # 受け手の側の限定: `X = mod.TABLE` のような属性の別名・`X = TABLE[k]` のような添字の別名・他のオブジェクトの属性経由は見ない。
+    #   モジュール直下の walrus (`(_X := [])`)・`for _X in ...`・`with ... as _X` での束縛も受け手の側では見ない (その名前への関数からの書きは modwrite が拾う)。
+    # 数える形が足されたら落ちる。人が読んで「なぜ区間をまたいでよいか」を確かめてから表に足す。
+    EXPECTED_SITES = {
+        # `_word_pattern(key)`: 文字列 1 つを引数に取る純粋なモジュール関数で、コンパイル済みの正規表現を返す (DB・種子・台帳は引数にも戻り値にも入らない)。
+        ("cache", "alaya.py", "_word_pattern", "functools.lru_cache"): 1,
+        # 設定の 1 プロセス 1 回のメモ化 (config.get)。値は設定 (config.yaml の読み結果) だけで、キーは設定の経路。`_reset` が空にする (テスト用)。ストアの状態ではない。
+        ("modwrite", "config.py", "get", "_memo.clear"): 1,
+        ("modwrite", "config.py", "get", "_memo[]"): 1,
+        ("modwrite", "config.py", "_reset", "_memo.clear"): 1,
+        # fcntl が無い環境の警告を 1 プロセスに 1 度だけ出す真偽値 (`lock._warn_once`)。DB の状態でなく、ロックの意味も変えない。
+        ("global", "lock.py", "_warn_once", "_warned"): 1,
+        # `_cmd_stop` 1 回の呼び出しの中の、transcript を遅延して 1 度だけ読むための局所 (`_transcript`)。プロセスは 1 回の stop で終わり、エンジンの状態でない。
+        ("nonlocal", "hooks/claude_code.py", "_cmd_stop._transcript", "transcript_lines"): 1,
+    }
+
+    def test_state_attachments_are_exactly_the_allowed_ones(self):
+        found = Counter()
+        for rel in _py_files():
+            found.update(_state_sites_src(rel, _raiya_src(rel)))
+        self.assertEqual(dict(found), self.EXPECTED_SITES)
+
+    # 受け手の側の固定 (書き方を問わない網): raiya/ の全ファイルで、モジュール直下で可変の物に束縛される名前。ここに無い入れ物を足せば落ちる。
+    # 書く側の検出 (上の modwrite) と二重の網。_memo だけが書かれる (上の modwrite の 3 件)。
+    # 機械が見るのは、同じモジュールの中の関数からの直の書きだけ (modwrite)。他のモジュール経由の書き (`from .x import _T; _T[k] = v`・`mod._T[k] = v`) と、
+    # 関数が返した表そのものへの呼び手の書き (`alaya._kind_limits` は INDEX_KIND_LIMITS そのものを返す) は機械は見ない。表に載せたとき (2026-12-01) に人が grep で読むだけと確かめた。
+    # 不変の作り手として数えない呼び出し (_IMMUTABLE_CALLS): frozenset・tuple・len・object() (属性を持てない番兵)・re.compile・re.escape (str)・markers.union (tuple を返す)・文字列リテラルの `join`・`format` (`" / ".join(...)`。str)。
+    EXPECTED_MODULE_MUTABLES = {
+        # `__all__` (公開名の並び。import 時に読まれるだけ)。
+        "__init__.py": ["__all__"],
+        # 発芽の閾値・索引の上限・注入の許可クラス・全角の疑問符の翻字表 (`str.translate` の引数)。定数の表で、読む (`[...]`・`.get`・`dict(...)`) だけ。
+        "alaya.py": ["GERMINATION_THRESHOLD_BY_CLASS", "INDEX_KIND_LIMITS", "INJECTION_INDEX_CLASSES_BY_KIND", "_FULLWIDTH_TABLE"],
+        # `claude -p` の隔離の引数 (`cmd += [...] + LIST` で新しい list に連結するだけ)。
+        "backend.py": ["CLAUDE_CLI_PROPOSE_ISOLATION"],
+        # 設定のメモ (上の modwrite の 3 件が書く唯一の入れ物)。
+        "config.py": ["_memo"],
+        # debug.log の回転の上限 (`ROTATE_BYTES[level]` を読むだけ)。
+        "debuglog.py": ["ROTATE_BYTES"],
+        # compact の理由の文言の表 (読むだけ)。
+        "engine.py": ["_COMPACT_REASONS"],
+        # inspect の web フォームの定義とコマンドの表 (`.items()`・`[...]`・`in` で読むだけ)。
+        "inspect_cli.py": ["_FORMS", "_COMMANDS"],
+        # 印の語表 (`union` が読んで新しい tuple を返す)。
+        "markers.py": ["MARKERS"],
+        # MCP のツール定義 (一覧と検証で読むだけ)。
+        "mcp_server.py": ["TOOLS"],
+        # 三性の順位 (`[...]`・`.get`・`len` で読むだけ)。
+        "sansho.py": ["SANSHO_RANK"],
+        # ストアの型 -> ローダ・flush の表 (`[type(store)]` で読むだけ。V1〜V3 が内容を固定する)。
+        "storage.py": ["_LOADERS", "_FLUSHERS"],
+        # hook の動詞 -> 関数の表と、raiya-hook の動詞ごとの許す欄 (読むだけ)。
+        "hooks/claude_code.py": ["SUBCOMMANDS"],
+        "hooks/raiya_hook.py": ["ALLOWED_FIELDS"],
+    }
+
+    def test_module_level_mutable_bindings_are_exactly_the_allowed_ones(self):
+        found = {}
+        for rel in _py_files():
+            names = _module_mutable_bindings_src(_raiya_src(rel))
+            if names:
+                found[rel] = names
+        self.assertEqual(found, self.EXPECTED_MODULE_MUTABLES)
+
+    # --- 検出器の自己確認 ---
+    def _sites(self, src):
+        return dict(_state_sites_src("m.py", src))
+
+    def test_global_and_nonlocal_are_counted_with_their_function(self):
+        src = ("def f():\n    global G, H\n    G = 1\n"
+               "def g():\n    n = 0\n    def h():\n        nonlocal n\n        n = 1\n    return h\n")
+        self.assertEqual(self._sites(src), {("global", "m.py", "f", "G, H"): 1, ("nonlocal", "m.py", "g.h", "n"): 1})
+
+    def test_cache_decorators_are_seen_in_every_form_and_a_plain_decorator_is_not(self):
+        src = ("import functools\n"
+               "@functools.lru_cache(maxsize=1)\ndef a(x):\n    return x\n"
+               "@functools.cache\ndef b(x):\n    return x\n"
+               "@cache\ndef c(x):\n    return x\n"
+               "@lru_cache(maxsize=2)\ndef d(x):\n    return x\n"
+               "class K:\n"
+               "    @functools.cached_property\n    def e(self):\n        return 1\n"
+               "    @property\n    def p(self):\n        return 1\n"
+               "    @staticmethod\n    def s():\n        return 1\n")
+        self.assertEqual(self._sites(src), {
+            ("cache", "m.py", "a", "functools.lru_cache"): 1,
+            ("cache", "m.py", "b", "functools.cache"): 1,
+            ("cache", "m.py", "c", "cache"): 1,
+            ("cache", "m.py", "d", "lru_cache"): 1,
+            ("cache", "m.py", "K.e", "functools.cached_property"): 1,
+        })
+        # decorator が名前・属性・呼び出しでない式 (lambda・添字) でも落ちない。
+        self.assertEqual(self._sites("@(lambda f: f)\ndef a():\n    pass\n@registry['k']\ndef b():\n    pass\n"), {})
+        # 区間の外の名前 (変数の名前 `cache`・属性 `self.cache`) は decorator でないので数えない。
+        self.assertEqual(self._sites("def f(self):\n    cache = {}\n    self.cache = cache\n    return cache\n"), {})
+
+    def test_mutable_defaults_are_seen_for_every_kind_and_immutable_ones_are_not(self):
+        src = ("def a(x=[]):\n    pass\n"
+               "def b(x={}):\n    pass\n"
+               "def c(x={1}):\n    pass\n"
+               "def d(x=[i for i in y]):\n    pass\n"
+               "def e(x={i: 1 for i in y}):\n    pass\n"
+               "def f(x={i for i in y}):\n    pass\n"
+               "def g(x=dict()):\n    pass\n"
+               "def h(*, x=list()):\n    pass\n"
+               "def q(x=collections.deque()):\n    pass\n"
+               "class K:\n    def m(self, x=[]):\n        pass\n"
+               "u = lambda x=[]: x\n"
+               "w = lambda *, x={}: x\n"
+               "def ok(a=None, b=(), c=1, d='s', e=frozenset(), f=(1, 2)):\n    pass\n")
+        self.assertEqual(self._sites(src), {
+            ("mutdefault", "m.py", "a", "[]"): 1,
+            ("mutdefault", "m.py", "b", "{}"): 1,
+            ("mutdefault", "m.py", "c", "{1}"): 1,
+            ("mutdefault", "m.py", "d", "[i for i in y]"): 1,
+            ("mutdefault", "m.py", "e", "{i: 1 for i in y}"): 1,
+            ("mutdefault", "m.py", "f", "{i for i in y}"): 1,
+            ("mutdefault", "m.py", "g", "dict()"): 1,
+            ("mutdefault", "m.py", "h", "list()"): 1,
+            ("mutdefault", "m.py", "q", "collections.deque()"): 1,
+            ("mutdefault", "m.py", "K.m", "[]"): 1,
+            ("mutdefault", "m.py", "", "[]"): 1,
+            ("mutdefault", "m.py", "", "{}"): 1,
+        })
+
+    def test_function_attribute_assignments_are_seen_and_other_objects_are_not(self):
+        src = ("def f():\n    pass\n"
+               "def g():\n    f.cache = {}\n    del f.old\n    obj.cache = 1\n    obj.inner.cache = 1\n    return f.cache\n")
+        self.assertEqual(self._sites(src), {("fnattr", "m.py", "g", "f.cache"): 1, ("fnattr", "m.py", "g", "f.old"): 1})
+
+    def test_module_container_writes_are_seen_in_every_form(self):
+        src = ("_C = {}\n_L = []\n_O = None\n"
+               "_C['top'] = 1\n"
+               "def sub(k, v):\n    _C[k] = v\n"
+               "def dele(k):\n    del _C[k]\n"
+               "def mut(v):\n    _L.append(v)\n    _C.setdefault(1, 2)\n"
+               "def attr():\n    _O.field = 1\n    del _O.other\n"
+               "def deep(k):\n    _C[k].append(1)\n    _C.x[k] = 1\n"
+               "def aug(k):\n    _C[k] += 1\n"
+               "class K:\n    def m(self, v):\n        _L.extend(v)\n")
+        self.assertEqual(self._sites(src), {
+            ("modwrite", "m.py", "sub", "_C[]"): 1,
+            ("modwrite", "m.py", "dele", "_C[]"): 1,
+            ("modwrite", "m.py", "mut", "_L.append"): 1,
+            ("modwrite", "m.py", "mut", "_C.setdefault"): 1,
+            ("modwrite", "m.py", "attr", "_O.field"): 1,
+            ("modwrite", "m.py", "attr", "_O.other"): 1,
+            ("modwrite", "m.py", "deep", "_C[k].append"): 1,
+            ("modwrite", "m.py", "deep", "_C.x[]"): 1,
+            ("modwrite", "m.py", "aug", "_C[]"): 1,
+            ("modwrite", "m.py", "K.m", "_L.extend"): 1,
+        })
+
+    def test_module_container_writes_ignore_reads_locals_imports_and_import_time_code(self):
+        src = ("import os\n_C = {}\n_P = os.sep\n"
+               "_C['import_time'] = 1\n"
+               "def read(k):\n    return _C.get(k), _C[k], len(_C)\n"          # 読み (`get` は変更の method でない)
+               "def local():\n    _C = {}\n    _C['x'] = 1\n"                  # 局所の代入で隠れる
+               "def param(_C):\n    _C['x'] = 1\n"                             # 引数で隠れる
+               "def outer():\n    _C = {}\n    def inner():\n        _C['x'] = 1\n    return inner\n"  # 外側の関数の局所で隠れる
+               "def imported():\n    os.environ['X'] = '1'\n"                  # import した名前は数えない
+               "def self_attr(self):\n    self.x = 1\n    self.d['k'] = 1\n"  # 受け手が self
+               "def call_root(k):\n    make()[k] = 1\n    make().append(1)\n")  # 根が名前でない (呼び出し)
+        self.assertEqual(self._sites(src), {})
+        # `global` で宣言した名前は隠れない (global の数えと modwrite の両方に出る)。
+        decl = "_C = {}\ndef f():\n    global _C\n    _C = {}\n    _C['x'] = 1\n"
+        self.assertEqual(self._sites(decl), {("global", "m.py", "f", "_C"): 1, ("modwrite", "m.py", "f", "_C[]"): 1})
+        # 引数の種類ごと (位置のみ・キーワードのみ・可変長) に隠れる。
+        params = ("_C = {}\ndef a(_C, /):\n    _C[1] = 1\ndef b(*, _C):\n    _C[1] = 1\n"
+                  "def c(*_C):\n    _C.append(1)\ndef d(**_C):\n    _C[1] = 1\n")
+        self.assertEqual(self._sites(params), {})
+        # def・async def・class・lambda の本体で代入された名前は、モジュール直下の名前でない。
+        inner = ("def f():\n    _H = {}\nasync def af():\n    _A = {}\nclass K:\n    _K = {}\nu = lambda: (_W := {})\n"
+                 "def g():\n    _H[1] = 1\n    _A[1] = 1\n    _K[1] = 1\n    _W[1] = 1\n")
+        self.assertEqual(self._sites(inner), {})
+        # if の下の def・入れ子の関数の中の書きは、隠されていなければ数える (入れ子の関数の名前は囲む関数からの連なり)。
+        deep = ("_C = {}\nif X:\n    def a():\n        _C[1] = 1\n"
+                "def outer():\n    def inner():\n        _C[1] = 1\n")
+        self.assertEqual(self._sites(deep), {("modwrite", "m.py", "a", "_C[]"): 1, ("modwrite", "m.py", "outer.inner", "_C[]"): 1})
+        # 入れ子の関数が自分で束縛した名前も隠れる。
+        nested = ("_C = {}\ndef outer():\n    def inner():\n        _C = []\n        _C.append(1)\n    return inner\n")
+        self.assertEqual(self._sites(nested), {})
+
+    def test_module_state_is_seen_through_aliases_and_calls(self):
+        # functools の cache 系を decorator 以外の位置で使う形。
+        src = ("import functools\nimport functools as ft\nimport os as o\nfrom functools import partial\n"
+               "from functools import lru_cache as memo, cache, cached_property\nfrom functools import *\nfrom other import cache as c3\n"
+               "f = functools.lru_cache(maxsize=1)(f)\n"
+               "g = functools.partial(functools.lru_cache, 1)\n"
+               "h = ft.cached_property\n"
+               "k = other.cache\nk2 = o.cache\nk3 = make().cache\n"
+               "@functools.lru_cache(maxsize=2)\ndef d(x):\n    return x\n"
+               "def inner():\n    from functools import cache as c2\n")
+        self.assertEqual(self._sites(src), {
+            ("cacheref", "m.py", "", "import functools as ft"): 1,
+            ("cacheref", "m.py", "", "from functools import lru_cache as memo"): 1,
+            ("cacheref", "m.py", "", "from functools import cache"): 1,
+            ("cacheref", "m.py", "", "from functools import cached_property"): 1,
+            ("cacheref", "m.py", "", "from functools import *"): 1,
+            ("cacheref", "m.py", "", "functools.lru_cache"): 2,
+            ("cacheref", "m.py", "", "ft.cached_property"): 1,
+            ("cacheref", "m.py", "inner", "from functools import cache as c2"): 1,
+            ("cache", "m.py", "d", "functools.lru_cache"): 1,
+        })
+        # 変更の method (deque・set・OrderedDict)。
+        for m in ("appendleft", "popleft", "extendleft", "rotate", "difference_update", "intersection_update",
+                  "symmetric_difference_update", "move_to_end"):
+            src = "_D = X()\ndef f():\n    _D.%s(1)\n" % m
+            self.assertEqual(self._sites(src), {("modwrite", "m.py", "f", "_D." + m): 1}, m)
+        # 第 1 引数の入れ物を変える関数 (名前でも `<何か>.<名前>` でも)。
+        for fn in ("heappush", "heappop", "heapify", "heapreplace", "heappushpop", "shuffle", "insort", "insort_left",
+                   "insort_right", "setattr", "delattr", "next"):
+            self.assertEqual(self._sites("_H = X()\ndef f():\n    %s(_H, 1)\n" % fn),
+                             {("modwrite", "m.py", "f", "%s(_H)" % fn): 1}, fn)
+            self.assertEqual(self._sites("_H = X()\ndef f():\n    q.%s(_H, 1)\n" % fn),
+                             {("modwrite", "m.py", "f", "q.%s(_H)" % fn): 1}, fn)
+        # 引数が局所・第 1 引数でない・変えない関数 (`len`) は数えない。
+        self.assertEqual(self._sites("_H = X()\ndef f(h):\n    heappush(h, 1)\n    heappush(1, _H)\n    len(_H)\n    heappush()\n"), {})
+        # def の外の lambda の中の書き (モジュール直下・クラス本体)。引数で隠れれば数えない。def の中の lambda は関数の分として 1 度だけ。
+        src = ("_C = {}\nu = lambda: _C.clear()\nw = lambda _C: _C.clear()\nv = lambda *a, **kw: _C.update(kw)\n"
+               "class K:\n    x = lambda self: _C.pop(1)\n"
+               "def g():\n    return lambda: _C.clear()\n"
+               "p1 = lambda _C, /, a: _C.clear()\np2 = lambda *, _C: _C.clear()\np3 = lambda *_C: _C.clear()\n"
+               "p4 = lambda **_C: _C.clear()\n"
+               "q = lambda: (lambda: _C.clear())\n")  # lambda の中の lambda の書きは外側の本体として 1 度だけ
+        self.assertEqual(self._sites(src), {
+            ("modwrite", "m.py", "<lambda>", "_C.clear"): 2,
+            ("modwrite", "m.py", "<lambda>", "_C.update"): 1,
+            ("modwrite", "m.py", "<lambda>", "_C.pop"): 1,
+            ("modwrite", "m.py", "g", "_C.clear"): 1,
+        })
+
+    def test_module_level_mutable_bindings_detector_on_small_examples(self):
+        def names(src):
+            return _module_mutable_bindings_src(src)
+        # 可変の値の形ごと。
+        for value in ("[]", "{}", "{1}", "[i for i in y]", "{i: 1 for i in y}", "{i for i in y}", "(i for i in y)",
+                      "itertools.count()", "collections.deque()", "Foo()", "[1] + X", "X + [1]", "A or []", "[] or A",
+                      "{} if c else None", "None if c else {}", "(1, [])", "[1] + [2]"):
+            self.assertEqual(names("_X = %s\n" % value), ["_X"], value)
+        # 文字列リテラルでも `join`・`format` 以外の method (`split`) と、bytes の `join` は可変の値として数える。
+        for value in ("'a b'.split()", "b' '.join(y)", "x.join(y)"):
+            self.assertEqual(names("_X = %s\n" % value), ["_X"], value)
+        # 不変の値・不変の作り手・文字列リテラルの `join`・`format`。
+        for value in ("1", "'s'", "None", "(1, 2)", "frozenset([1])", "tuple([1])", "len(x)", "object()", "re.compile('a')",
+                      "re.escape('a')", "markers.union('r')", "' / '.join(y)", "'{}'.format(y)", "'a' + 'b'", "X", "m.TABLE", "A or 1",
+                      "1 if c else 2"):
+            self.assertEqual(names("_X = %s\n" % value), [], value)
+        # 可変の名前の別名 (先に束縛された名前だけ)。
+        self.assertEqual(names("_C = {}\n_B = _C\n_A = _N\n"), ["_C", "_B"])
+        # 束縛の形: 注釈つき・`+=`・組の代入。値の無い注釈は束縛でない。
+        self.assertEqual(names("a: list = []\nb: list\nc = 1\nc += [1]\nd, (e, f) = [], {}\n"), ["a", "c", "d", "e", "f"])
+        # 連鎖の代入 (`a = b = []`) は全部の対象を数える。
+        self.assertEqual(names("a = b = []\n"), ["a", "b"])
+        # 入れ子の位置: if・try・for・with の中は数え、def・class・lambda の中は数えない。
+        src = ("if X:\n    a = []\ntry:\n    b = {}\nexcept E:\n    pass\nfor i in y:\n    c = []\nwith w:\n    d = []\n"
+               "def f():\n    e = []\nclass K:\n    g = []\nh = lambda: [1]\nasync def af():\n    i = []\n")
+        self.assertEqual(names(src), ["a", "b", "c", "d"])
+
+
+# --- V5 ---
+def _with_ledger_of(call):
+    """区間の呼び出しの `with_ledger` の値: キーワード、無ければ第 2 位置引数、どちらも無ければ既定の False。定数の真偽値でなければ "?"。"""
+    node = call.args[1] if len(call.args) >= 2 else None
+    for k in call.keywords:
+        if k.arg == "with_ledger":
+            node = k.value
+    if node is None:
+        return False
+    return node.value if isinstance(getattr(node, "value", None), bool) else "?"
+
+
+def _nested_defs(owner):
+    return [d for d in ast.walk(owner) if d is not owner and isinstance(d, _SECTION_FUNCS)]
+
+
+_TOUCH_STEP_LIMIT = 10_000
+
+
+def _op_touches_ledger(op, method, methods, limit=_TOUCH_STEP_LIMIT):
+    """区間の op (lambda か、メソッドの中の入れ子の def の名前) が `self.ledger` に触れるか。
+    op の本体 (入れ子の def の本体の外) の参照に加え、そこから名前で触れられる入れ子の def (固定点まで) と、`self.<メソッド>` で触れられる
+    同じクラスのメソッドの本体も読む。op の外 (メソッドの本体の残り) は読まない。解けない op は "?"。
+    辿る回数が limit を超えたら RuntimeError (互いに呼ぶ補助で `seen` の守りが外れたとき、止まらずに有限の時間で失敗させる)。"""
+    if isinstance(op, ast.Lambda):
+        work = [(op, method)]
+    elif isinstance(op, ast.Name):
+        work = [(d, method) for d in _nested_defs(method) if d.name == op.id]
+        if not work:
+            return "?"
+    else:
+        return "?"
+    seen = set()
+    steps = 0
+    while work:
+        fn, owner = work.pop()
+        steps += 1
+        if steps > limit:
+            raise RuntimeError("op から辿る補助が %d 回を超えた" % limit)
+        if id(fn) in seen:
+            continue
+        seen.add(id(fn))
+        nodes = list(ast.walk(fn.body)) if isinstance(fn, ast.Lambda) else _own_nodes(fn)
+        for n in nodes:
+            if _is_self_attr(n, ("ledger",)):
+                return True
+            if isinstance(n, ast.Name):
+                work.extend((d, owner) for d in _nested_defs(owner) if d.name == n.id)
+            elif _is_self_attr(n, methods):
+                work.append((methods[n.attr], methods[n.attr]))
+    return False
+
+
+def _section_rows_src(src, cls="MemoryEngine"):
+    """(メソッド名, そのメソッドの何番目の区間か) -> (動詞, with_ledger の値, op が台帳に触れるか)。区間の呼び出しごと。"""
+    methods = {m.name: m for m in _engine_methods(src, cls)}
+    out = {}
+    for name, f in methods.items():
+        for i, call in enumerate(sorted(_section_calls(f), key=_pos)):
+            out[(name, i)] = (call.func.attr, _with_ledger_of(call), _op_touches_ledger(_op_arg(call), f, methods))
+    return out
+
+
+def _ledger_rule_violations(rows):
+    """op が台帳に触れる (か解けない) のに with_ledger が True でない区間。"""
+    return sorted(k for k, (_, with_ledger, touches) in rows.items() if touches is not False and with_ledger is not True)
+
+
+class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
+    # E1 §3 の 10 (3d の残り V5): `section(with_ledger=False)` は台帳ストアを読み込まない (recall が台帳に触れない予算のため)。
+    # だから op が `self.ledger` に触れる区間は `with_ledger=True` でなければ、前の区間の `meta`・追記バッファが残ったまま読み書きする。
+    # 区間の呼び出しごと (メソッド単位にしない) に (動詞, with_ledger, op が台帳に触れるか) を取り、表と等号。
+    # 限定 (固定の外): op の中の `getattr(self, "ledger")`・op が `self.ledger` を別名に束縛して使う形・op が `self` を他の関数に渡して台帳に触れさせる形・engine.py の外のメソッドは見ない。
+    # op の中で名前・`self.<メソッド>` で辿るのは、同じメソッドの入れ子の def と同じクラスのメソッドだけ。
+    # 触れる区間 (True 側): record_turn (append・pending_count)・withdraw_seed (補助 `_withdraw_checked` が rows_by_ids)・replace_seed (turns_by_ids と補助)・
+    # audit (台帳の件数・未統合・最後の id・警告)・seed_provenance (rows_by_ids・consolidated_upto)・compact (警告・rows_by_ids)・
+    # consolidate の 2 区間 (読む区間は窓、書く区間は consolidated_upto と mark_consolidated)。
+    # 触れない区間 (False 側): 種子・manas だけ読み書きする動詞と begin 系・読む動詞 (injection_log など)。
+    EXPECTED_ROWS = {
+        ("__init__", 0): ("_locked", False, True),       # 既知の欠陥の行 (下の KNOWN_DEFECTS)
+        ("__init__", 1): ("_read_locked", False, True),  # 同上
+        ("audit", 0): ("_read_locked", True, True),
+        ("begin_life_for_session", 0): ("_read_locked", False, False),  # alaya.session_began だけ (session_lives は台帳でない)
+        ("begin_life_for_session", 1): ("_locked", False, False),       # alaya.begin_life_for_session だけ
+        ("begin_new_life", 0): ("_locked", False, False),               # alaya.begin_new_life だけ
+        ("compact", 0): ("_read_locked", True, True),
+        ("consolidate", 0): ("_locked", True, True),
+        ("consolidate", 1): ("_locked", True, True),
+        ("explain_recall", 0): ("_read_locked", False, False),         # recall と同じく alaya・manas だけ (台帳は読まない)
+        ("imprint", 0): ("_locked", False, False),                     # 窓は引数で受ける。alaya.imprint だけ
+        ("imprint_log_rows", 0): ("_read_locked", False, False),       # alaya.list_imprint_log だけ
+        ("injection_log", 0): ("_read_locked", False, False),          # manas.recent_log だけ
+        ("inspect_seeds", 0): ("_read_locked", False, False),          # alaya の一覧だけ
+        ("introspect_material", 0): ("_read_locked", False, False),    # alaya・manas だけ
+        ("recall", 0): ("_locked", False, False),                      # 台帳に触れない (同期 hook の予算。TestRecallPath… も固定する)
+        ("record_introspection", 0): ("_locked", False, False),        # manas.record_introspection だけ
+        ("record_turn", 0): ("_locked", True, True),
+        ("replace_seed", 0): ("_locked", True, True),
+        ("restore_seed", 0): ("_locked", False, False),                # alaya.restore だけ (台帳の根拠の検査は無い)
+        ("seed_provenance", 0): ("_read_locked", True, True),
+        ("withdraw_seed", 0): ("_locked", True, True),
+    }
+    # 既知の欠陥 (Issue #17、表示だけ): `__init__` の 2 区間 (`_begin`・`_current`) は `with_ledger` が無いのに、入れ子の補助
+    # `_snapshot_warnings` が `self.ledger.warning` を読む。台帳が読み込まれないので値はいつも None で、`self.warnings` から台帳の警告が落ちる。
+    # 利用者の裁定でコードは直さない。Issue #17 が決まるまでこの 2 行を例外として載せる (直したら表の行と KNOWN_DEFECTS を一緒に直す)。
+    KNOWN_DEFECTS = [("__init__", 0), ("__init__", 1)]
+
+    def test_sections_per_call_with_their_with_ledger_and_whether_their_op_touches_the_ledger(self):
+        self.assertEqual(_section_rows_src(_engine_src()), self.EXPECTED_ROWS)
+
+    def test_every_op_that_touches_the_ledger_loads_it_except_the_known_defect(self):
+        self.assertEqual(_ledger_rule_violations(_section_rows_src(_engine_src())), self.KNOWN_DEFECTS)
+
+    # --- 検出器の自己確認 ---
+    V5_SRC = (
+        "class MemoryEngine:\n"
+        "    def _locked(self, op, with_ledger=False):\n"
+        "        return op()\n"
+        "    def helper(self):\n"
+        "        return self.ledger.x()\n"
+        "    def rec(self):\n"
+        "        def _op():\n"
+        "            return self.ledger.a()\n"
+        "        return self._locked(_op, with_ledger=True)\n"                 # rec 0: 名前の op・キーワード True
+        "    def lam(self):\n"
+        "        return self._locked(lambda: self.ledger.a())\n"               # lam 0: lambda・既定
+        "    def pos(self):\n"
+        "        return self._locked(lambda: self.ledger.a(), True)\n"         # pos 0: 位置引数
+        "    def off(self):\n"
+        "        return self._locked(lambda: self.alaya.a(), with_ledger=False)\n"  # off 0: 触れない・False
+        "    def viahelper(self):\n"
+        "        def _h():\n"
+        "            return self.ledger.a()\n"
+        "        def _op():\n"
+        "            return _h()\n"
+        "        return self._locked(_op)\n"                                   # viahelper 0: 入れ子の補助
+        "    def helper2(self):\n"
+        "        def _h():\n"
+        "            return self.ledger.a()\n"
+        "        return _h()\n"
+        "    def viahelper2(self):\n"
+        "        return self._locked(lambda: self.helper2())\n"               # viahelper2 0: 補助のメソッドの中の入れ子の def
+        "    def viamethod(self):\n"
+        "        def _op():\n"
+        "            return self.helper()\n"
+        "        return self._locked(_op, with_ledger=True)\n"                 # viamethod 0: メソッド
+        "    def outside(self):\n"
+        "        led = self.ledger\n"
+        "        return self._locked(lambda: self.alaya.a())\n"                # outside 0: op の外の参照は数えない
+        "    def unused(self):\n"
+        "        def _h():\n"
+        "            return self.ledger.a()\n"
+        "        def _op():\n"
+        "            def _inner():\n"
+        "                return self.ledger.b()\n"
+        "            return len(())\n"
+        "        return self._locked(_op)\n"                                   # unused 0: 呼ばれない補助・op の中の呼ばれない def は数えない
+        "    def two(self):\n"
+        "        a = self._read_locked(lambda: self.alaya.a())\n"
+        "        return self._locked(lambda: self.ledger.b(a), with_ledger=True)\n"  # two 0/1: 区間ごと
+        "    def dyn(self, flag):\n"
+        "        return self._locked(lambda: self.ledger.a(), with_ledger=flag)\n"   # dyn 0: 値が定数でない
+        "    def unresolved(self):\n"
+        "        return self._locked(self.helper)\n"                           # unresolved 0: op を解けない
+        "    def kwop(self):\n"
+        "        return self._locked(with_ledger=True, op=lambda: self.ledger.a())\n"   # kwop 0: op がキーワード (with_ledger 以外のキーワードを読み違えない)
+        "    def one(self):\n"
+        "        return self._locked(lambda: self.ledger.a(), with_ledger=1)\n"   # one 0: 値が真偽値の定数でない
+        "    def sel(self):\n"
+        "        return self._locked(sel)\n"                                 # sel 0: op の名前が自分のメソッドの名前 (入れ子の def でない)
+        "    def noname(self):\n"
+        "        return self._locked(_missing)\n"                             # noname 0: op の名前が入れ子の def に無い
+        "    def rec1(self):\n"
+        "        def _a():\n"
+        "            return _b()\n"
+        "        def _b():\n"
+        "            return _a()\n"
+        "        return self._locked(_a)\n"                                    # rec1 0: 互いに呼ぶ補助でも終わる
+    )
+
+    def test_section_row_detector_on_small_examples(self):
+        rows = _section_rows_src(self.V5_SRC)
+        self.assertEqual(rows[("rec", 0)], ("_locked", True, True))
+        self.assertEqual(rows[("lam", 0)], ("_locked", False, True))
+        self.assertEqual(rows[("pos", 0)], ("_locked", True, True))
+        self.assertEqual(rows[("off", 0)], ("_locked", False, False))
+        self.assertEqual(rows[("viahelper", 0)], ("_locked", False, True))
+        self.assertEqual(rows[("viamethod", 0)], ("_locked", True, True))
+        self.assertEqual(rows[("viahelper2", 0)], ("_locked", False, True))
+        self.assertEqual(rows[("outside", 0)], ("_locked", False, False))
+        self.assertEqual(rows[("unused", 0)], ("_locked", False, False))
+        self.assertEqual(rows[("two", 0)], ("_read_locked", False, False))
+        self.assertEqual(rows[("two", 1)], ("_locked", True, True))
+        self.assertEqual(rows[("dyn", 0)], ("_locked", "?", True))
+        self.assertEqual(rows[("unresolved", 0)], ("_locked", False, "?"))
+        self.assertEqual(rows[("kwop", 0)], ("_locked", True, True))
+        self.assertEqual(rows[("one", 0)], ("_locked", "?", True))
+        self.assertEqual(rows[("sel", 0)], ("_locked", False, "?"))
+        self.assertEqual(rows[("noname", 0)], ("_locked", False, "?"))
+        self.assertEqual(rows[("rec1", 0)], ("_locked", False, False))
+        self.assertEqual(len(rows), 18)  # `_locked`・`helper` は区間を開かない
+
+    def test_mutually_recursive_helpers_terminate_within_a_bound(self):
+        # `seen` の守りがあれば互いに呼ぶ補助は有限回で終わる (`rec1` は 3 回辿る: _a・_b・_a (2 度目は読み飛ばす))。
+        # 守りを外すと上限の RuntimeError で有限の時間で失敗する。上限そのものも、ちょうどの値 (3 は通る・2 は超える) で確かめる。
+        methods = {m.name: m for m in _engine_methods(self.V5_SRC)}
+        f = methods["rec1"]
+        (call,) = _section_calls(f)
+        self.assertIs(_op_touches_ledger(_op_arg(call), f, methods), False)
+        self.assertIs(_op_touches_ledger(_op_arg(call), f, methods, limit=3), False)
+        with self.assertRaises(RuntimeError):
+            _op_touches_ledger(_op_arg(call), f, methods, limit=2)
+
+    def test_ledger_rule_flags_a_touch_without_with_ledger_an_unknown_value_and_an_unresolved_op(self):
+        rows = _section_rows_src(self.V5_SRC)
+        self.assertEqual(_ledger_rule_violations(rows),
+                         [("dyn", 0), ("lam", 0), ("noname", 0), ("one", 0), ("sel", 0), ("unresolved", 0), ("viahelper", 0), ("viahelper2", 0)])
+
+
 if __name__ == "__main__":
     unittest.main()
