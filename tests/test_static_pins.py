@@ -1678,5 +1678,109 @@ class TestLifeBeginnersAreFixed(unittest.TestCase):
         })
 
 
+def _own_nodes(func):
+    """関数 func の本体のうち、入れ子の関数 (def。if の中など深さを問わない) の本体の外のノード (lambda の中は含める)。
+    入れ子の def を作るときに評価される式 (デコレータ・既定引数・注釈) は、def の外のノードとして含める。"""
+    out = []
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                a = child.args
+                evaluated = list(child.decorator_list) + list(a.defaults) + [d for d in a.kw_defaults if d is not None]
+                evaluated += [x.annotation for x in a.posonlyargs + a.args + a.kwonlyargs if x.annotation is not None]
+                evaluated += [x.annotation for x in (a.vararg, a.kwarg) if x is not None and x.annotation is not None]
+                if child.returns is not None:
+                    evaluated.append(child.returns)
+                for e in evaluated:
+                    out.append(e)
+                    visit(e)
+                continue
+            out.append(child)
+            visit(child)
+
+    for stmt in func.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit(ast.Module(body=[stmt], type_ignores=[]))
+        else:
+            out.append(stmt)
+            visit(stmt)
+    return out
+
+
+def _method(tree, cls, name):
+    (c,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls]
+    (f,) = [n for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    return f
+
+
+def _pos(node):
+    return (node.lineno, node.col_offset)
+
+
+def _end(node):
+    return (node.end_lineno, node.end_col_offset)
+
+
+def _locked_calls(nodes):
+    return sorted((n for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "_locked" and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"),
+                  key=_pos)
+
+
+class TestConsolidateCarriesOnlyLocalsAcrossSections(unittest.TestCase):
+    # E3 (形式検証 R5, 設計書 2026-11-30-formal-verification-e3-design.md §1.1 の前提 (i) (ii)): 交互の全数 (tests/test_consolidate_interleaving.py) が
+    # 刻みを「区間の単位」にしてよいのは、区間の外で consolidate が self に触れず、op が self.life を読まないから。それを機械にする。
+    # 限定: 迂回の書き方 (getattr(self, ...)・別名の束縛・他のオブジェクト経由) を尽くせない AST の固定。
+    # 別名の束縛の一例: 区間の中 (`_read`) で `self.alaya` を局所のリストに入れ、区間の外でそのリストから使う形は検出しない。
+
+    def test_consolidate_touches_self_only_inside_sections(self):
+        func = _method(_tree("engine.py"), "MemoryEngine", "consolidate")
+        nodes = _own_nodes(func)
+        calls = _locked_calls(nodes)
+        self.assertEqual(len(calls), 2, "consolidate の _locked の呼び出しが 2 つでない")
+        first, second = calls
+        refs = [n for n in nodes if isinstance(n, ast.Name) and n.id == "self"]
+        between = [_pos(n) for n in refs if _end(first) <= _pos(n) < _pos(second)]
+        self.assertEqual(between, [], "2 つの区間の間 (LLM の呼び出しの周り) で self を参照している")
+        before = [_pos(n) for n in refs if _pos(n) < _pos(first)]
+        self.assertEqual(before, [], "1 つめの区間より前で self を参照している")
+        # 2 つめの区間の後に残る self は `self._backend.backup_error` の 2 回だけ (エンジンの属性で DB の状態ではない)。
+        parents = _parent_map(func)
+        after = [n for n in refs if _end(second) <= _pos(n)]
+        self.assertEqual(len(after), 2)
+        for n in after:
+            a = parents[n]
+            b = parents.get(a)
+            self.assertTrue(isinstance(a, ast.Attribute) and a.attr == "_backend"
+                            and isinstance(b, ast.Attribute) and b.attr == "backup_error", ast.unparse(parents[n]))
+        # 区間に渡す関数 (入れ子の def) は `self._locked(<名前>, ...)` の第 1 引数としてだけ使われる (区間の外で呼ばれない)。
+        # 入れ子の def は深さを問わず全部集める (if の中の def も)。ちょうど 2 つで、名前も `_read`・`_write`。
+        defs = [n for n in ast.walk(func) if n is not func and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        self.assertEqual(sorted(n.name for n in defs), ["_read", "_write"])
+        nested = {n.name for n in defs}
+        loads = [n for n in nodes if isinstance(n, ast.Name) and n.id in nested]
+        self.assertEqual(sorted(n.id for n in loads), ["_read", "_write"])
+        for n in loads:
+            call = parents[n]
+            self.assertTrue(isinstance(call, ast.Call) and call.args and call.args[0] is n and call in calls,
+                            n.id + " が区間の外で使われている")
+
+    def test_no_op_reads_self_life(self):
+        # 前提 (ii): op (区間の中の関数) はエンジンの属性 `self.life` を読まない。読むのは `begin_new_life` の `return self.life` だけ。
+        # 代入は構築 (2) と、区間を終えた後の `_locked`・`_read_locked` の 1 回ずつ。
+        loads, stores = [], Counter()
+        for node, scope in _walk_scoped(_tree("engine.py")):
+            if isinstance(node, ast.Attribute) and node.attr == "life" and isinstance(node.value, ast.Name) \
+                    and node.value.id == "self":
+                if isinstance(node.ctx, ast.Load):
+                    loads.append(scope)
+                else:
+                    stores[scope] += 1
+        self.assertEqual(loads, ["MemoryEngine.begin_new_life"])
+        self.assertEqual(dict(stores), {"MemoryEngine.__init__": 2, "MemoryEngine._locked": 1,
+                                        "MemoryEngine._read_locked": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
