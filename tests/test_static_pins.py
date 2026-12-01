@@ -942,6 +942,191 @@ class TestLlmCallersAreFixed(unittest.TestCase):
         self.assertEqual(dict(_imports_named(ast.parse(src), "backend")), {"": 4, "f": 1})
 
 
+# --- 5c: mcp の process が backend を読み込む 4 か所に届く道 (cli・hooks の import、propose / consolidate の別名) ---
+_REACH_TARGETS = ("raiya.cli", "raiya.mcp_server", "raiya.hooks")
+
+
+def _package_of(rel):
+    """raiya/ の下の file `rel` が属する package の絶対名 (`hooks/core.py` → `raiya.hooks`、`mcp_server.py` → `raiya`)。"""
+    return ".".join(["raiya"] + [p for p in rel.split("/")[:-1]])
+
+
+def _absolute_import_names(rel, node):
+    """Import / ImportFrom が名指す絶対名を返す。相対の import は file の package と level から直す。
+    `from M import a` は M と M.a の両方 (`from . import cli` は raiya と raiya.cli)。`import a.b` は a.b。"""
+    if isinstance(node, ast.Import):
+        return [a.name for a in node.names]
+    base = _package_of(rel).split(".")
+    if node.level:
+        base = base[:len(base) - (node.level - 1)]
+        mod = ".".join(base + ([node.module] if node.module else []))
+    else:
+        mod = node.module or ""
+    names = [mod]
+    for a in node.names:
+        if a.name != "*":
+            names.append(mod + "." + a.name)
+    return names
+
+
+def _reach_imports_src(rel, src):
+    """cli・mcp_server・hooks (とその下) を名指す import 文を (ファイル, 囲む関数, 当たった対象) で数える。
+    1 文が同じ対象に当たるのは 1 回だけ (`from .core import (a, b)` は raiya.hooks 1 回)。関数・if・try の中の import も数える。"""
+    out = Counter()
+    for node, scope in _walk_scoped(ast.parse(src)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            hit = {t for n in _absolute_import_names(rel, node) for t in _REACH_TARGETS
+                   if n == t or n.startswith(t + ".")}
+            for t in hit:
+                out[(rel, scope, t)] += 1
+    return out
+
+
+_LLM_VERBS = ("propose", "consolidate")
+
+
+def _verb_name_outside_call_func_src(rel, src):
+    """名前 `propose`・`consolidate` (Name と Attribute) が、呼び出しの関数の位置 (`x.propose(...)` の `func`) の外に出る所を
+    (ファイル, 囲む関数, "Name" か "Attribute") で数える。`def` の名前・キーワード引数の名前・文字列は AST の Name / Attribute でないので数えない。"""
+    tree = ast.parse(src)
+    call_funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    out = Counter()
+    for node, scope in _walk_scoped(tree):
+        if id(node) in call_funcs:
+            continue
+        if isinstance(node, ast.Name) and node.id in _LLM_VERBS:
+            out[(rel, scope, "Name")] += 1
+        elif isinstance(node, ast.Attribute) and node.attr in _LLM_VERBS:
+            out[(rel, scope, "Attribute")] += 1
+    return out
+
+
+class TestMcpReachesNoBackendLoaderViaImportsOrAliases(unittest.TestCase):
+    # E1 の性質 5c「MCP の 5 tool のどれも backend を import しない」の残りを塞ぐ 2 つ。backend を読み込む 4 か所 (cli.py の最上位・
+    # engine の propose / consolidate の中・hooks/core.py の _exc_summary の中) は上の TestLlmCallersAreFixed が全ファイルの等号で固定する。
+    # ここは、そこに届く道のうち、閉じた構文で尽きるものを固定する。
+    # (F1) raiya/ の全 .py の import 文 (関数・if・try の中も) のうち、`raiya.cli`・`raiya.mcp_server`・`raiya.hooks` (とその下) に当たるものの全数。
+    #   これで mcp_server.py や alaya.py の関数の中に `from . import cli` や `from .hooks.core import _exc_summary` を足すと表が変わって落ちる。
+    #   hooks の package に入る import は hooks/ の 2 つの `from .core import (…)` だけ (core を名指す import は hooks の外に無い)。
+    # (F2) 名前 `propose`・`consolidate` が呼び出しの関数の位置の外に出る所の全数。束縛したメソッドの表 (`{'c': engine.consolidate}`)・
+    #   `functools.partial(engine.propose)`・`f = self.consolidate`・クラス本体の `run = consolidate` で LLM を呼ぶ動詞を別の名で呼ぶ形を落とす。
+    # 限定 (固定の外。設計の場合分けの (イ) と土台): 名前を文字列で渡して読み込む・引く形 (`importlib`・`__import__`・`exec`・`eval`・`runpy`・
+    #   `getattr(engine, "consolidate")`・`vars(MemoryEngine)["consolidate"]`) は見ない (`importlib`・`__import__` の名は別の固定が 0 と縛る)。
+    #   土台: mcp の process の入口が `raiya.mcp_server` であること (pyproject の scripts は Python のコードでないので見ない)・
+    #   第三者のコードと site の初期化が `raiya.backend` を読み込まないこと・モジュールの読み込みが import 文か文字列で名を渡す呼び出しを通ること。
+    #   `from x import propose` のような import の別名 (alias) の名前は AST の Name でないので F2 は数えない (cli・hooks・engine のそれは F1 と、
+    #   backend の import の固定が見る)。
+    # 限定 (固定の外。QA が 2026-12-01 に見つけた形。名前 `propose`・`consolidate` を Name・Attribute として読まずに動詞に届く):
+    #   (X1) tool 名から作る getattr の dispatch (`getattr(engine, name[len("memory_"):], None)`)。ふつうの書き換え (if の連鎖を
+    #     tool 名から動詞を引く形に畳む) で出る形で、全テストを通ったまま mcp の process で engine の中の backend の import 文に届くと
+    #     QA が確かめた (2026-12-01)。名前が文字列のリテラルでなく client の要求から来るので、上の字面の `getattr(engine, "consolidate")` と別の形。
+    #   (X2) `inspect.getmembers(engine, inspect.ismethod)` から名で引く形。
+    #   (X3) `match engine: case object(consolidate=c)` (キーワード属性の名は str で、Name でも Attribute でもない)。
+    #   (X4) `raiya/__init__.py` の `__all__` に名を書き、新しいファイルの `from raiya import *` から遅延 import する形。
+    #   (X5) 登録のデコレータ (モジュールの list や `f.__name__` を鍵にした dict に集める形)。いまは別の固定 (モジュールの可変の束縛・
+    #     状態の付着の固定) にたまたま落ちるだけで、F1・F2 が見て落とすのではない。
+    # この固定は「見つけた形を数える網」で、backend が mcp の process に読み込まれないことの全称は言わない。
+    EXPECTED_REACH_IMPORTS = {
+        # hooks/claude_code.py:74 と hooks/raiya_hook.py:33 の `from .core import (…)` (hooks の package の中から core を取る)。
+        ("hooks/claude_code.py", "", "raiya.hooks"): 1,
+        ("hooks/raiya_hook.py", "", "raiya.hooks"): 1,
+    }
+    EXPECTED_VERB_NAMES = {
+        # backend.py `_model_for` の局所変数 `propose = purpose == "propose"` (151・153・157 行)。LLM を呼ぶ動詞の別名ではない。
+        ("backend.py", "_model_for", "Name"): 3,
+    }
+
+    def test_reach_import_detector_counts_every_form(self):
+        bad = {
+            "from . import cli": ("alaya.py", "from . import cli\n"),
+            "from .cli import Agent": ("alaya.py", "from .cli import Agent\n"),
+            "import raiya.cli as c": ("alaya.py", "import raiya.cli as c\n"),
+            "from raiya import cli": ("alaya.py", "from raiya import cli\n"),
+            "hooks の中の from .. import cli": ("hooks/core.py", "from .. import cli\n"),
+            "from .hooks.core import _exc_summary": ("mcp_server.py", "from .hooks.core import _exc_summary\n"),
+            "from .hooks import core": ("mcp_server.py", "from .hooks import core\n"),
+            "import raiya.hooks.core": ("mcp_server.py", "import raiya.hooks.core\n"),
+            "from . import mcp_server": ("alaya.py", "from . import mcp_server\n"),
+            "関数の中の import": ("alaya.py", "def f():\n    from . import cli\n"),
+            "except の中の import": ("mcp_server.py",
+                                    "try:\n    pass\nexcept Exception as e:\n    from .hooks.core import _exc_summary\n"),
+            "hooks の中の from . import x (= raiya.hooks.x)": ("hooks/core.py", "from . import x\n"),
+            "hooks の兄弟 from .core import": ("hooks/claude_code.py", "from .core import (a, b)\n"),
+        }
+        for label, (rel, src) in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_reach_imports_src(rel, src).values()), 1, label)
+        # 絶対名と囲む関数の字面
+        with self.subTest("囲む関数の字面 (raiya.cli)"):
+            self.assertEqual(_reach_imports_src("mcp_server.py", "def g():\n    from . import cli\n"),
+                             Counter({("mcp_server.py", "g", "raiya.cli"): 1}))
+        with self.subTest("囲む関数の字面 (raiya.hooks)"):
+            self.assertEqual(_reach_imports_src("mcp_server.py", "def g():\n    from .hooks.core import _exc_summary\n"),
+                             Counter({("mcp_server.py", "g", "raiya.hooks"): 1}))
+        # 1 文が 2 つの対象に当たれば 2 行
+        with self.subTest("1 文が 2 つの対象に当たれば 2 行"):
+            self.assertEqual(_reach_imports_src("alaya.py", "import raiya.cli, raiya.hooks\n"),
+                             Counter({("alaya.py", "", "raiya.cli"): 1, ("alaya.py", "", "raiya.hooks"): 1}))
+        good = {
+            "from . import config": ("alaya.py", "from . import config\n"),
+            "import json": ("alaya.py", "import json\n"),
+            "from .config import get": ("alaya.py", "from .config import get\n"),
+            "hooks の中の from .. import config": ("hooks/core.py", "from .. import config\n"),
+            "import raiya": ("alaya.py", "import raiya\n"),
+            "from raiya import engine": ("alaya.py", "from raiya import engine\n"),
+            "名前の先頭だけ似る (raiya.client)": ("alaya.py", "import raiya.client\nfrom .client import x\n"),
+            "from . import *": ("alaya.py", "from . import *\n"),
+        }
+        for label, (rel, src) in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_reach_imports_src(rel, src).values()), 0, label)
+
+    def test_reach_imports_in_raiya_match_the_allowed_table(self):
+        got = Counter()
+        files = _py_files()
+        self.assertIn("mcp_server.py", files)
+        self.assertIn("hooks/core.py", files)
+        for rel in files:
+            got += _reach_imports_src(rel, _raiya_src(rel))
+        self.assertEqual(dict(got), self.EXPECTED_REACH_IMPORTS)
+
+    def test_verb_name_detector_counts_every_form(self):
+        bad = {
+            "束縛したメソッドの表": "def f(engine):\n    t = {'c': engine.consolidate}\n",
+            "functools.partial": "import functools\ndef f(engine):\n    functools.partial(engine.propose)\n",
+            "f = self.consolidate": "class A:\n    def g(self):\n        f = self.consolidate\n",
+            "クラス本体の run = consolidate": "class A:\n    def consolidate(self):\n        pass\n    run = consolidate\n",
+            "局所変数の Name": "def f():\n    propose = 1\n",
+            "return で返す属性": "def f(e):\n    return e.propose\n",
+            "呼び出しの func の中の属性": "def f(e):\n    e.propose.__call__()\n",
+            "引数に渡す Name": "def f(g, consolidate):\n    g(consolidate)\n",
+        }
+        for label, src in bad.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_verb_name_outside_call_func_src("x.py", src).values()), 1, label)
+        self.assertEqual(_verb_name_outside_call_func_src("x.py", "def f(e):\n    t = {'c': e.consolidate}\n"),
+                         Counter({("x.py", "f", "Attribute"): 1}))
+        self.assertEqual(_verb_name_outside_call_func_src("x.py", "class A:\n    def g(self):\n        propose = 1\n"),
+                         Counter({("x.py", "A.g", "Name"): 1}))
+        good = {
+            "属性の呼び出し": "def f(e):\n    e.propose(1)\n    e.consolidate()\n",
+            "名前の呼び出し": "def f(propose, consolidate):\n    propose(1)\n    consolidate()\n",
+            "def の名前": "class A:\n    def propose(self):\n        pass\n    def consolidate(self):\n        pass\n",
+            "キーワード引数の名前": "def f(g):\n    g(propose=1, consolidate=2)\n",
+            "文字列": "def f():\n    return 'propose', 'consolidate'\n",
+            "別の名前": "def f(e):\n    e.proposed\n    e.reconsolidate\n",
+        }
+        for label, src in good.items():
+            with self.subTest(label):
+                self.assertEqual(sum(_verb_name_outside_call_func_src("x.py", src).values()), 0, label)
+
+    def test_verb_names_outside_call_func_in_raiya_match_the_allowed_table(self):
+        got = Counter()
+        for rel in _py_files():
+            got += _verb_name_outside_call_func_src(rel, _raiya_src(rel))
+        self.assertEqual(dict(got), self.EXPECTED_VERB_NAMES)
+
+
 # --- 6a: claude_code の main は Exception を全部受けて何も返さない -----------------------------------
 def _main_shape_problems(src):
     """`main` が「_main_impl を 1 つの try で包み、Exception だけを受けて pass」の形から外れている点を返す。"""
