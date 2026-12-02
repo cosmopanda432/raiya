@@ -3232,7 +3232,7 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
     # 受け手の側の固定 (書き方を問わない網): raiya/ の全ファイルで、モジュール直下で可変の物に束縛される名前。ここに無い入れ物を足せば落ちる。
     # 書く側の検出 (上の modwrite) と二重の網。_memo だけが書かれる (上の modwrite の 3 件)。
     # modwrite が見るのは、同じモジュールの中の関数からの直の書きだけ。他のモジュール経由の書き (`from .x import _T; _T[k] = v`・`mod._T[k] = v`) は
-    # TestImportedModuleAttributeWritesAreFixed が数える (2026-12-01 の手直し)。関数が返した表そのものへの呼び手の書き (`alaya._kind_limits` は INDEX_KIND_LIMITS そのものを返す) は機械は見ない。表に載せたとき (2026-12-01) に人が grep で読むだけと確かめた。同じく見ない形が 2 つ: 他モジュールの関数の戻り値として渡る覚えた入れ物への書き (`config.get().values[k] = v`)・入れ物を引数で関数に渡して中で書く形 (`_put(_LOADERS, k, v)`) (TestImportedModuleAttributeWritesAreFixed の限定の欄)。
+    # TestImportedModuleAttributeWritesAreFixed が数える (2026-12-01 の手直し)。関数が返した表そのものへの呼び手の書き (例: `alaya._kind_limits` は 2026-12-02 (#19) から INDEX_KIND_LIMITS の複製を返す。それまでは偽の枝が定数そのものを返していた) は機械は見ない。表に載せたとき (2026-12-01) に人が grep で読むだけと確かめた。同じく見ない形が 2 つ: 他モジュールの関数の戻り値として渡る覚えた入れ物への書き (`config.get().values[k] = v`)・入れ物を引数で関数に渡して中で書く形 (`_put(_LOADERS, k, v)`) (TestImportedModuleAttributeWritesAreFixed の限定の欄)。
     # 不変の作り手として数えない呼び出し (_IMMUTABLE_CALLS): frozenset・tuple・len・object() (属性を持てない番兵)・re.compile・re.escape (str)・markers.union (tuple を返す)・文字列リテラルの `join`・`format` (`" / ".join(...)`。str)。
     EXPECTED_MODULE_MUTABLES = {
         # `__all__` (公開名の並び。import 時に読まれるだけ)。

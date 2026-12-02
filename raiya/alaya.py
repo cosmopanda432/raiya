@@ -2469,10 +2469,9 @@ class AlayaStore:
     def _kind_limits(include_dispositions):
         """注入索引の kind 別上限。`include_dispositions=True` (RAIYA_INJECT_DISPOSITIONS=1 の従来動作)
         では性向の上限を INDEX_MAX にする (全体の limit が効く)。"""
-        if not include_dispositions:
-            return INDEX_KIND_LIMITS
         limits = dict(INDEX_KIND_LIMITS)
-        limits[DEFAULT_KIND] = INDEX_MAX
+        if include_dispositions:
+            limits[DEFAULT_KIND] = INDEX_MAX
         return limits
 
     def _index_candidates(self, project, purpose, include_dispositions=False):

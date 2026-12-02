@@ -1489,6 +1489,20 @@ class TestResumePoint(_StoreCase):
         self.assertEqual(self.store.index(project=RAIYA), [])
         self.assertEqual(INDEX_KIND_LIMITS["再開点"], 0)
 
+    def test_kind_limits_never_returns_the_constant_itself(self):
+        """#19: 偽の枝も定数の複製を返す。戻り値への書きが INDEX_KIND_LIMITS に届かない。"""
+        before = dict(INDEX_KIND_LIMITS)
+        for include in (False, True):
+            got = self.store._kind_limits(include)
+            self.assertIsNot(got, INDEX_KIND_LIMITS)
+        off = self.store._kind_limits(False)
+        self.assertEqual(off, INDEX_KIND_LIMITS)
+        off["__probe__"] = 99
+        off["所在"] = -1
+        on = self.store._kind_limits(True)
+        on["__probe__"] = 99
+        self.assertEqual(INDEX_KIND_LIMITS, before)
+
 
 class TestGerminationByKind(_StoreCase):
     """E5 / §6.2: project が第一条件、性向は縁 2 語、superseded と再開点は発芽しない。"""
