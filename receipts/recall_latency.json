@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-10-27T13:18:48.641935+00:00",
+  "generated_at": "2026-12-02T07:19:37.086226+00:00",
   "environment": {
     "python": "3.12.3",
     "system": "Linux",
-    "release": "6.8.0-147-generic",
+    "release": "6.8.0-151-generic",
     "machine": "x86_64",
     "cpu_count": 2
   },
@@ -61,7 +61,8 @@
       "path",
       "nopath"
     ],
-    "with_hook": true
+    "with_hook": true,
+    "hook_note": "hook_first_ms = セッションの最初のプロンプト (reset 直後の 1 回: 構築 + 照会の読む区間 + life を始める書く区間 + recall)。hook_ms = 2 回目以降のプロンプト (計時の外で同じ hook を 1 回走らせて session_lives に記帳させた後の 1 回: 構築 + recall。#13 より前の受領書と同じ意味)。exceeds_*_first は hook_first_ms で、exceeds_* は hook_ms で判定する。construct_recall_ms・recall_ms・breakdown は engine.recall を直に呼び、どちらの相でもない。2 回目以降の state は、準備の 1 回のせいで manas_log に 1 行あり life が 1 つ進んでおり、#13 より前の受領書の state とバイト単位では同じでない。hook の待ちは timeout を渡さずに計る (子が固まったときは 120秒後に kill)。timeout つきの待ちは終了の問い合わせが 50 ms 刻みで、値が約 63/113/163/213 ms の段に切り上がる。この変更より前の受領書 (2026-10-27 採取) の hook_ms は 50 ms の段へ切り上がった値なので、採り直した値と ms のまま比べられない。"
   },
   "budget": {
     "soft_ms": 1000,
@@ -77,167 +78,205 @@
       "n": 100,
       "variant": "path",
       "construct_recall_ms": {
-        "median": 9.534,
-        "max": 10.616
+        "median": 10.917,
+        "max": 13.628
       },
       "recall_ms": {
-        "median": 7.804,
-        "max": 9.116
+        "median": 9.662,
+        "max": 10.985
       },
-      "stat_calls": 18,
-      "narrative_len": 1390,
+      "stat_calls": 19,
+      "narrative_len": 2995,
       "group_stats": {
         "groups": 3,
         "max_size": 2,
-        "group_ms": 0.202
+        "group_ms": 0.343
       },
       "hook_ms": {
-        "median": 64.123,
-        "max": 64.148
+        "median": 64.837,
+        "max": 67.804
+      },
+      "hook_first_ms": {
+        "median": 71.4,
+        "max": 72.476
       },
       "db_bytes": 147456,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": false,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     },
     {
       "n": 100,
       "variant": "nopath",
       "construct_recall_ms": {
-        "median": 8.952,
-        "max": 11.012
+        "median": 10.734,
+        "max": 11.836
       },
       "recall_ms": {
-        "median": 7.617,
-        "max": 8.878
+        "median": 9.391,
+        "max": 9.797
       },
       "stat_calls": 0,
-      "narrative_len": 1280,
+      "narrative_len": 3035,
       "group_stats": {
         "groups": 3,
         "max_size": 2,
-        "group_ms": 0.188
+        "group_ms": 0.333
       },
       "hook_ms": {
-        "median": 64.131,
-        "max": 117.967
+        "median": 65.723,
+        "max": 70.067
+      },
+      "hook_first_ms": {
+        "median": 70.84,
+        "max": 71.325
       },
       "db_bytes": 147456,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": false,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     },
     {
       "n": 1000,
       "variant": "path",
       "construct_recall_ms": {
-        "median": 54.113,
-        "max": 70.469
+        "median": 55.11,
+        "max": 77.44
       },
       "recall_ms": {
-        "median": 44.953,
-        "max": 69.644
+        "median": 46.016,
+        "max": 67.386
       },
-      "stat_calls": 182,
-      "narrative_len": 2558,
+      "stat_calls": 183,
+      "narrative_len": 3130,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 4.042
+        "group_ms": 5.569
       },
       "hook_ms": {
-        "median": 114.254,
-        "max": 114.421
+        "median": 122.395,
+        "max": 124.111
+      },
+      "hook_first_ms": {
+        "median": 165.965,
+        "max": 169.079
       },
       "db_bytes": 970752,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": false,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     },
     {
       "n": 1000,
       "variant": "nopath",
       "construct_recall_ms": {
-        "median": 50.568,
-        "max": 70.701
+        "median": 53.646,
+        "max": 70.055
       },
       "recall_ms": {
-        "median": 41.804,
-        "max": 66.238
+        "median": 43.758,
+        "max": 45.264
       },
       "stat_calls": 0,
-      "narrative_len": 2054,
+      "narrative_len": 3169,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 4.108
+        "group_ms": 5.519
       },
       "hook_ms": {
-        "median": 114.228,
-        "max": 114.446
+        "median": 118.564,
+        "max": 120.958
+      },
+      "hook_first_ms": {
+        "median": 165.844,
+        "max": 169.116
       },
       "db_bytes": 970752,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": false,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     },
     {
       "n": 10000,
       "variant": "path",
       "construct_recall_ms": {
-        "median": 594.284,
-        "max": 607.906
+        "median": 571.063,
+        "max": 647.25
       },
       "recall_ms": {
-        "median": 488.79,
-        "max": 516.798
+        "median": 477.64,
+        "max": 479.674
       },
       "stat_calls": 1416,
-      "narrative_len": 3020,
+      "narrative_len": 3071,
       "group_stats": {
         "groups": 1103,
         "max_size": 44,
-        "group_ms": 48.012
+        "group_ms": 61.009
       },
       "hook_ms": {
-        "median": 615.488,
-        "max": 665.57
+        "median": 718.494,
+        "max": 721.433
+      },
+      "hook_first_ms": {
+        "median": 1189.254,
+        "max": 1202.026
       },
       "db_bytes": 9207808,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": true,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     },
     {
       "n": 10000,
       "variant": "nopath",
       "construct_recall_ms": {
-        "median": 581.677,
-        "max": 602.261
+        "median": 538.874,
+        "max": 545.777
       },
       "recall_ms": {
-        "median": 493.309,
-        "max": 511.648
+        "median": 472.154,
+        "max": 476.377
       },
       "stat_calls": 0,
-      "narrative_len": 2560,
+      "narrative_len": 3153,
       "group_stats": {
         "groups": 1103,
         "max_size": 44,
-        "group_ms": 45.83
+        "group_ms": 61.801
       },
       "hook_ms": {
-        "median": 615.462,
-        "max": 615.566
+        "median": 711.823,
+        "max": 715.271
+      },
+      "hook_first_ms": {
+        "median": 1172.363,
+        "max": 1225.373
       },
       "db_bytes": 9207808,
       "exceeds_soft": false,
       "exceeds_hard": false,
+      "exceeds_soft_first": true,
+      "exceeds_hard_first": false,
       "exceeds_group_ms": false
     }
   ],
   "first_n_exceeding_soft": null,
   "first_n_exceeding_hard": null,
+  "first_n_exceeding_soft_first": 10000,
+  "first_n_exceeding_hard_first": null,
   "group_first_n_exceeding_100ms": null,
   "first_n_exceeding_by_variant": {
     "soft": {
@@ -249,6 +288,14 @@
       "nopath": null
     },
     "group_ms": {
+      "path": null,
+      "nopath": null
+    },
+    "soft_first": {
+      "path": 10000,
+      "nopath": 10000
+    },
+    "hard_first": {
       "path": null,
       "nopath": null
     }

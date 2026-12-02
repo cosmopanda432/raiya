@@ -2,6 +2,17 @@
 
 LLM 不使用・決定論の入力 (乱数の種固定)。N 件の合成種子を持つ raiya.db (sqlite3) を自作の tmp に作り、
 recall を (a) 構築+1 回 (b) 構築済み engine で 1 回 (c) hook 子プロセスの壁時計 で計る。
+(c) は 2 つの相に分ける (Issue #15。#13 の後は「この session が life を始めたか」が raiya.db の表 session_lives に記され、
+毎回 reset() で記帳も消えるので、分けないと全部が「最初のプロンプト」になる):
+  - `hook_first_ms` = セッションの最初のプロンプト = reset() の直後の 1 回 (構築 + 照会の読む区間 + life を始める書く区間 + recall)。
+  - `hook_ms` = 2 回目以降のプロンプト = reset() の後、計時の外で同じ payload・同じ環境の本物の hook を 1 回走らせて
+    session_lives に記帳させ、その次の 1 回 (構築 + recall)。#13 より前の受領書の `hook_ms` と同じ意味。ただし準備の 1 回のせいで
+    manas_log に 1 行あり life が 1 つ進んでおり、state はバイト単位では同じでない。
+  - hook の待ちは timeout を渡さずに計る (timeout つきの待ちは子の終了の問い合わせが 50 ms 刻みで、値が約 63/113/163/213 ms の
+    段に切り上がる)。固まった子は HOOK_KILL_SECONDS 秒後に Timer が kill する。この変更より前の受領書 (2026-10-27 採取) の `hook_ms` は
+    50 ms の段へ切り上がった値なので、採り直した値と ms のまま比べられない。
+(a)(b) の `construct_recall_ms`・`recall_ms` と --logs の `breakdown` は engine.recall を直に呼び begin_life_for_session を
+通らないので、どちらの相でもない (値も測り方も変えていない)。
 所在の content に path を書いた版 (`path`: 偶数 id の実体だけ作る = 半分が休眠) と、path を
 書かない版 (`nopath`: stat 0 回の基準線) を同じ N・同じ乱数で作って並べる。
 
@@ -14,6 +25,7 @@ recall の経路を変えたときだけで、人が commit する。
 N=10k で group_ms > 100 ms なら キャッシュより先に seed_groups を直す (group_first_n_exceeding_100ms)。
 
 使い方: python3 scripts/recall_latency_harness.py [--out DIR] [--sizes 100,1000,10000] [--repeats 7] [--no-hook]
+(--no-hook なら hook_ms・hook_first_ms とそれらの exceeds_* は None。--out は必ず自作の dir に: 既定は receipts/)
 
 `--logs` (Issue #36/#37 の第一段): 種子数を固定 (既定 N=1000・`nopath`) し、imprint_log 表の行数と
 manas_log 表の注入ログ行数を振って recall の費用を測る。軸ごとに分け (片方 0) 、現実的な最悪の組も測り、
@@ -36,6 +48,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from unittest import mock
 
@@ -65,6 +78,15 @@ BUDGET_SOURCE = {
     "soft": "README.md:218/:314 「<1秒目安」、raiya/engine.py 「<1 秒の予算」",
     "hard": "raiya/hooks/settings.example.json の hook timeout 10 s、docs/設計書.md「同期・timeout 10s」",
 }
+HOOK_KILL_SECONDS = 120  # 固まった hook 子プロセスをこの秒数の後に kill する (計時の待ちの timeout ではない)
+HOOK_NOTE = ("hook_first_ms = セッションの最初のプロンプト (reset 直後の 1 回: 構築 + 照会の読む区間 + life を始める書く区間 + recall)。"
+             "hook_ms = 2 回目以降のプロンプト (計時の外で同じ hook を 1 回走らせて session_lives に記帳させた後の 1 回: 構築 + recall。"
+             "#13 より前の受領書と同じ意味)。exceeds_*_first は hook_first_ms で、exceeds_* は hook_ms で判定する。"
+             "construct_recall_ms・recall_ms・breakdown は engine.recall を直に呼び、どちらの相でもない。"
+             "2 回目以降の state は、準備の 1 回のせいで manas_log に 1 行あり life が 1 つ進んでおり、#13 より前の受領書の state とバイト単位では同じでない。"
+             "hook の待ちは timeout を渡さずに計る (子が固まったときは {}秒後に kill)。timeout つきの待ちは終了の問い合わせが 50 ms 刻みで、"
+             "値が約 63/113/163/213 ms の段に切り上がる。この変更より前の受領書 (2026-10-27 採取) の hook_ms は 50 ms の段へ切り上がった値なので、"
+             "採り直した値と ms のまま比べられない。").format(HOOK_KILL_SECONDS)
 VARIANTS = ("path", "nopath")
 NOPATH_CONTENT = "資料は共有の場所にある。"
 
@@ -214,24 +236,72 @@ def _hook_env(case):
     return env
 
 
-def _time_hook(case):
+HOOK_SESSION_ID = "bench"
+HOOK_ARGV = [sys.executable, "-m", "raiya.hooks.claude_code", "recall"]
+
+
+def _run_hook(case):
+    """本物の hook (recall) を子プロセスで 1 回。壁時計の ms を返す。state は触らない (reset は呼び手)。"""
     payload = json.dumps(
-        {"session_id": "bench", "prompt": case.prompt, "cwd": case.p0, "hook_event_name": "UserPromptSubmit"},
+        {"session_id": HOOK_SESSION_ID, "prompt": case.prompt, "cwd": case.p0, "hook_event_name": "UserPromptSubmit"},
         ensure_ascii=False,
     )
-    case.reset()
-    t0 = time.perf_counter()
-    subprocess.run(
-        [sys.executable, "-m", "raiya.hooks.claude_code", "recall"],
-        input=payload,
+    # 計時の待ちには timeout を渡さない: timeout つきの待ち (subprocess.run(timeout=)・wait(timeout=)) は子の終了を
+    # 間隔 (1 ms から倍々・50 ms で頭打ち) を空けて問い合わせるので、時間が約 63/113/163/213 ms の段に切り上がる。
+    # 固まった子の守りは、別の thread の Timer が HOOK_KILL_SECONDS 後に子を kill する形で残す。
+    t0 = time.perf_counter()  # 子の起動 (fork/exec) も計時の中に入れる (#13 より前の hook_ms と同じ区間)
+    proc = subprocess.Popen(
+        HOOK_ARGV,
+        stdin=subprocess.PIPE,
         text=True,
         env=_hook_env(case),
         cwd=BASE_DIR,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=120,
     )
-    return (time.perf_counter() - t0) * 1000.0
+    killed = threading.Event()
+
+    def _kill():
+        killed.set()
+        proc.kill()
+
+    timer = threading.Timer(HOOK_KILL_SECONDS, _kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        proc.communicate(payload)
+        ms = (time.perf_counter() - t0) * 1000.0
+    except BaseException:
+        proc.kill()  # 元の subprocess.run と同じく、どの例外でも子を残さない
+        proc.wait()
+        raise
+    finally:
+        timer.cancel()
+    if killed.is_set():
+        raise subprocess.TimeoutExpired(HOOK_ARGV, HOOK_KILL_SECONDS)
+    return ms
+
+
+def _prepare_first(case):
+    """最初のプロンプトの前: 合成直後の state (session_lives に記帳なし)。"""
+    case.reset()
+
+
+def _prepare_later(case):
+    """2 回目以降の前: reset の後、計時の外で本物の hook を 1 回走らせ、session_lives に記帳させる。"""
+    case.reset()
+    _run_hook(case)
+
+
+def _time_hook(case, phase):
+    """phase = "first" (最初のプロンプト) / "later" (2 回目以降)。準備は計時の外、計るのは hook 1 回。"""
+    if phase == "first":
+        _prepare_first(case)
+    elif phase == "later":
+        _prepare_later(case)
+    else:
+        raise ValueError("phase は first / later: {!r}".format(phase))
+    return _run_hook(case)
 
 
 def _group_stats(case, repeats):
@@ -281,13 +351,17 @@ def measure_case(case, repeats, with_hook):
     narrative_len = _narrative_len(case)
     group_stats = _group_stats(case, repeats)
     hook = []
+    hook_first = []
     if with_hook:
-        _time_hook(case)  # 空回し
-        hook = [_time_hook(case) for _ in range(HOOK_REPEATS)]
+        _time_hook(case, "first")  # 空回し (相ごとに 1 回)
+        hook_first = [_time_hook(case, "first") for _ in range(HOOK_REPEATS)]
+        _time_hook(case, "later")
+        hook = [_time_hook(case, "later") for _ in range(HOOK_REPEATS)]
     case.reset()
     c_med, c_max = _median_max(construct_ms)
     r_med, r_max = _median_max(recall_ms)
     h_med, h_max = _median_max(hook)
+    f_med, f_max = _median_max(hook_first)
     return {
         "construct_recall_ms": {"median": c_med, "max": c_max},
         "recall_ms": {"median": r_med, "max": r_max},
@@ -295,9 +369,12 @@ def measure_case(case, repeats, with_hook):
         "narrative_len": narrative_len,
         "group_stats": group_stats,
         "hook_ms": {"median": h_med, "max": h_max} if with_hook else None,
+        "hook_first_ms": {"median": f_med, "max": f_max} if with_hook else None,
         "db_bytes": case.db_bytes,
         "exceeds_soft": (h_med > SOFT_MS) if with_hook else None,
         "exceeds_hard": (h_max > HARD_MS) if with_hook else None,
+        "exceeds_soft_first": (f_med > SOFT_MS) if with_hook else None,
+        "exceeds_hard_first": (f_max > HARD_MS) if with_hook else None,
         "exceeds_group_ms": group_stats["group_ms"] > GROUP_MS_LIMIT,
     }
 
@@ -487,6 +564,7 @@ def measure_logs_case(case, repeats, with_hook):
     row = measure_case(case, repeats, with_hook)
     row.pop("exceeds_soft", None)
     row.pop("exceeds_hard", None)
+    row.pop("exceeds_hard_first", None)
     row["exceeds_soft"] = (row["hook_ms"]["median"] > SOFT_MS) if with_hook else (row["recall_ms"]["median"] > SOFT_MS)
     row["breakdown"] = _breakdown(case, repeats)
     case.reset()
@@ -569,6 +647,7 @@ def _run_logs(n, imprint_sizes, manas_sizes, combos, repeats, with_hook, quiet_c
                 "manas_row_bytes_target": MANAS_ROW_BYTES,
                 "row_jitter": ROW_JITTER,
                 "with_hook": with_hook,
+                "hook_note": HOOK_NOTE,
                 "breakdown_note": "load_ms = 区間の入口の読み (全ストア)、flush_ms = 差分の書き込み (変わった行だけ UPDATE / 追記行だけ INSERT)、"
                                   "commit_ms = COMMIT (synchronous=FULL の fsync を含む)。rest_ms = 回ごとの (計器つき recall - (load + flush + commit)) の中央値。"
                                   "recall は書く区間を 1 つだけ持つ (sections=1)。manas_log の追記 1 行と、発芽した種子の観測欄の更新だけが書かれる。"
@@ -645,6 +724,10 @@ def _run(sizes, repeats, with_hook):
         first_group_by = {v: _first_exceeding([r for r in rows if r["variant"] == v], "exceeds_group_ms")
                           for v in VARIANTS}
         first_hard_by = {v: _first_exceeding([r for r in rows if r["variant"] == v], "exceeds_hard") for v in VARIANTS}
+        first_soft_first_by = {v: _first_exceeding([r for r in rows if r["variant"] == v], "exceeds_soft_first")
+                               for v in VARIANTS}
+        first_hard_first_by = {v: _first_exceeding([r for r in rows if r["variant"] == v], "exceeds_hard_first")
+                               for v in VARIANTS}
         return {
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "environment": {
@@ -664,15 +747,21 @@ def _run(sizes, repeats, with_hook):
                 "project_mix": [[k, w] for k, w in PROJECT_MIX],
                 "variants": list(VARIANTS),
                 "with_hook": with_hook,
+                "hook_note": HOOK_NOTE,
             },
             "budget": {"soft_ms": SOFT_MS, "hard_ms": HARD_MS, "group_ms": GROUP_MS_LIMIT, "source": BUDGET_SOURCE},
             "rows": rows,
             "first_n_exceeding_soft": min((v for v in first_soft_by.values() if v is not None), default=None),
             "first_n_exceeding_hard": min((v for v in first_hard_by.values() if v is not None), default=None),
+            "first_n_exceeding_soft_first": min((v for v in first_soft_first_by.values() if v is not None),
+                                                default=None),
+            "first_n_exceeding_hard_first": min((v for v in first_hard_first_by.values() if v is not None),
+                                                default=None),
             "group_first_n_exceeding_100ms": min((v for v in first_group_by.values() if v is not None),
                                                  default=None),
             "first_n_exceeding_by_variant": {"soft": first_soft_by, "hard": first_hard_by,
-                                             "group_ms": first_group_by},
+                                             "group_ms": first_group_by,
+                                             "soft_first": first_soft_first_by, "hard_first": first_hard_first_by},
         }
     finally:
         shutil.rmtree(root, ignore_errors=True)
