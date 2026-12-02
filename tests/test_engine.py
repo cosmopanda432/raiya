@@ -609,10 +609,10 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertEqual([t.project for t in eng.ledger.unconsolidated()], ["/home/dev/raiya", None])
 
     def test_audit_reports_ledger_warning(self):
-        """壊れた台帳の行を観測できる唯一の窓口が audit であること。
+        """壊れた台帳の行を engine から観測する窓口が audit であること (CLI の起動時の警告も audit を呼ぶ、#17)。
 
         壊れた行の warning は最初の行走査で確定する = `MemoryEngine.__init__` が集める
-        `warnings` には載らない。audit は `count()`/`pending_count()` で行を読むので、
+        `warnings` には載らない (構築時の区間は台帳を読まない)。audit は `count()`/`pending_count()` で行を読むので、
         `ledger_warning` を読む時点では確定している。
         """
         eng = MemoryEngine(state_dir=self.tmpdir)
@@ -625,6 +625,16 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertIsNotNone(audit["ledger_warning"])
         self.assertIn("台帳の読めない行", audit["ledger_warning"])
         self.assertEqual(audit["ledger"]["turns"], 1)  # 壊れた行だけ読み飛ばす
+
+    def test_engine_warnings_carry_no_ledger_warning_in_either_construction_but_audit_does(self):
+        # #17 (裁定 B+): 構築時の区間は台帳を読まないので warnings に台帳の項は無い (new_life の両方)。台帳の警告は audit() にある。
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("猫が好きです", "いいですね")
+        add_ledger_body(self.tmpdir, "{not json")
+        for new_life in (False, True):
+            fresh = MemoryEngine(state_dir=self.tmpdir, new_life=new_life)
+            self.assertEqual(fresh.warnings, [])
+            self.assertIn("台帳の読めない行", fresh.audit()["ledger_warning"])
 
     def test_record_turn_from_stale_engine_does_not_rewind_cursor(self):
         # 多重書き手 pin: 台帳の meta を in-memory に持ったままの engine_a が、

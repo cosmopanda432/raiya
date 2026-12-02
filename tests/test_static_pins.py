@@ -3544,8 +3544,8 @@ class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
     # consolidate の 2 区間 (読む区間は窓、書く区間は consolidated_upto と mark_consolidated)。
     # 触れない区間 (False 側): 種子・manas だけ読み書きする動詞と begin 系・読む動詞 (injection_log など)。
     EXPECTED_ROWS = {
-        ("__init__", 0): ("_locked", False, True),       # 既知の欠陥の行 (下の KNOWN_DEFECTS)
-        ("__init__", 1): ("_read_locked", False, True),  # 同上
+        ("__init__", 0): ("_locked", False, False),      # alaya.begin_new_life と警告 (alaya・manas) だけ。台帳の警告は読まない (#17、裁定 B+ 2026-12-02)
+        ("__init__", 1): ("_read_locked", False, False), # alaya.current_life と警告 (alaya・manas) だけ (同上)
         ("audit", 0): ("_read_locked", True, True),
         ("begin_life_for_session", 0): ("_read_locked", False, False),  # alaya.session_began だけ (session_lives は台帳でない)
         ("begin_life_for_session", 1): ("_locked", False, False),       # alaya.begin_life_for_session だけ
@@ -3567,16 +3567,15 @@ class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
         ("seed_provenance", 0): ("_read_locked", True, True),
         ("withdraw_seed", 0): ("_locked", True, True),
     }
-    # 既知の欠陥 (Issue #17、表示だけ): `__init__` の 2 区間 (`_begin`・`_current`) は `with_ledger` が無いのに、入れ子の補助
-    # `_snapshot_warnings` が `self.ledger.warning` を読む。台帳が読み込まれないので値はいつも None で、`self.warnings` から台帳の警告が落ちる。
-    # 利用者の裁定でコードは直さない。Issue #17 が決まるまでこの 2 行を例外として載せる (直したら表の行と KNOWN_DEFECTS を一緒に直す)。
-    KNOWN_DEFECTS = [("__init__", 0), ("__init__", 1)]
+    # `__init__` の 2 区間 (`_begin`・`_current`) は台帳を読まない (Issue #17、2026-12-02 に裁定 B+ で閉じた): 入れ子の補助 `_snapshot_warnings` は
+    # alaya・manas の警告だけを集め、台帳の警告は `audit()["ledger_warning"]` で見る (raiya-inspect・raiya-correct が起動時に audit を呼んで出す)。
+    # 例外の行は無い。op が台帳に触れる区間は全部 with_ledger=True。
 
     def test_sections_per_call_with_their_with_ledger_and_whether_their_op_touches_the_ledger(self):
         self.assertEqual(_section_rows_src(_engine_src()), self.EXPECTED_ROWS)
 
-    def test_every_op_that_touches_the_ledger_loads_it_except_the_known_defect(self):
-        self.assertEqual(_ledger_rule_violations(_section_rows_src(_engine_src())), self.KNOWN_DEFECTS)
+    def test_every_op_that_touches_the_ledger_loads_it(self):
+        self.assertEqual(_ledger_rule_violations(_section_rows_src(_engine_src())), [])
 
     # --- 検出器の自己確認 ---
     V5_SRC = (

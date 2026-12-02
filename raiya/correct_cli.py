@@ -26,7 +26,7 @@ from . import config
 from .alaya import VALID_KINDS, VALID_POLARITIES
 from .engine import MemoryEngine, StateNeedsMigration, StateUnreadable, WithdrawalRefused, resolve_state_dir
 from .storage import state_status
-from .inspect_cli import _esc  # 記録された文字列の端末出力用 (inspect と同じ。inspect_cli は backend を読まない)
+from .inspect_cli import _esc, _print_ledger_warning  # 記録された文字列の端末出力用 (inspect と同じ。inspect_cli は backend を読まない)
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -155,6 +155,7 @@ def main(argv=None):
         return EXIT_USAGE
     for warning in engine.warnings:
         print("{}: 警告: {}".format(PROG, _esc(warning.strip())), file=sys.stderr)
+    _print_ledger_warning(engine, PROG, _esc)  # 台帳の警告 (#17)。読めなくても動詞は走る (fail-soft)
     try:
         if args.command == "withdraw":
             result = engine.withdraw_seed(args.seed_id, args.by, args.reason, args.ledger_ids, args.spans)

@@ -91,6 +91,7 @@ DB 単位の異常 (SQLite として開けない・`application_id` が違う・
 - 壊れた行 (JSON でない/型が不正) は読み飛ばされ、その事実は `audit()` の
   `ledger_warning` (MCP なら `memory_audit`) で観測できる。行の走査は遅延するので、
   この警告は `MemoryEngine` の構築時ではなく台帳の行を読む動詞の時点で確定する。
+  `raiya-inspect` (`serve`・`debug` を除く) と `raiya-correct` は、起動時に `audit()` を呼んでこの警告も stderr に `警告: …` の 1 行で出す (`--json` の stdout は変わらない)。台帳の警告の読み (audit) が `StateUnreadable` で落ちたとき (台帳の meta・ページに限らず、quick_check が見つけた破損を含む) は `警告: 台帳の警告を読めず category=…` の 1 行だけを出し、コマンドは続ける (終了コード・stdout・動詞の実行は変わらない)。
 - 機密を含むセッションでは `RAIYA_HOOKS=0` を立てて hooks ごと止めること。既に書かれた
   台帳の扱い (退避・削除・暗号化されたディスクへの配置) は operator の責任範囲で、
   raiya はファイルの寿命について何も面倒を見ない。`raiya.db` と `raiya.db.bak` の両方に本文が入る。

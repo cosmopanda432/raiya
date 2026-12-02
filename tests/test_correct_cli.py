@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from raiya import config, correct_cli, sansho  # noqa: E402
 from raiya.alaya import AlayaStore, WithdrawalRefused, is_withdrawn, plant_precheck  # noqa: E402
 from raiya.engine import INJECT_DISPOSITIONS_ENV, MemoryEngine  # noqa: E402
-from tests._state_fixture import alaya_store_at, mutate, table_bodies, table_digest  # noqa: E402
+from tests._state_fixture import add_ledger_body, alaya_store_at, meta_value, mutate, set_meta, table_bodies, table_digest  # noqa: E402
 from raiya import storage  # noqa: E402
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -513,6 +514,61 @@ class TestReplaceFailureAndWindowValidation(_Case):
             with self.assertRaises(ValueError):
                 self.engine().replace_seed(1, "太郎", "r", [1], [], dict(self.PROPOSAL), window_ledger_ids=bad)
         self.assertEqual(before, self.digest_no_lock())
+
+
+class TestLedgerWarningOnStderr(_Case):
+    """#17 (裁定 B+): 台帳の警告は構築時に確定しないので、CLI が audit() で読んで動詞の前に stderr へ出す。
+    警告の読みが StateUnreadable で落ちても警告 1 行だけ出して動詞は走る (fail-soft、裁定 2026-12-02)。"""
+
+    def _withdraw_then_restore(self, break_meta):
+        _run(["--state-dir", self.state, "withdraw", "1", "--by", "太郎", "--reason", "古い", "--ledger-id", "1"])
+        if break_meta:
+            set_meta(self.state, "ledger.next_id", "x")
+        before_ledger = table_digest(self.state)["ledger"]
+        code, out, err = _run(["--state-dir", self.state, "restore", "1", "--by", "太郎", "--reason", "戻す"])
+        return code, out, err, before_ledger
+
+    def test_healthy_ledger_prints_no_ledger_warning(self):
+        code, out, err, _ = self._withdraw_then_restore(False)
+        self.assertEqual(code, 0)
+        self.assertNotIn("警告", err)
+
+    def test_withdraw_prints_ledger_warning_on_stderr(self):
+        add_ledger_body(self.state, "{not json", row_id=99)
+        code, _, err = _run(["--state-dir", self.state, "withdraw", "1", "--by", "太郎", "--reason", "古い", "--ledger-id", "1"])
+        self.assertEqual(code, 0)
+        warns = [l for l in err.splitlines() if l.startswith("raiya-correct: 警告: ")]
+        self.assertEqual(len(warns), 1)
+        self.assertIn("台帳の読めない行", warns[0])
+
+    def test_ledger_warning_read_does_not_swallow_other_exceptions(self):
+        with mock.patch.object(MemoryEngine, "audit", side_effect=RuntimeError("x")):
+            with self.assertRaises(RuntimeError):
+                _run(["--state-dir", self.state, "withdraw", "1", "--by", "太郎", "--reason", "古い", "--ledger-id", "1"])
+
+    def test_quick_check_failure_keeps_the_verb_running(self):
+        err = sqlite3.DatabaseError("database disk image is malformed")
+        with mock.patch.object(storage.SqliteBackend, "_quick_check_raw", side_effect=err):
+            code, _, serr = _run(["--state-dir", self.state, "withdraw", "1", "--by", "太郎", "--reason", "古い", "--ledger-id", "1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(serr.splitlines(), ["raiya-correct: 警告: 台帳の警告を読めず category=corrupt"])
+        self.assertTrue(is_withdrawn(self.load_seeds()[1]))
+
+    def test_unreadable_ledger_meta_warns_once_and_the_verb_still_runs(self):
+        code0, out0, _, _ = self._withdraw_then_restore(False)
+        self.tearDown()
+        self.setUp()
+        code, out, err, before_ledger = self._withdraw_then_restore(True)
+        # stdout の `    時刻: ` の行は実行ごとに (秒の単位で) 変わるので、1 行ずつあることを見て除いてから比べる
+        for text in (out0, out):
+            self.assertEqual(sum(l.startswith("    時刻: ") for l in text.splitlines()), 1)
+        mask = lambda text: [l for l in text.splitlines() if not l.startswith("    時刻: ")]
+        self.assertEqual((code, mask(out)), (code0, mask(out0)))
+        self.assertEqual(code, 0)
+        self.assertEqual(err.splitlines(), ["raiya-correct: 警告: 台帳の警告を読めず category=bad_meta"])
+        self.assertFalse(is_withdrawn(self.load_seeds()[1]))  # 動詞は走り、種子は戻った
+        self.assertEqual(table_digest(self.state)["ledger"], before_ledger)  # 壊れた台帳は書き直さない
+        self.assertEqual(meta_value(self.state, "ledger.next_id"), "x")
 
 
 class TestExitCodesAndNoFallback(_Case):

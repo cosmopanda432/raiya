@@ -701,6 +701,19 @@ def _cmd_serve(state_dir, args):
 _COMMANDS = {"show": _cmd_show, "injected": _cmd_injected, "why": _cmd_why, "explain": _cmd_explain}
 
 
+def _print_ledger_warning(engine, prog, esc):
+    """台帳の警告は構築時には確定しない (構築時の区間は台帳を読まない) ので、audit() の区間で読んで stderr に出す (#17)。
+    この読みは警告のためだけ: StateUnreadable (台帳の meta・ページに限らず、quick_check が見つけた破損を含む) は category だけを 1 行出して続ける (コマンドの終了コード・stdout は変えない、裁定 2026-12-02)。
+    raiya-correct も同じ形で呼ぶ。この 1 呼び出しだけを囲み、ほかの例外は握らない。"""
+    try:
+        ledger_warning = engine.audit()["ledger_warning"]
+    except StateUnreadable as e:
+        print("{}: 警告: 台帳の警告を読めず category={}".format(prog, e.category), file=sys.stderr)
+        return
+    if ledger_warning is not None:
+        print("{}: 警告: {}".format(prog, esc(ledger_warning.strip())), file=sys.stderr)
+
+
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     # 設定ファイルは state dir の外・読むだけ。報告は stderr (state dir には何も書かない)。
@@ -719,6 +732,7 @@ def main(argv=None):
         engine = MemoryEngine(state_dir=state_dir, new_life=False)
         for warning in engine.warnings:
             print("raiya-inspect: 警告: {}".format(warning.strip()), file=sys.stderr)
+        _print_ledger_warning(engine, "raiya-inspect", lambda s: s)
         return _COMMANDS[args.command](engine, args)
     except StateUnreadable as e:
         print("raiya-inspect: 状態DB 読めず category={} (何も書かずに終了)".format(e.category), file=sys.stderr)

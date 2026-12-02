@@ -34,7 +34,7 @@ from raiya.snapshot import write_state  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from raiya import storage  # noqa: E402
 from tests._state_fixture import (  # noqa: E402
-    alaya_store_at, clear_state, edit_ledger_rows, mutate, ro, set_meta, table_bodies, table_digest,
+    add_ledger_body, alaya_store_at, clear_state, edit_ledger_rows, mutate, ro, set_meta, table_bodies, table_digest,
 )
 
 try:
@@ -689,6 +689,71 @@ class TestShowCli(_StateCase):
         self.assertEqual(self.run_cli("show", "--kind", "不明")[0], 2)
         # 表示は古い行を書き換えない (E8)
         self.assertNotIn("kind", json.loads(table_bodies(self.state, "seeds", order="pos")[3]))
+
+
+class TestLedgerWarningOnStderr(_StateCase):
+    """#17 (裁定 B+): 台帳の警告は構築時に確定しないので、CLI が audit() で読んで起動時に stderr へ出す。stdout は変えない。"""
+
+    def setUp(self):
+        super().setUp()
+        _write_state(self.state, [_seed(1, ["猫"])])
+
+    def test_show_prints_ledger_warning_once_on_stderr_and_stdout_is_unchanged(self):
+        code0, out0, err0 = self.run_cli("show")
+        code1, out1, err1 = self.run_cli("--json", "show")
+        self.assertEqual((code0, err0), (0, ""))  # 健全な台帳では警告なし
+        self.assertEqual(err1, "")
+        add_ledger_body(self.state, "{not json")
+        code, out, err = self.run_cli("show")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, out0)
+        self.assertEqual(len([l for l in err.splitlines() if l.startswith("raiya-inspect: 警告: ")]), 1)
+        self.assertIn("台帳の読めない行", err)
+        jcode, jout, jerr = self.run_cli("--json", "show")
+        self.assertEqual(jout, out1)
+        self.assertIn("台帳の読めない行", jerr)
+
+
+class TestLedgerWarningReadFailsSoft(_StateCase):
+    """#17 (裁定 2026-12-02): 警告の読み (audit) が StateUnreadable でも、コマンドは続き、警告は category だけの 1 行。"""
+
+    def setUp(self):
+        super().setUp()
+        _write_state(self.state, [_seed(1, ["猫"])])
+
+    def test_ledger_warning_read_does_not_swallow_other_exceptions(self):
+        with mock.patch.object(MemoryEngine, "audit", side_effect=RuntimeError("x")):
+            with self.assertRaises(RuntimeError):
+                self.run_cli("show")
+
+    def test_quick_check_failure_keeps_the_command_running(self):
+        code0, out0, _ = self.run_cli("show")
+        err = sqlite3.DatabaseError("database disk image is malformed")
+        with mock.patch.object(storage.SqliteBackend, "_quick_check_raw", side_effect=err):
+            code, out, serr = self.run_cli("show")
+        self.assertEqual((code, out), (code0, out0))
+        self.assertEqual(serr.splitlines(), ["raiya-inspect: 警告: 台帳の警告を読めず category=corrupt"])
+
+    def test_bad_ledger_meta_keeps_show_output_and_exit_code_and_warns_once(self):
+        code0, out0, err0 = self.run_cli("show")
+        jcode0, jout0, jerr0 = self.run_cli("--json", "show")
+        self.assertEqual((code0, err0, jerr0), (0, "", ""))
+        set_meta(self.state, "ledger.next_id", "x")
+        before = table_digest(self.state)
+        code, out, err = self.run_cli("show")
+        jcode, jout, jerr = self.run_cli("--json", "show")
+        self.assertEqual((code, out), (code0, out0))
+        self.assertEqual((jcode, jout), (jcode0, jout0))
+        self.assertEqual(err.splitlines(), ["raiya-inspect: 警告: 台帳の警告を読めず category=bad_meta"])
+        self.assertEqual(jerr.splitlines(), ["raiya-inspect: 警告: 台帳の警告を読めず category=bad_meta"])
+        self.assertEqual(table_digest(self.state), before)
+
+    def test_debug_builds_no_engine_and_prints_no_ledger_warning(self):
+        add_ledger_body(self.state, "{not json")
+        code, _, err = self.run_cli("debug")
+        self.assertEqual(code, 0)
+        self.assertNotIn("警告:", err)
+        self.assertNotIn("台帳", err)
 
 
 class TestShowWhyRendering(_StateCase):

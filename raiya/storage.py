@@ -741,7 +741,14 @@ class SqliteBackend:
         self._backup_requested = True
 
     def quick_check(self):
-        """区間の接続で `PRAGMA quick_check`。ok なら None、そうでなければ警告文 (audit が alaya_warning へ出す)。"""
+        """区間の接続で `PRAGMA quick_check`。ok なら None、そうでなければ警告文 (audit が alaya_warning へ出す)。
+        実行が sqlite3.Error で落ちたら、隣の読み手と同じく `StateUnreadable` にして上げる (#17、裁定 2026-12-02 (a))。"""
+        try:
+            return self._quick_check_raw()
+        except sqlite3.Error as e:
+            raise self._unreadable(e) from e
+
+    def _quick_check_raw(self):
         conn = self._conn
         if conn is None:
             raise RuntimeError("quick_check は区間の中で呼ぶ")
@@ -855,7 +862,7 @@ class SqliteBackend:
         bak = os.path.join(self.state_dir, BAK_NAME)
         tmp = bak + ".tmp"
         try:
-            bad = self.quick_check()
+            bad = self._quick_check_raw()  # 包まない版: backup_error の文言 (例外クラス名) を変えない
             if bad is not None:
                 self.backup_error = "quick_check が ok でないため raiya.db.bak を更新しません"
                 return

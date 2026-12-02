@@ -164,12 +164,13 @@ class MemoryEngine:
         self._backend = storage.SqliteBackend(self.state_dir)
         with self._backend.lock():
             self.alaya, self.manas, self.ledger = self._backend.open_stores()
-        # 構築時点の snapshot のみ。呼び出しごとの警告は recall() / audit() の戻り値
-        # (alaya_warning / manas_warning / ledger_warning / imprint_log_warning) を見る。
+        # 構築時点の snapshot のみ (alaya・manas の警告だけ)。構築時の区間は台帳を読まない (recall は台帳を読まない) ので、
+        # 台帳の警告はここに載らない。台帳の警告は audit() の `ledger_warning` で見る (#17、裁定 B+)。
+        # 呼び出しごとの警告は recall() / audit() の戻り値 (alaya_warning / manas_warning / ledger_warning / imprint_log_warning) を見る。
         self.warnings = []
 
         def _snapshot_warnings():
-            self.warnings = [w for w in (self.alaya.warning, self.manas.warning, self.ledger.warning) if w]
+            self.warnings = [w for w in (self.alaya.warning, self.manas.warning) if w]
 
         if new_life:
             # begin_new_life() は動詞途中で保存しない。構築時は 1 つの書く区間で生を進めて COMMIT する。
@@ -595,8 +596,9 @@ class MemoryEngine:
 
         `ledger_warning`: 台帳の fail-soft 警告 (読めない本文を読み飛ばした/移行時に読めなかった行がある)。壊れた行の warning は最初の行走査で確定するため
         (`LedgerStore` の docstring)、構築時点では未確定でも、この動詞が
-        `count()`/`unconsolidated_bases()` で行を読む時点までには確定している = audit が
-        「台帳が壊れていないか」を観測できる唯一の窓口になる。
+        `count()`/`unconsolidated_bases()` で行を読む時点までには確定している = audit は
+        台帳が壊れていないかを観測できる窓口になる (`compact` も `ledger_warning` を返す。
+        `raiya-inspect` / `raiya-correct` は起動時にこの動詞を呼んで stderr に出す、#17)。
         """
 
         def _op():

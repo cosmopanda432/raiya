@@ -466,6 +466,17 @@ class TestRowLevelWarnings(_Case):
             self.assertIn("quick_check", eng.audit()["alaya_warning"])
         self.assertIsNone(eng.audit()["alaya_warning"])
 
+    def test_quick_check_wraps_sqlite_errors_into_state_unreadable(self):
+        """#17 (裁定 2026-12-02 (a)): quick_check の実行が sqlite3.Error で落ちたら StateUnreadable (隣の読み手と同じ)。"""
+        eng = self.engine()
+        err = sqlite3.DatabaseError("database disk image is malformed")
+        with mock.patch.object(storage.SqliteBackend, "_quick_check_raw", side_effect=err):
+            with self.assertRaises(storage.StateUnreadable) as cm:
+                eng.audit()
+        self.assertEqual(cm.exception.category, "corrupt")
+        self.assertIsInstance(cm.exception.__cause__, sqlite3.DatabaseError)
+        self.assertIsNone(eng.audit()["alaya_warning"])
+
     def test_quick_check_outside_a_section_is_a_programming_error(self):
         backend = storage.SqliteBackend(self.state)
         with self.assertRaises(RuntimeError):
@@ -756,10 +767,27 @@ class TestBackup(_Case):
         first = _file_digest(self.state)["raiya.db.bak"]
         eng.record_turn("犬が好きです 犬", "了解", session_id="s")
         notes = []
-        with mock.patch.object(storage.SqliteBackend, "quick_check", return_value="bad"):
+        with mock.patch.object(storage.SqliteBackend, "_quick_check_raw", return_value="bad"):
             self.consolidate(eng, raw="[]", notes=notes)
         self.assertEqual(_file_digest(self.state)["raiya.db.bak"], first)
         self.assertTrue(any("raiya.db.bak" in n for n in notes))
+
+    def test_backup_keeps_old_bak_and_notes_when_quick_check_raises(self):
+        """quick_check の実行が落ちても、バックアップは HEAD と同じ: 古い .bak を守り、backup_error は例外クラス名 (DatabaseError) だけ、統合は COMMIT 済み。"""
+        eng = self.engine()
+        eng.record_turn("猫が好きです/ 猫", "了解", session_id="s")
+        self.consolidate(eng)
+        first = _file_digest(self.state)["raiya.db.bak"]
+        eng.record_turn("犬が好きです 犬", "了解", session_id="s")
+        notes = []
+        err = sqlite3.DatabaseError("database disk image is malformed")
+        with mock.patch.object(storage.SqliteBackend, "_quick_check_raw", side_effect=err):
+            result = self.consolidate(eng, raw="[]", notes=notes)
+        self.assertIsNone(result["skipped"])
+        self.assertEqual(_file_digest(self.state)["raiya.db.bak"], first)
+        self.assertTrue(any("raiya.db.bak の作成に失敗しました (DatabaseError)" in n for n in notes))
+        self.assertFalse(any("malformed" in n for n in notes))
+        self.assertEqual(self.engine().audit()["ledger"]["consolidated_upto"], 2)
 
     def test_backup_failure_goes_to_notes_and_does_not_change_the_result(self):
         eng = self.engine()
