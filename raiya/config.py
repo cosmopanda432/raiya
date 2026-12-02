@@ -242,7 +242,10 @@ _memo = {}
 
 
 def get():
-    """1 プロセス 1 回のメモ化。キーは config_path(os.environ) の結果 (変わったときだけ読み直す)。"""
+    """1 プロセス 1 回のメモ化。キーは _resolve(os.environ) の結果 = 設定ファイルの path とその出どころ。
+    読み直すのはこのキーが変わったときだけで、ファイルの中身 (mtime・大きさ) は見ない: 同じ path のファイルを
+    書き換えても、プロセスを起こし直すまで前の値を返す (#18、裁定 2026-12-02: 仕様。hooks と 1 回で終わる CLI の動詞は
+    起動ごとに読む。長く動くプロセス = MCP サーバー・対話中の raiya-cli・raiya-inspect serve・埋め込みの engine は起こし直す)。"""
     path, source = _resolve(os.environ)
     key = (path, source)
     cfg = _memo.get(key)

@@ -101,7 +101,10 @@ llm:
   `./state` へ落とさず止める (hooks は何も書かずに exit 0、`raiya-cli` / `raiya-mcp-server` / `raiya-inspect` は
   stderr に 1 行書いて exit 2)。
 - 設定ファイルは通常ファイルで 1 MiB 以下であること (FIFO などは `unreadable` として全体を捨てる)。
-- 1 プロセスにつき 1 回、起動時に読む (hooks は 1 起動ごと)。
+- 1 プロセスにつき 1 回、最初に使うときに読む (hooks と、1 回で終わる CLI の動詞 = `raiya-inspect show` など・`raiya-correct` は
+  1 起動ごと)。その後は同じファイルを書き換えても読み直さない (読み直すのは、上の「置き場所」の探索で決まる path か
+  その出どころが変わったときだけ)。長く動くプロセス (MCP サーバー、対話中の `raiya-cli`、`raiya-inspect serve`、
+  `MemoryEngine` を埋め込んだプログラム) は、設定を書き換えたら起こし直す。
 
 `backend.py` は CLI/hooks モード専用 (`engine.propose()`・`engine.consolidate()` と
 `cli.py` の `/内観` からのみ呼ばれる)。facade の決定論動詞はこの環境変数群に一切依存しない。
