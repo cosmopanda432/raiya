@@ -95,6 +95,10 @@ SECTION_GRANTS = {
                 "alaya_meta": frozenset({"next_id", "next_quarantine_id"})},
 }
 
+# 持続層の種子の値の向き (形式検証 R7、2c)。書く区間の flush が、変わった既存の行ごとに旧い本文と比べる欄。
+SEED_DIRECTION_FIELDS = frozenset({"history", "strength", "content", "conditions", "sansho", "polarity",
+                                   "superseded_by", "withdrawn", "evidences"})
+
 # テスト用: 読む区間を閉じる直前に `conn.total_changes` を渡す (P16: 同値 UPDATE はバイトを変えないので、
 # 「読む動詞は書かない」は sha256 に加えてこれが 0 であることでも確かめる)。None なら呼ばない。
 READ_CLOSE_HOOK = None
@@ -554,6 +558,68 @@ def alaya_meta_changes(state, snap_meta):
     )
 
 
+def direction_checked(grant):
+    """grant の書く欄が値の向きの欄と交わるなら真 (standalone = None は照合しない)。交わらない区間では、どの規則の前提も偽になる。"""
+    return grant is not None and bool(SECTION_GRANTS[grant]["seed_fields"] & SEED_DIRECTION_FIELDS)
+
+
+def _field_changed(old, seed, name):
+    a = old.get(name, _ABSENT)
+    b = seed.get(name, _ABSENT)
+    return (a is _ABSENT) != (b is _ABSENT) or (a is not _ABSENT and _canon(a) != _canon(b))
+
+
+def _only_appended(old_list, new_list):
+    """旧い list が新しい list の頭 (後ろに足されただけ)。どちらも list でなければ偽。"""
+    if not isinstance(old_list, list) or not isinstance(new_list, list) or len(new_list) < len(old_list):
+        return False
+    return all(_canon(a) == _canon(b) for a, b in zip(old_list, new_list))
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def seed_direction_violations(old_text, seed):
+    """旧い本文 (`old_text` = `_canon`) と新しい種子の間で、値の向き (消さない・弱めない・前の値を積む) に外れた欄の名を返す (形式検証 R7、2c)。
+
+    history は頭が変わらず後ろに足すだけ。この区間で足した項 A のうち、最初の `superseded` の項 S0 が旧い値の置き場。
+    strength が減るなら S0 の strength が旧い強度以上、content・conditions・sansho・polarity が替わるなら S0 に旧い値。
+    欄の値は返さない (名だけ。不変条件 6)。"""
+    old = json.loads(old_text)
+    out = set()
+    added = []
+    if _field_changed(old, seed, "history"):
+        if _only_appended(old.get("history"), seed.get("history")):
+            added = seed["history"][len(old["history"]):]
+        else:
+            out.add("history")
+    base = next((e for e in added if isinstance(e, dict) and e.get("reason") == "superseded"), None)
+    if _field_changed(old, seed, "strength"):
+        now = seed.get("strength")
+        was = old.get("strength")
+        if not _is_number(now):
+            out.add("strength")
+        elif _is_number(was) and now < was and not (base is not None and _is_number(base.get("strength"))
+                                                    and base["strength"] >= was):
+            out.add("strength")
+    for name, default in (("content", ""), ("conditions", []), ("sansho", None), ("polarity", None)):
+        if _field_changed(old, seed, name) and (
+                base is None or _canon(base.get(name, default)) != _canon(old.get(name, default))):
+            out.add(name)
+    if _field_changed(old, seed, "superseded_by") and not (
+            old.get("superseded_by") is None
+            and any(isinstance(e, dict) and e.get("reason") == "superseded_by"
+                    and _canon(e.get("superseded_by")) == _canon(seed.get("superseded_by")) for e in added)):
+        out.add("superseded_by")
+    if _field_changed(old, seed, "withdrawn") and not any(
+            isinstance(e, dict) and e.get("reason") in ("withdrawn", "restored") for e in added):
+        out.add("withdrawn")
+    if _field_changed(old, seed, "evidences") and not _only_appended(old.get("evidences"), seed.get("evidences")):
+        out.add("evidences")
+    return frozenset(out)
+
+
 # --- flush ---
 def _update_meta(conn, snap_meta, new_values):
     for key, value in new_values.items():
@@ -588,6 +654,25 @@ def _grant_violations(state, snap, new_texts, grant):
     return found
 
 
+def _direction_violations(state, snap, new_texts, grant):
+    """書く前の照合 (値の向き、R7・2c): 変わった既存の行ごとに `seed_direction_violations` を当て、外れた欄の名を、値を含まない短い文字列で並べて返す。
+    `grant` は `direction_checked` が真の区間 (呼び手が確かめる)。足す種子は対象の外。"""
+    positions = snap["positions"]
+    texts = snap["texts"]
+    found = []
+    for i, seed in enumerate(state["seeds"]):
+        if i >= len(positions):
+            break
+        pos = positions[i]
+        if new_texts[i] != texts[pos]:
+            names = seed_direction_violations(texts[pos], seed)
+            if names:
+                old_id = json.loads(texts[pos]).get("id")  # 名指しは旧い行の id (int でなければ pos)。値や本文は書かない
+                label = "id={}".format(old_id) if _is_int(old_id) else "pos={}".format(pos)
+                found.append("種子 {} の {}".format(label, ",".join(sorted(names))))
+    return found
+
+
 def flush_alaya(conn, store, grant):
     snap = store._snap
     if snap is None:
@@ -605,6 +690,10 @@ def flush_alaya(conn, store, grant):
         violations = _grant_violations(state, snap, new_texts, grant)
         if violations:
             raise RuntimeError("区間の書く権利の外 (grant={}): {}".format(grant, " / ".join(violations)))
+        if direction_checked(grant):  # 書く欄が値の向きの欄と交わらない区間 (recall・life・unchanged) は、どの規則の前提も偽なので走らせない
+            weakening = _direction_violations(state, snap, new_texts, grant)
+            if weakening:
+                raise RuntimeError("持続層を弱める書き (2c、grant={}): {}".format(grant, " / ".join(weakening)))
     for i, seed in enumerate(seeds):
         if i < len(positions):
             pos = positions[i]
