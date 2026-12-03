@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-02T07:20:53.603473+00:00",
+  "generated_at": "2026-12-03T11:18:48.282050+00:00",
   "environment": {
-    "python": "3.12.3",
+    "python": "3.12.15",
     "system": "Linux",
-    "release": "6.8.0-151-generic",
+    "release": "6.18.60-instabox",
     "machine": "x86_64",
-    "cpu_count": 2
+    "cpu_count": 4
   },
   "params": {
     "n": 1000,
@@ -72,39 +72,39 @@
       "manas_log_rows": 0,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 53.86,
-        "max": 63.982
+        "median": 32.835,
+        "max": 43.743
       },
       "recall_ms": {
-        "median": 45.354,
-        "max": 65.524
+        "median": 26.908,
+        "max": 53.839
       },
       "stat_calls": 0,
       "narrative_len": 3169,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.709
+        "group_ms": 3.429
       },
       "hook_ms": {
-        "median": 121.552,
-        "max": 123.541
+        "median": 77.641,
+        "max": 80.633
       },
       "hook_first_ms": {
-        "median": 164.885,
-        "max": 167.506
+        "median": 114.502,
+        "max": 120.022
       },
-      "db_bytes": 974848,
+      "db_bytes": 978944,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.445,
-        "flush_ms": 8.567,
-        "commit_ms": 3.638,
+        "load_ms": 11.389,
+        "flush_ms": 5.224,
+        "commit_ms": 0.98,
         "sections": 1,
-        "instrumented_recall_ms": 45.025,
-        "rest_ms": 14.185
+        "instrumented_recall_ms": 26.907,
+        "rest_ms": 9.386
       },
       "imprint_log_body_bytes": 0,
       "manas_log_body_bytes": 0
@@ -116,39 +116,39 @@
       "manas_log_rows": 0,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 55.349,
-        "max": 73.998
+        "median": 35.398,
+        "max": 60.64
       },
       "recall_ms": {
-        "median": 46.551,
-        "max": 68.694
+        "median": 29.318,
+        "max": 60.858
       },
       "stat_calls": 0,
       "narrative_len": 3169,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.671
+        "group_ms": 3.668
       },
       "hook_ms": {
-        "median": 119.458,
-        "max": 121.105
+        "median": 80.237,
+        "max": 83.405
       },
       "hook_first_ms": {
-        "median": 162.774,
-        "max": 169.53
+        "median": 109.637,
+        "max": 113.042
       },
-      "db_bytes": 1896448,
+      "db_bytes": 1900544,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.767,
-        "flush_ms": 8.563,
-        "commit_ms": 4.125,
+        "load_ms": 12.741,
+        "flush_ms": 5.678,
+        "commit_ms": 1.184,
         "sections": 1,
-        "instrumented_recall_ms": 44.545,
-        "rest_ms": 14.016
+        "instrumented_recall_ms": 29.837,
+        "rest_ms": 10.536
       },
       "imprint_log_body_bytes": 796502,
       "manas_log_body_bytes": 0
@@ -160,39 +160,39 @@
       "manas_log_rows": 0,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 60.992,
-        "max": 83.956
+        "median": 39.101,
+        "max": 75.039
       },
       "recall_ms": {
-        "median": 53.742,
-        "max": 93.433
+        "median": 32.142,
+        "max": 78.995
       },
       "stat_calls": 0,
       "narrative_len": 3169,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.675
+        "group_ms": 3.488
       },
       "hook_ms": {
-        "median": 118.743,
-        "max": 125.196
+        "median": 76.617,
+        "max": 78.895
       },
       "hook_first_ms": {
-        "median": 173.161,
-        "max": 174.257
+        "median": 111.898,
+        "max": 111.967
       },
-      "db_bytes": 10076160,
+      "db_bytes": 10080256,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.264,
-        "flush_ms": 8.632,
-        "commit_ms": 10.45,
+        "load_ms": 12.038,
+        "flush_ms": 5.334,
+        "commit_ms": 2.559,
         "sections": 1,
-        "instrumented_recall_ms": 51.863,
-        "rest_ms": 14.111
+        "instrumented_recall_ms": 29.373,
+        "rest_ms": 9.726
       },
       "imprint_log_body_bytes": 7918099,
       "manas_log_body_bytes": 0
@@ -204,39 +204,39 @@
       "manas_log_rows": 0,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 84.478,
-        "max": 87.138
+        "median": 42.881,
+        "max": 46.37
       },
       "recall_ms": {
-        "median": 76.921,
-        "max": 247.952
+        "median": 37.424,
+        "max": 219.209
       },
       "stat_calls": 0,
       "narrative_len": 3169,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.659
+        "group_ms": 3.435
       },
       "hook_ms": {
-        "median": 120.422,
-        "max": 123.409
+        "median": 79.149,
+        "max": 80.6
       },
       "hook_first_ms": {
-        "median": 192.85,
-        "max": 195.186
+        "median": 117.478,
+        "max": 118.274
       },
-      "db_bytes": 46641152,
+      "db_bytes": 46645248,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.651,
-        "flush_ms": 8.675,
-        "commit_ms": 34.437,
+        "load_ms": 12.457,
+        "flush_ms": 5.687,
+        "commit_ms": 8.222,
         "sections": 1,
-        "instrumented_recall_ms": 75.448,
-        "rest_ms": 14.702
+        "instrumented_recall_ms": 38.233,
+        "rest_ms": 10.865
       },
       "imprint_log_body_bytes": 39643797,
       "manas_log_body_bytes": 0
@@ -248,39 +248,39 @@
       "manas_log_rows": 416,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 62.897,
-        "max": 98.028
+        "median": 47.332,
+        "max": 96.547
       },
       "recall_ms": {
-        "median": 50.498,
-        "max": 72.569
+        "median": 37.948,
+        "max": 76.154
       },
       "stat_calls": 0,
       "narrative_len": 3171,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.628
+        "group_ms": 3.636
       },
       "hook_ms": {
-        "median": 132.098,
-        "max": 136.079
+        "median": 86.68,
+        "max": 93.244
       },
       "hook_first_ms": {
-        "median": 184.089,
-        "max": 187.026
+        "median": 133.784,
+        "max": 141.231
       },
-      "db_bytes": 2678784,
+      "db_bytes": 2682880,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 20.855,
-        "flush_ms": 8.848,
-        "commit_ms": 5.203,
+        "load_ms": 14.448,
+        "flush_ms": 5.677,
+        "commit_ms": 1.318,
         "sections": 1,
-        "instrumented_recall_ms": 48.978,
-        "rest_ms": 14.042
+        "instrumented_recall_ms": 32.098,
+        "rest_ms": 10.251
       },
       "imprint_log_body_bytes": 0,
       "manas_log_body_bytes": 1230612
@@ -292,39 +292,39 @@
       "manas_log_rows": 1000,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 77.765,
-        "max": 100.502
+        "median": 52.818,
+        "max": 81.434
       },
       "recall_ms": {
-        "median": 59.494,
-        "max": 62.886
+        "median": 39.144,
+        "max": 42.21
       },
       "stat_calls": 0,
       "narrative_len": 3171,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.657
+        "group_ms": 3.413
       },
       "hook_ms": {
-        "median": 154.214,
-        "max": 156.913
+        "median": 106.592,
+        "max": 108.488
       },
       "hook_first_ms": {
-        "median": 211.933,
-        "max": 220.393
+        "median": 149.124,
+        "max": 153.609
       },
-      "db_bytes": 5074944,
+      "db_bytes": 5079040,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 27.58,
-        "flush_ms": 10.264,
-        "commit_ms": 7.65,
+        "load_ms": 19.523,
+        "flush_ms": 6.547,
+        "commit_ms": 1.769,
         "sections": 1,
-        "instrumented_recall_ms": 59.594,
-        "rest_ms": 14.221
+        "instrumented_recall_ms": 37.96,
+        "rest_ms": 10.331
       },
       "imprint_log_body_bytes": 0,
       "manas_log_body_bytes": 2934613
@@ -336,39 +336,39 @@
       "manas_log_rows": 1000,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 83.501,
-        "max": 124.556
+        "median": 51.764,
+        "max": 100.906
       },
       "recall_ms": {
-        "median": 69.791,
-        "max": 118.388
+        "median": 41.064,
+        "max": 98.542
       },
       "stat_calls": 0,
       "narrative_len": 3171,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.683
+        "group_ms": 3.447
       },
       "hook_ms": {
-        "median": 153.448,
-        "max": 160.927
+        "median": 99.952,
+        "max": 108.174
       },
       "hook_first_ms": {
-        "median": 219.972,
-        "max": 224.654
+        "median": 152.08,
+        "max": 153.064
       },
-      "db_bytes": 14176256,
+      "db_bytes": 14180352,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 27.422,
-        "flush_ms": 10.236,
-        "commit_ms": 14.275,
+        "load_ms": 19.078,
+        "flush_ms": 6.257,
+        "commit_ms": 3.643,
         "sections": 1,
-        "instrumented_recall_ms": 66.138,
-        "rest_ms": 14.205
+        "instrumented_recall_ms": 39.264,
+        "rest_ms": 10.115
       },
       "imprint_log_body_bytes": 7918099,
       "manas_log_body_bytes": 2934613
@@ -380,39 +380,39 @@
       "manas_log_rows": 1000,
       "germinating": true,
       "construct_recall_ms": {
-        "median": 105.259,
-        "max": 278.104
+        "median": 59.38,
+        "max": 285.323
       },
       "recall_ms": {
-        "median": 93.747,
-        "max": 267.985
+        "median": 47.628,
+        "max": 323.148
       },
       "stat_calls": 0,
       "narrative_len": 3171,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.544
+        "group_ms": 3.393
       },
       "hook_ms": {
-        "median": 153.817,
-        "max": 159.396
+        "median": 100.962,
+        "max": 102.354
       },
       "hook_first_ms": {
-        "median": 241.699,
-        "max": 249.573
+        "median": 153.605,
+        "max": 157.749
       },
-      "db_bytes": 50741248,
+      "db_bytes": 50745344,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 27.558,
-        "flush_ms": 10.574,
-        "commit_ms": 38.612,
+        "load_ms": 20.599,
+        "flush_ms": 6.433,
+        "commit_ms": 8.344,
         "sections": 1,
-        "instrumented_recall_ms": 92.236,
-        "rest_ms": 14.875
+        "instrumented_recall_ms": 46.649,
+        "rest_ms": 10.829
       },
       "imprint_log_body_bytes": 39643797,
       "manas_log_body_bytes": 2934613
@@ -424,39 +424,39 @@
       "manas_log_rows": 0,
       "germinating": false,
       "construct_recall_ms": {
-        "median": 52.554,
-        "max": 88.693
+        "median": 37.045,
+        "max": 91.455
       },
       "recall_ms": {
-        "median": 42.794,
-        "max": 45.519
+        "median": 28.077,
+        "max": 31.74
       },
       "stat_calls": 0,
       "narrative_len": 2841,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.574
+        "group_ms": 3.519
       },
       "hook_ms": {
-        "median": 121.979,
-        "max": 123.446
+        "median": 80.259,
+        "max": 82.826
       },
       "hook_first_ms": {
-        "median": 160.424,
-        "max": 162.283
+        "median": 114.994,
+        "max": 116.874
       },
-      "db_bytes": 974848,
+      "db_bytes": 978944,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.243,
-        "flush_ms": 8.46,
-        "commit_ms": 3.612,
+        "load_ms": 11.659,
+        "flush_ms": 5.187,
+        "commit_ms": 0.861,
         "sections": 1,
-        "instrumented_recall_ms": 43.405,
-        "rest_ms": 13.804
+        "instrumented_recall_ms": 27.364,
+        "rest_ms": 9.651
       },
       "imprint_log_body_bytes": 0,
       "manas_log_body_bytes": 0
@@ -468,39 +468,39 @@
       "manas_log_rows": 0,
       "germinating": false,
       "construct_recall_ms": {
-        "median": 60.119,
-        "max": 92.392
+        "median": 35.545,
+        "max": 79.883
       },
       "recall_ms": {
-        "median": 51.477,
-        "max": 88.515
+        "median": 29.618,
+        "max": 77.805
       },
       "stat_calls": 0,
       "narrative_len": 2841,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.686
+        "group_ms": 3.436
       },
       "hook_ms": {
-        "median": 116.213,
-        "max": 119.326
+        "median": 80.088,
+        "max": 82.039
       },
       "hook_first_ms": {
-        "median": 168.161,
-        "max": 176.959
+        "median": 112.504,
+        "max": 117.002
       },
-      "db_bytes": 10076160,
+      "db_bytes": 10080256,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 17.183,
-        "flush_ms": 8.265,
-        "commit_ms": 10.989,
+        "load_ms": 12.57,
+        "flush_ms": 5.379,
+        "commit_ms": 2.837,
         "sections": 1,
-        "instrumented_recall_ms": 50.141,
-        "rest_ms": 13.551
+        "instrumented_recall_ms": 30.968,
+        "rest_ms": 9.883
       },
       "imprint_log_body_bytes": 7918099,
       "manas_log_body_bytes": 0
@@ -512,39 +512,39 @@
       "manas_log_rows": 1000,
       "germinating": false,
       "construct_recall_ms": {
-        "median": 82.704,
-        "max": 124.361
+        "median": 53.545,
+        "max": 112.985
       },
       "recall_ms": {
-        "median": 65.901,
-        "max": 110.253
+        "median": 38.866,
+        "max": 91.775
       },
       "stat_calls": 0,
       "narrative_len": 2841,
       "group_stats": {
         "groups": 248,
         "max_size": 5,
-        "group_ms": 5.587
+        "group_ms": 3.489
       },
       "hook_ms": {
-        "median": 154.557,
-        "max": 161.173
+        "median": 99.499,
+        "max": 104.214
       },
       "hook_first_ms": {
-        "median": 220.456,
-        "max": 222.226
+        "median": 141.035,
+        "max": 141.821
       },
-      "db_bytes": 14176256,
+      "db_bytes": 14180352,
       "exceeds_soft_first": false,
       "exceeds_group_ms": false,
       "exceeds_soft": false,
       "breakdown": {
-        "load_ms": 27.066,
-        "flush_ms": 9.983,
-        "commit_ms": 16.108,
+        "load_ms": 18.898,
+        "flush_ms": 6.169,
+        "commit_ms": 2.937,
         "sections": 1,
-        "instrumented_recall_ms": 67.657,
-        "rest_ms": 14.194
+        "instrumented_recall_ms": 38.551,
+        "rest_ms": 10.483
       },
       "imprint_log_body_bytes": 7918099,
       "manas_log_body_bytes": 2934613
