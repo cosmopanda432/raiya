@@ -53,7 +53,7 @@ class TestLifeIsReadPerSection(unittest.TestCase):
         self.assertEqual(self.mcp.life, 3)
         self.hook.begin_new_life()  # DB の life = 4
         with self.assertRaises(ZeroDivisionError):
-            self.mcp._locked(lambda: (self.mcp.alaya.begin_new_life(), 1 / 0))
+            self.mcp._locked(lambda: (self.mcp.alaya.begin_new_life(), 1 / 0), grant="life")
         self.assertEqual(self.mcp.life, 3)
         self.assertEqual(MemoryEngine(self.tmpdir, new_life=False).life, 4)
 
@@ -64,7 +64,7 @@ class TestLifeIsReadPerSection(unittest.TestCase):
         self.assertEqual(self.mcp.life, 3)
         self.hook.begin_new_life()  # DB の life = 4
 
-        def boom(conn, store):
+        def boom(conn, store, grant):
             raise sqlite3.OperationalError("boom")
 
         with mock.patch.dict(storage._FLUSHERS, {ManasStore: boom}), \

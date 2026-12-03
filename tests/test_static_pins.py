@@ -557,12 +557,13 @@ class TestRecallPathDoesNotReachTheLedgerOrSpawnProcesses(unittest.TestCase):
                 kws = tuple(k.arg for k in node.keywords)
                 calls[(".".join(scope.split(".")[:2]), node.func.attr, len(node.args), kws)] += 1
         self.assertEqual(names, [])
-        # どの区間も `with_ledger` を渡さない (既定 False = 台帳をロードも flush もしない)。
+        # どの区間も `with_ledger` を渡さない (既定 False = 台帳をロードも flush もしない)。書く区間は `grant` だけを渡す
+        # (R1'' 2026-12-03: 区間の書く権利。どの名かは TestSectionGrantsAreFixed が固定する)。読む区間は何も渡さない。
         self.assertEqual(dict(calls), {
-            ("MemoryEngine.recall", "_locked", 1, ()): 1,
+            ("MemoryEngine.recall", "_locked", 1, ("grant",)): 1,
             ("MemoryEngine.begin_life_for_session", "_read_locked", 1, ()): 1,
-            ("MemoryEngine.begin_life_for_session", "_locked", 1, ()): 1,
-            ("MemoryEngine.begin_new_life", "_locked", 1, ()): 1,
+            ("MemoryEngine.begin_life_for_session", "_locked", 1, ("grant",)): 1,
+            ("MemoryEngine.begin_new_life", "_locked", 1, ("grant",)): 1,
         })
 
     def test_sections_default_to_no_ledger(self):
@@ -3256,7 +3257,8 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
         # 三性の順位 (`[...]`・`.get`・`len` で読むだけ)。
         "sansho.py": ["SANSHO_RANK"],
         # ストアの型 -> ローダ・flush の表 (`[type(store)]` で読むだけ。V1〜V3 が内容を固定する)。
-        "storage.py": ["_LOADERS", "_FLUSHERS"],
+        # 区間の名 -> 書く権利の表 (読むだけ。tests/test_section_grants.py の TestGrantTable が内容を固定する)。
+        "storage.py": ["SECTION_GRANTS", "_LOADERS", "_FLUSHERS"],
         # hook の動詞 -> 関数の表と、raiya-hook の動詞ごとの許す欄 (読むだけ)。
         "hooks/claude_code.py": ["SUBCOMMANDS"],
         "hooks/raiya_hook.py": ["ALLOWED_FIELDS"],
@@ -3528,6 +3530,26 @@ def _section_rows_src(src, cls="MemoryEngine"):
     return out
 
 
+def _grant_of(call):
+    """区間の呼び出しの `grant` の値: キーワードが無ければ None (読む区間)。文字列の定数ならその文字列、それ以外 (変数・計算) は "?"。"""
+    for k in call.keywords:
+        if k.arg == "grant":
+            if isinstance(k.value, ast.Constant) and isinstance(k.value.value, str):
+                return k.value.value
+            return "?"
+    return None
+
+
+def _section_grants_src(src, cls="MemoryEngine"):
+    """(メソッド名, そのメソッドの何番目の区間か) -> 区間の `grant` (`_section_rows_src` と同じ鍵)。"""
+    methods = {m.name: m for m in _engine_methods(src, cls)}
+    out = {}
+    for name, f in methods.items():
+        for i, call in enumerate(sorted(_section_calls(f), key=_pos)):
+            out[(name, i)] = _grant_of(call)
+    return out
+
+
 def _ledger_rule_violations(rows):
     """op が台帳に触れる (か解けない) のに with_ledger が True でない区間。"""
     return sorted(k for k, (_, with_ledger, touches) in rows.items() if touches is not False and with_ledger is not True)
@@ -3681,6 +3703,103 @@ class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
         rows = _section_rows_src(self.V5_SRC)
         self.assertEqual(_ledger_rule_violations(rows),
                          [("dyn", 0), ("lam", 0), ("noname", 0), ("one", 0), ("sel", 0), ("unresolved", 0), ("viahelper", 0), ("viahelper2", 0)])
+
+
+class TestSectionGrantsAreFixed(unittest.TestCase):
+    # R1'' (形式検証 4c・4f): 書く区間 (`_locked`) は、区間の書く権利の名を文字列の定数で名指す。名と、名の指す権利 (storage.SECTION_GRANTS) は
+    # tests/test_section_grants.py の TestGrantTable が固定し、flush_alaya が書く前に照合する。ここは「どの区間がどの名か」を字面で固定する。
+    # 区間の呼び出しごと (メソッド単位にしない): `_section_rows_src` と同じ鍵。読む区間 (`_read_locked`) は grant を渡さない (None)。
+    # 限定 (固定の外): grant の名を文字列の計算で作る形は "?" で落ちるが、`getattr(self, "_locked")` で区間を開く形は見ない。
+    # op の中から `self._backend._conn.execute(...)` で SQL を書く形は固定の外 (E1 冒頭の一般の限定)。
+    # standalone の `commit_store` は照合しない (None を渡す)。呼び手は 3 つのストアの `commit()` だけ (tests/test_sections.py が固定)。
+    EXPECTED_GRANTS = {
+        ("__init__", 0): "life",
+        ("__init__", 1): None,
+        ("audit", 0): None,
+        ("begin_life_for_session", 0): None,
+        ("begin_life_for_session", 1): "life",
+        ("begin_new_life", 0): "life",
+        ("compact", 0): None,
+        ("consolidate", 0): "unchanged",
+        ("consolidate", 1): "imprint",
+        ("explain_recall", 0): None,
+        ("imprint", 0): "imprint",
+        ("imprint_log_rows", 0): None,
+        ("injection_log", 0): None,
+        ("inspect_seeds", 0): None,
+        ("introspect_material", 0): None,
+        ("recall", 0): "observe",
+        ("record_introspection", 0): "unchanged",
+        ("record_turn", 0): "unchanged",
+        ("replace_seed", 0): "replace",
+        ("restore_seed", 0): "withdraw",
+        ("seed_provenance", 0): None,
+        ("withdraw_seed", 0): "withdraw",
+    }
+
+    def test_each_write_section_names_its_grant_as_a_literal(self):
+        self.assertEqual(_section_grants_src(_engine_src()), self.EXPECTED_GRANTS)
+
+    def test_expected_grants_cover_exactly_the_write_sections(self):
+        rows = TestSectionsLoadTheLedgerWhenTheirOpTouchesIt.EXPECTED_ROWS
+        write = {k for k, v in rows.items() if v[0] == "_locked"}
+        self.assertEqual({k for k, v in self.EXPECTED_GRANTS.items() if v is not None}, write)
+        self.assertEqual(set(self.EXPECTED_GRANTS), set(rows))
+
+    def test_grant_names_are_keys_of_the_table(self):
+        from raiya import storage
+        names = {v for v in self.EXPECTED_GRANTS.values() if v is not None}
+        self.assertLessEqual(names, set(storage.SECTION_GRANTS))
+
+    def test_grant_is_forwarded_and_standalone_passes_none(self):
+        (locked,) = [m for m in _engine_methods(_engine_src()) if m.name == "_locked"]
+        sections = [n for n in ast.walk(locked) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == "section"]
+        self.assertEqual(len(sections), 1)
+        self.assertEqual([(k.arg, ast.unparse(k.value)) for k in sections[0].keywords if k.arg == "grant"], [("grant", "grant")])
+        self.assertEqual(ast.unparse(locked.args.kwonlyargs[0]), "grant")
+        self.assertIsNone(locked.args.kw_defaults[0])  # 必須のキーワード引数 (付け忘れは TypeError)
+        storage_tree = ast.parse(_raiya_src("storage.py"))
+        calls = {}
+        for node in ast.walk(storage_tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript) \
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "_FLUSHERS":
+                calls[node.lineno] = node
+        self.assertEqual(len(calls), 2)
+        by_owner = {}
+        for name in ("section", "commit_store"):
+            fn = _method(storage_tree, "SqliteBackend", name)
+            by_owner[name] = [ast.unparse(c.args[2]) for c in calls.values() if c in set(ast.walk(fn)) and len(c.args) == 3]
+        self.assertEqual(by_owner, {"section": ["grant"], "commit_store": ["None"]})
+
+    # --- 検出器の自己確認 ---
+    GRANT_SRC = (
+        "class MemoryEngine:\n"
+        "    def lit(self):\n"
+        "        return self._locked(lambda: 1, grant='observe')\n"           # lit 0: リテラル
+        "    def lit2(self):\n"
+        "        return self._locked(lambda: 1, with_ledger=True, grant='imprint')\n"   # lit2 0: with_ledger と併せても読める
+        "    def var(self, g):\n"
+        "        return self._locked(lambda: 1, grant=g)\n"                    # var 0: 変数 -> "?"
+        "    def calc(self):\n"
+        "        return self._locked(lambda: 1, grant='ob' + 'serve')\n"       # calc 0: 計算 -> "?"
+        "    def nonstr(self):\n"
+        "        return self._locked(lambda: 1, grant=None)\n"                 # nonstr 0: 文字列でない定数 -> "?"
+        "    def missing(self):\n"
+        "        return self._locked(lambda: 1)\n"                             # missing 0: grant 無し -> None
+        "    def read(self):\n"
+        "        return self._read_locked(lambda: 1)\n"                        # read 0: 読む区間 -> None
+        "    def two(self):\n"
+        "        a = self._read_locked(lambda: 1)\n"
+        "        return self._locked(lambda: a, grant='life')\n"               # two 0 = None / two 1 = life
+    )
+
+    def test_grant_detector_on_small_examples(self):
+        got = _section_grants_src(self.GRANT_SRC)
+        self.assertEqual(got, {
+            ("lit", 0): "observe", ("lit2", 0): "imprint", ("var", 0): "?", ("calc", 0): "?", ("nonstr", 0): "?",
+            ("missing", 0): None, ("read", 0): None, ("two", 0): None, ("two", 1): "life",
+        })
 
 
 

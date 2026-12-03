@@ -92,7 +92,7 @@ class TestBeginLifeForSession(unittest.TestCase):
     def test_failed_commit_writes_neither_life_nor_row(self):
         e = self.engine()
 
-        def boom(conn, store):
+        def boom(conn, store, grant):
             raise sqlite3.OperationalError("boom")
 
         with mock.patch.dict(storage._FLUSHERS, {ManasStore: boom}):

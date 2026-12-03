@@ -179,7 +179,7 @@ class MemoryEngine:
                 _snapshot_warnings()
                 return life
 
-            self.life = self._locked(_begin)
+            self.life = self._locked(_begin, grant="life")
         else:
             def _current():
                 _snapshot_warnings()
@@ -188,7 +188,7 @@ class MemoryEngine:
             self.life = self._read_locked(_current)
 
     # --- 多重書き手対策 (記憶機能設計書 波4) ---
-    def _locked(self, op, with_ledger=False):
+    def _locked(self, op, with_ledger=False, *, grant):
         """lock 取得 -> ディスクから再読込 -> op() 実行 -> 1 回の save (backend.section 経由) -> 解放、の共通手順。
 
         MCP サーバ (セッションごとに長命の1 MemoryEngine) と hooks (呼ばれるたびに
@@ -206,9 +206,13 @@ class MemoryEngine:
         されずに伸び続けるので、行を数える動詞 (`pending_count` 等) の走査コストを
         同期 hook の `recall` (<1 秒の予算) が背負わないようにする
         (`LedgerStore.reload()` 自体は meta しか読まない)。
+
+        `grant` (必須のキーワード): この区間の書く権利の名 (`storage.SECTION_GRANTS` の鍵)。flush が、書く前に
+        変わった種子の欄・足す種子・alaya の meta をこの権利と照合し、外れていれば RuntimeError で何も書かない
+        (形式検証 R1''、4c・4f)。付け忘れは TypeError。
         """
         # 区間 (lock → 再読込 → op → 保存) は backend が持つ。op が例外なら何も保存しない (動詞全体のロールバック)。
-        with self._backend.section(write=True, with_ledger=with_ledger):
+        with self._backend.section(write=True, with_ledger=with_ledger, grant=grant):
             result = op()
         # op と COMMIT が成功した後だけ、読み直した life を属性に写す (#14。例外なら直前の値が残る)。
         self.life = self.alaya.current_life
@@ -239,7 +243,7 @@ class MemoryEngine:
         def _op():
             return self.alaya.begin_new_life()
 
-        self._locked(_op)  # self.life は _locked が区間ごとに更新する
+        self._locked(_op, grant="life")  # self.life は _locked が区間ごとに更新する
         return self.life
 
     def begin_life_for_session(self, session_id):
@@ -254,7 +258,7 @@ class MemoryEngine:
         if self._read_locked(lambda: self.alaya.session_began(session_id)):
             return False
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        return self._locked(lambda: self.alaya.begin_life_for_session(session_id, ts))
+        return self._locked(lambda: self.alaya.begin_life_for_session(session_id, ts), grant="life")
 
     # --- 決定論 (§4.2) ---
     def recall(self, text, context=None, project=None, session_start=False, session_id=None):
@@ -309,7 +313,7 @@ class MemoryEngine:
                 "manas_warning": manas_warning,
             }
 
-        return self._locked(_op)
+        return self._locked(_op, grant="observe")
 
     def imprint(self, turns, proposals, project=None):
         """往復の窓 (Turn または Turn の列) + 提案 -> 決定リスト。決定論(§3.3・改修4 §4)。
@@ -343,7 +347,7 @@ class MemoryEngine:
                 for p in proposals
             ]
 
-        return self._locked(_op)
+        return self._locked(_op, grant="imprint")
 
     def record_turn(self, user_text, assistant_text, session_id=None, grounding_text=None, project=None,
                     tool_refs=None):
@@ -387,7 +391,7 @@ class MemoryEngine:
             )
             return {"ledger_id": ledger_id, "pending": self.ledger.pending_count()}
 
-        return self._locked(_op, with_ledger=True)
+        return self._locked(_op, with_ledger=True, grant="unchanged")
 
     def introspect_material(self):
         """末那識ログ+発芽履歴。決定論。**読むだけ** (`_read_locked`: `.lock` 以外は何も書かない・#71)。
@@ -425,7 +429,7 @@ class MemoryEngine:
             new_weight = self.manas.reduce_ego_weight()
             return {"ego_weight": new_weight}
 
-        return self._locked(_op)
+        return self._locked(_op, grant="unchanged")
 
     # ---- 人間の訂正 (取り下げ / 置き換え / 復帰) -- raiya-correct 専用 (MCP には出さない) ----
     # 書く判断は人間の宣言 (--by / --reason / 根拠の台帳 id)。プログラムは宣言の真偽を判定せず、
@@ -492,7 +496,7 @@ class MemoryEngine:
             record = self._withdraw_checked(seed_id, by, reason, ids, spans)
             return {"seed_id": seed_id, "withdrawn": self.alaya.withdraw(seed_id, record)}
 
-        return self._locked(_op, with_ledger=True)
+        return self._locked(_op, with_ledger=True, grant="withdraw")
 
     def replace_seed(self, seed_id, by, reason, ledger_ids, spans, proposal, window_ledger_ids=None):
         """取り下げと、その代わりの種子の植え付けを 1 回の `_locked` で行う。
@@ -566,7 +570,7 @@ class MemoryEngine:
                 },
             }
 
-        return self._locked(_op, with_ledger=True)
+        return self._locked(_op, with_ledger=True, grant="replace")
 
     def restore_seed(self, seed_id, by, reason):
         """取り下げを戻す (欄を None に・history に復帰行)。台帳は要らない。戻り `{"seed_id","restored": record}`。"""
@@ -581,7 +585,7 @@ class MemoryEngine:
             }
             return {"seed_id": seed_id, "restored": self.alaya.restore(seed_id, record)}
 
-        return self._locked(_op)
+        return self._locked(_op, grant="withdraw")
 
     def audit(self):
         """現在の生 (`life`)・クラス別件数・quarantine 保持/累計・台帳の進捗と warning・imprint_log 末尾。
@@ -990,7 +994,7 @@ class MemoryEngine:
             )
             return window, view, len(sessions), [(sid, ts) for (_, sid), ts in zip(bases, stamps)]
 
-        window, view, window_sessions, window_stamps = self._locked(_read, with_ledger=True)
+        window, view, window_sessions, window_stamps = self._locked(_read, with_ledger=True, grant="unchanged")
         if isinstance(debug, dict):
             debug.update(
                 window_ids=[t.id for t in window], window_sessions=window_sessions, window_n=len(window),
@@ -1055,7 +1059,7 @@ class MemoryEngine:
             self._backend.request_backup()
             return {"window": window_ids, "proposals": proposals, "decisions": decisions, "skipped": None, "window_sessions": window_sessions}
 
-        result = self._locked(_write, with_ledger=True)
+        result = self._locked(_write, with_ledger=True, grant="imprint")
         if isinstance(notes, list) and self._backend.backup_error:
             notes.append(self._backend.backup_error)  # バックアップの失敗は統合の結果を変えない。notes へ。
         return result

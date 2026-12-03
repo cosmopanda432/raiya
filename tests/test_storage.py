@@ -653,7 +653,7 @@ class TestDiffFlush(_Case):
         before = table_digest(self.state)
         life = eng.alaya.current_life
         with self.assertRaises(ValueError):
-            with eng._backend.section(write=True):
+            with eng._backend.section(write=True, grant="life"):
                 eng.alaya.begin_new_life()
                 eng.manas.reduce_ego_weight()
                 raise ValueError("x")

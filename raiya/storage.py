@@ -70,6 +70,31 @@ REQUIRED_META = (
 _ALAYA_KNOWN = ("life", "next_id", "seeds", "quarantine", "next_quarantine_id")
 _MANAS_KNOWN = ("ego_weight", "log", "introspections")
 
+# 区間の書く権利 (形式検証 R1''、4c・4f)。書く区間は名を 1 つ名指し (`section(write=True, grant=...)`)、flush_alaya が
+# 書く前に、変わった種子の欄・足す種子・alaya の meta をこの表と照合する。外れたら RuntimeError (何も書かない)。
+# `id`・`kind`・`project`・`planted_at` と meta `extra` は、どの権利にも入れない。
+SEED_OBSERVATION_FIELDS = frozenset({"last_fired", "fire_count", "miss_streak"})
+SEED_IMPRINT_FIELDS = frozenset({"strength", "evidences", "history", "content", "conditions",
+                                 "polarity", "sansho", "superseded_by"})
+SEED_CORRECT_FIELDS = frozenset({"withdrawn", "history"})
+
+SECTION_GRANTS = {
+    # 種子も alaya の meta も変えない区間
+    "unchanged": {"seed_fields": frozenset(), "new_seeds": False, "alaya_meta": frozenset()},
+    # 生を進める (begin_new_life と、それを呼ぶ 2 つの区間)
+    "life": {"seed_fields": frozenset({"miss_streak"}), "new_seeds": False, "alaya_meta": frozenset({"life"})},
+    # recall (観測欄だけ)
+    "observe": {"seed_fields": SEED_OBSERVATION_FIELDS, "new_seeds": False, "alaya_meta": frozenset()},
+    # imprint・consolidate の書く区間 (alaya.imprint)
+    "imprint": {"seed_fields": SEED_IMPRINT_FIELDS, "new_seeds": True,
+                "alaya_meta": frozenset({"next_id", "next_quarantine_id"})},
+    # withdraw_seed・restore_seed
+    "withdraw": {"seed_fields": SEED_CORRECT_FIELDS, "new_seeds": False, "alaya_meta": frozenset()},
+    # replace_seed (取り下げ + alaya.imprint + set_replaced_by)
+    "replace": {"seed_fields": SEED_IMPRINT_FIELDS | {"withdrawn"}, "new_seeds": True,
+                "alaya_meta": frozenset({"next_id", "next_quarantine_id"})},
+}
+
 # テスト用: 読む区間を閉じる直前に `conn.total_changes` を渡す (P16: 同値 UPDATE はバイトを変えないので、
 # 「読む動詞は書かない」は sha256 に加えてこれが 0 であることでも確かめる)。None なら呼ばない。
 READ_CLOSE_HOOK = None
@@ -484,6 +509,51 @@ def load_ledger(conn, store, write=True):
     store._snap = {"meta": {"ledger.next_id": _dumps(next_id), "ledger.consolidated_upto": _dumps(upto)}}
 
 
+# --- 区間の書く権利の照合 (flush から呼ぶ) ---
+_ABSENT = object()
+
+
+def seed_fields_outside_grant(old_text, seed, new_text, allowed):
+    """旧い本文 (`old_text` = `_canon`) と新しい種子 (`seed`・`new_text` = `_canon(seed)`) の間で、`allowed` の外の欄が変わっていれば、その名を返す。
+
+    比べ方は `==` でなく正準の文字列: `1 == 1.0 == True` なので、許された欄の変更に紛れた型の違いを通さない。
+    欄の値は返さない (名だけ。不変条件 6)。"""
+    probe = json.loads(old_text)
+    for k in allowed:
+        if k in seed:
+            probe[k] = seed[k]
+        else:
+            probe.pop(k, None)
+    if _canon(probe) == new_text:
+        return frozenset()
+    old = json.loads(old_text)
+    out = set()
+    for k in set(old) | set(seed):
+        if k in allowed:
+            continue
+        a = old.get(k, _ABSENT)
+        b = seed.get(k, _ABSENT)
+        if (a is _ABSENT) != (b is _ABSENT) or (a is not _ABSENT and _canon(a) != _canon(b)):
+            out.add(k)
+    return frozenset(out)
+
+
+def alaya_meta_changes(state, snap_meta):
+    """alaya の meta (`life`・`next_id`・`next_quarantine_id`・`extra`) のうち、読み込み時 (`snap_meta`) から変わった名。"""
+    extra = {k: v for k, v in state.items() if k not in _ALAYA_KNOWN}
+    # 基準の `alaya.extra` はローダが絞る前の文字列。既知の鍵を含む旧い DB で毎回違反にならないよう、絞った形どうしで比べる。
+    base = {k: v for k, v in json.loads(snap_meta["alaya.extra"]).items() if k not in _ALAYA_KNOWN} \
+        if "alaya.extra" in snap_meta else None
+    now = {
+        "life": state["life"], "next_id": state["next_id"],
+        "next_quarantine_id": state["next_quarantine_id"], "extra": extra,
+    }
+    return frozenset(
+        name for name, value in now.items()
+        if (_dumps(base) if name == "extra" and base is not None else snap_meta.get("alaya." + name)) != _dumps(value)
+    )
+
+
 # --- flush ---
 def _update_meta(conn, snap_meta, new_values):
     for key, value in new_values.items():
@@ -493,7 +563,32 @@ def _update_meta(conn, snap_meta, new_values):
             snap_meta[key] = text
 
 
-def flush_alaya(conn, store):
+def _grant_violations(state, snap, new_texts, grant):
+    """書く前の照合 (区間の書く権利): `grant` の外の変更を、欄の値を含まない短い文字列で並べて返す。
+    ストアそのものでなく state と snap を受ける (flush がストアの属性だけを読む固定 V3 のため)。"""
+    allowed = SECTION_GRANTS[grant]
+    positions = snap["positions"]
+    texts = snap["texts"]
+    seeds = state["seeds"]
+    found = []
+    for i, seed in enumerate(seeds):
+        if i < len(positions):
+            pos = positions[i]
+            if new_texts[i] != texts[pos]:
+                names = seed_fields_outside_grant(texts[pos], seed, new_texts[i], allowed["seed_fields"])
+                if names:
+                    old_id = json.loads(texts[pos]).get("id")  # 名指しは旧い行の id (int でなければ pos)。値や本文は書かない
+                    label = "id={}".format(old_id) if _is_int(old_id) else "pos={}".format(pos)
+                    found.append("種子 {} の欄 {}".format(label, ",".join(sorted(names))))
+        elif not allowed["new_seeds"]:
+            found.append("新しい種子")
+            break
+    for name in sorted(alaya_meta_changes(state, snap["meta"]) - allowed["alaya_meta"]):
+        found.append("alaya meta {}".format(name))
+    return found
+
+
+def flush_alaya(conn, store, grant):
     snap = store._snap
     if snap is None:
         raise RuntimeError("AlayaStore が一度も DB から読み込まれていない")
@@ -505,10 +600,15 @@ def flush_alaya(conn, store):
     texts = snap["texts"]
     if len(seeds) < len(positions):
         raise RuntimeError("種子が減った (保存層は何も消さない): {} < {}".format(len(seeds), len(positions)))
+    new_texts = [_canon(seed) for seed in seeds]  # 差分の検出・照合・UPDATE・INSERT が同じ値を使う
+    if grant is not None:  # standalone (grant なし) は照合しない
+        violations = _grant_violations(state, snap, new_texts, grant)
+        if violations:
+            raise RuntimeError("区間の書く権利の外 (grant={}): {}".format(grant, " / ".join(violations)))
     for i, seed in enumerate(seeds):
         if i < len(positions):
             pos = positions[i]
-            text = _canon(seed)
+            text = new_texts[i]
             if text != texts[pos]:
                 d = seed_derived(seed)
                 conn.execute(
@@ -523,7 +623,7 @@ def flush_alaya(conn, store):
                 (d[0], d[1], d[2], d[3], _dumps(seed)),
             )
             positions.append(cur.lastrowid)
-            texts[cur.lastrowid] = _canon(seed)
+            texts[cur.lastrowid] = new_texts[i]
     if store._quarantine_pending:
         for entry in store._quarantine_pending:
             conn.execute("INSERT INTO quarantine(id, body) VALUES (?, ?)", (_entry_id(entry), _dumps(entry)))
@@ -550,11 +650,14 @@ def flush_alaya(conn, store):
         store._session_lives_pending = []
 
 
-def flush_manas(conn, store):
+def flush_manas(conn, store, grant):
     snap = store._snap
     if snap is None:
         raise RuntimeError("ManasStore が一度も DB から読み込まれていない")
     state = store.state
+    if grant is not None and _dumps({k: v for k, v in json.loads(snap["meta"]["manas.extra"]).items()
+                                     if k not in _MANAS_KNOWN}) != _dumps({k: v for k, v in state.items() if k not in _MANAS_KNOWN}):
+        raise RuntimeError("区間の書く権利の外 (grant={}): manas.extra".format(grant))
     if store._log_pending:
         for entry in store._log_pending:
             conn.execute("INSERT INTO manas_log(body) VALUES (?)", (_dumps(entry),))
@@ -570,7 +673,7 @@ def flush_manas(conn, store):
     _update_meta(conn, snap["meta"], {"manas.ego_weight": state["ego_weight"], "manas.extra": extra})
 
 
-def flush_ledger(conn, store):
+def flush_ledger(conn, store, grant):
     snap = store._snap
     if snap is None:
         raise RuntimeError("LedgerStore が一度も DB から読み込まれていない")
@@ -767,13 +870,19 @@ class SqliteBackend:
             t[k] += self.timings.get(k, 0.0)
 
     @contextlib.contextmanager
-    def section(self, write, with_ledger=False):
+    def section(self, write, with_ledger=False, grant=None):
         """flock → 接続 → トランザクション → 読み込み → (本体) → write なら差分 flush → COMMIT → 解放。
 
         本体が例外なら ROLLBACK し、メモリを DB から読み直して元の例外を再送出する (何も書かれない)。
         `with_ledger=False` なら台帳ストアには触れない (`recall` は台帳に触れない)。"""
         if self._conn is not None:
             raise RuntimeError("section は入れ子にできない")
+        if write and grant is None:
+            raise TypeError("書く区間は grant を名指す")
+        if grant is not None and grant not in SECTION_GRANTS:
+            raise ValueError("未知の grant: {!r}".format(grant))
+        if not write and grant is not None:
+            raise ValueError("読む区間に grant は無い")
         stores = [self.alaya, self.manas] + ([self.ledger] if with_ledger else [])
         with self.lock():
             self._backup_requested = False
@@ -807,7 +916,7 @@ class SqliteBackend:
                     try:
                         t0 = time.perf_counter()
                         for store in stores:
-                            _FLUSHERS[type(store)](conn, store)
+                            _FLUSHERS[type(store)](conn, store, grant)
                         t1 = time.perf_counter()
                         conn.execute("COMMIT")
                         t2 = time.perf_counter()
@@ -907,7 +1016,7 @@ class SqliteBackend:
                 conn.execute("PRAGMA journal_mode=DELETE")
                 conn.execute("BEGIN IMMEDIATE")
                 _check_schema(conn)
-                _FLUSHERS[type(store)](conn, store)
+                _FLUSHERS[type(store)](conn, store, None)  # standalone は照合しない (呼び手は 3 つのストアの commit() だけ)
                 conn.execute("COMMIT")
             except sqlite3.Error as e:
                 self._close_quietly(conn)
