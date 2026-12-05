@@ -971,7 +971,8 @@ class MemoryEngine:
         `debug`: 省略可の dict (`notes` と同じ型の診断引数・hooks の debug.log 用)。dict のときだけ、
         2 つの `_locked` の間 (lock の外) で埋める: `window_ids`/`window_sessions`/`window_n`、
         LLM 呼び出しの前に `backend`/`model`/`prompt`/`prompt_len`、呼び出しの後 (例外でも)
-        `llm_ms`/`raw`/`raw_len` (例外時は raw=None)。dict 以外は無視。engine は何も書かない。
+        `llm_ms`/`raw`/`raw_len`/`usage` (例外時は raw=None。usage は anthropic-api の
+        トークン数の dict か None)。dict 以外は無視。engine は何も書かない。
         """
 
         def _read():
@@ -1014,14 +1015,18 @@ class MemoryEngine:
             name, model = backend.describe("propose")
             debug.update(backend=name, model=model, prompt=prompt, prompt_len=len(prompt))
         raw = None
+        # usage は debug があるときだけ backend に渡す (渡さなければ call_llm の呼び方は前と同じ)。
+        usage_kw = {"usage": {}} if isinstance(debug, dict) else {}
         started = time.monotonic()
         try:
-            raw = backend.call_llm(prompt, max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose")
+            raw = backend.call_llm(prompt, max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose", **usage_kw)
         finally:
             if isinstance(debug, dict):
                 debug.update(
                     llm_ms=int((time.monotonic() - started) * 1000), raw=raw,
                     raw_len=len(raw) if isinstance(raw, str) else None,
+                    # anthropic-api のときだけ dict (課金区分ごとのトークン数)。他の backend・例外時は None。
+                    usage=usage_kw["usage"] or None,
                 )
         proposals = _parse_consolidation(raw, notes=notes)
         upto = window[-1].id

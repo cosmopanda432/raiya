@@ -393,6 +393,8 @@ class TestDebugLogE2E(_E2ETestCase):
         self.assertEqual(consolidate["counts"]["圓成實"], 1)
         self.assertGreater(consolidate["prompt_len"], 0)
         self.assertNotIn("prompt", consolidate)
+        self.assertIn("usage", consolidate)  # 欄は常にある。command backend は None
+        self.assertIsNone(consolidate["usage"])
         stop = self._events("stop")[-1]
         self.assertTrue(stop["consolidate_triggered"])
         self.assertEqual(stop["user_src"], "cache")

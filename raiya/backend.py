@@ -61,6 +61,8 @@ DEFAULT_BACKEND = "openai-api"
 # BackendError.reason に埋め込んでよい値をこれに限定する (記憶機能設計書§10.3d:
 # 長命ログに書ける有界な事実は許可リストの値だけ。リスト外の生値は "other" に丸める)。
 FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "function_call")
+# call_llm(usage=dict) に書き写す anthropic-api の usage の欄 (課金区分ごとのトークン数。本文は持たない)。
+USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 
 def _finish_reason_label(value):
@@ -171,7 +173,7 @@ def describe(purpose=None):
     return settings.backend, _model_for(settings.backend, purpose, settings)
 
 
-def call_llm(prompt, max_tokens=1024, purpose=None):
+def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
     """設定された backend で LLM を呼び出し、応答テキストを返す。
 
     失敗時は 1 回再試行し、それでも失敗すれば BackendError を送出する。
@@ -182,13 +184,19 @@ def call_llm(prompt, max_tokens=1024, purpose=None):
     さらに `--no-session-persistence` と再帰ガード env が付く
     (`engine.propose()` からのみ渡される。既存呼び出し元 (対話本文の応答生成・内観)
     は purpose を渡さないため挙動は既定値のまま不変)。
+
+    `usage`: 省略可の dict (診断用・engine の `debug` と同じ型の出力引数)。dict のときだけ、
+    anthropic-api の応答の usage のうち整数の欄 (USAGE_FIELDS) を書き写す。呼び出しの頭と各試行の
+    頭で空にするので、他の backend・失敗した呼び出しでは空のまま、再試行したときは最後の試行の分だけ残る。
     """
+    if isinstance(usage, dict):
+        usage.clear()
     settings = _settings()
     backend_name = settings.backend
     dispatch = {
         "openai-api": lambda p: _call_openai_api(p, max_tokens, purpose=purpose, settings=settings),
         "claude-cli": lambda p: _call_claude_cli(p, purpose=purpose, settings=settings),
-        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, settings=settings),
+        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, settings=settings, usage=usage),
         "command": lambda p: _call_command(p, settings=settings),
     }
     fn = dispatch.get(backend_name)
@@ -353,7 +361,9 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
     return text
 
 
-def _call_anthropic_api(prompt, max_tokens, settings=None):
+def _call_anthropic_api(prompt, max_tokens, settings=None, usage=None):
+    if isinstance(usage, dict):
+        usage.clear()
     if settings is None:
         settings = _settings()
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -396,6 +406,13 @@ def _call_anthropic_api(prompt, max_tokens, settings=None):
             "anthropic-api の応答の解析に失敗しました ({})".format(type(e).__name__), detail=str(e)
         ) from e
 
+    got = body.get("usage") if isinstance(body, dict) else None
+    if isinstance(usage, dict) and isinstance(got, dict):
+        # 整数の欄だけを数として写す (bool は int の派生なので除く。service_tier 等の文字列は持たない)。
+        usage.update(
+            (k, got[k]) for k in USAGE_FIELDS
+            if isinstance(got.get(k), int) and not isinstance(got.get(k), bool)
+        )
     parts = body.get("content", []) if isinstance(body, dict) else []
     texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
     return "".join(texts).strip()

@@ -231,7 +231,9 @@ def _emit_consolidate(state_dir, debug_level, sub, session_id, dbg, started, par
         "window_ids": [ids[0], ids[-1]] if ids else [], "window_n": dbg.get("window_n"),
         "window_sessions": dbg.get("window_sessions"),
         "prompt_len": dbg.get("prompt_len"),
-        "llm_ms": dbg.get("llm_ms"), "raw_len": dbg.get("raw_len"), "parse_notes": list(parse_notes),
+        "llm_ms": dbg.get("llm_ms"), "raw_len": dbg.get("raw_len"),
+        "usage": dbg.get("usage"),  # anthropic-api のトークン数 (数だけ・本文なし)。他の backend は None
+        "parse_notes": list(parse_notes),
         "dur_ms": _ms(started),
     }
     if "backend" in dbg:  # 空窓は backend を import する前に返る = backend / model のキーを出さない

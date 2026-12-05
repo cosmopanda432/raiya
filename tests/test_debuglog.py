@@ -206,6 +206,21 @@ class TestEngineConsolidateDebug(_TmpCase):
         self.assertEqual(d["raw"], "[]")
         self.assertEqual(d["raw_len"], 2)
         self.assertIsInstance(d["llm_ms"], int)
+        self.assertIsNone(d["usage"])  # command backend は usage を持たない
+
+    def test_usage_is_copied_from_backend(self):
+        from unittest import mock
+        from raiya import backend
+
+        def fake_call(prompt, max_tokens=1024, purpose=None, usage=None):
+            usage.update(input_tokens=7, output_tokens=2)
+            return "[]"
+
+        self._record(1)
+        d = {}
+        with mock.patch.object(backend, "call_llm", fake_call):
+            self.engine.consolidate(debug=d)
+        self.assertEqual(d["usage"], {"input_tokens": 7, "output_tokens": 2})
 
     def test_filled_even_when_call_llm_raises(self):
         self._record(1)
@@ -277,6 +292,28 @@ class TestHooksDirectCalls(_TmpCase):
         self.assertIn("SENTINEL_BODY", l2["error"])
         with open(self.log, encoding="utf-8") as f:
             self.assertNotIn("SENTINEL_BODY", f.readline())
+
+    def test_usage_reaches_consolidate_event(self):
+        from unittest import mock
+        from raiya import backend
+
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        os.environ["RAIYA_BACKEND"] = "command"
+        os.environ["RAIYA_LLM_CMD"] = "cat"
+        wrote = {"input_tokens": 11, "output_tokens": 5}
+
+        def _fake_llm(prompt, max_tokens=1024, purpose=None, usage=None):
+            usage.update(wrote)
+            return "[]"
+
+        engine = MemoryEngine(state_dir=self.state, new_life=False)
+        engine.record_turn("認証の方針を相談したい", "了解", "s1")
+        with mock.patch.object(backend, "call_llm", side_effect=_fake_llm):
+            hooks._run_consolidation(engine, self.state, "s1", 1)
+        events = [r for r in self.lines() if r["event"] == "consolidate"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["usage"], wrote)
 
 
 class TestInspectDebug(_TmpCase):

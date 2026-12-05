@@ -46,6 +46,13 @@ class TestBackendCommandMode(unittest.TestCase):
         result = backend.call_llm("こんにちは")
         self.assertEqual(result, "固定応答です")
 
+    def test_usage_is_emptied_for_non_anthropic_backend(self):
+        os.environ["RAIYA_BACKEND"] = "command"
+        os.environ["RAIYA_LLM_CMD"] = "cat"
+        usage = {"input_tokens": 99, "stale": 1}
+        self.assertEqual(backend.call_llm("こんにちは", usage=usage), "こんにちは")
+        self.assertEqual(usage, {})
+
     def test_command_backend_passes_stdin_through_cat(self):
         os.environ["RAIYA_BACKEND"] = "command"
         os.environ["RAIYA_LLM_CMD"] = "cat"
@@ -469,6 +476,80 @@ class TestAnthropicApiBackend(unittest.TestCase):
         self.assertIn(str(backend.REQUEST_TIMEOUT_SEC), e.reason)
         self.assertNotIn("SENTINEL_PROMPT_本文", e.reason)
         self.assertNotIn("SENTINEL_TO_ANT", e.reason)
+
+    def _respond(self, body):
+        backend.urllib.request.urlopen = lambda req, timeout=None: _FakeResponse(body)
+
+    def test_usage_is_copied_as_counts_only(self):
+        self._respond({"content": [{"type": "text", "text": "ok"}],
+                       "usage": {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 0,
+                                 "cache_creation_input_tokens": True, "service_tier": "standard"}})
+        usage = {"stale": 1}
+        self.assertEqual(backend.call_llm("テスト", usage=usage), "ok")
+        self.assertEqual(usage, {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 0})
+
+    def test_usage_copies_all_four_integer_fields(self):
+        self._respond({"content": [{"type": "text", "text": "ok"}],
+                       "usage": {"input_tokens": 10, "output_tokens": 3,
+                                 "cache_creation_input_tokens": 4, "cache_read_input_tokens": 0,
+                                 "service_tier": "standard"}})
+        usage = {}
+        self.assertEqual(backend.call_llm("テスト", usage=usage), "ok")
+        self.assertEqual(usage, {"input_tokens": 10, "output_tokens": 3,
+                                 "cache_creation_input_tokens": 4, "cache_read_input_tokens": 0})
+
+    def test_usage_is_emptied_when_reply_has_none(self):
+        self._respond({"content": [{"type": "text", "text": "ok"}]})
+        usage = {"input_tokens": 99}
+        backend.call_llm("テスト", usage=usage)
+        self.assertEqual(usage, {})
+
+    def test_usage_is_emptied_when_call_fails(self):
+        def _raising_urlopen(req, timeout=None):
+            raise urllib.error.URLError("down")
+
+        backend.urllib.request.urlopen = _raising_urlopen
+        usage = {"input_tokens": 99}
+        with self.assertRaises(backend.BackendError):
+            backend.call_llm("テスト", usage=usage)
+        self.assertEqual(usage, {})
+
+    def test_each_attempt_starts_with_empty_usage(self):
+        # call_llm の頭の clear とは別に、試行ごとの入口 (_call_anthropic_api) でも空にする。
+        # call_llm 経由では観測できないので、試行の関数を直に呼んで固定する。
+        def _raising_urlopen(req, timeout=None):
+            raise urllib.error.URLError("down")
+
+        backend.urllib.request.urlopen = _raising_urlopen
+        usage = {"input_tokens": 99}
+        with self.assertRaises(backend.BackendError):
+            backend._call_anthropic_api("テスト", 10, usage=usage)
+        self.assertEqual(usage, {})
+
+    def test_usage_omitted_is_fine(self):
+        self._respond({"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1}})
+        self.assertEqual(backend.call_llm("テスト"), "ok")
+
+    def test_usage_is_last_attempt_after_retry(self):
+        replies = [
+            urllib.error.URLError("down"),
+            _FakeResponse({"content": [{"type": "text", "text": "ok"}],
+                           "usage": {"input_tokens": 7, "output_tokens": 2}}),
+        ]
+        calls = []
+
+        def _urlopen(req, timeout=None):
+            calls.append(1)
+            r = replies[len(calls) - 1]
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        backend.urllib.request.urlopen = _urlopen
+        usage = {"stale": 1}
+        self.assertEqual(backend.call_llm("テスト", usage=usage), "ok")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(usage, {"input_tokens": 7, "output_tokens": 2})
 
 
 class TestClaudeCliBackendProposeExtensions(unittest.TestCase):

@@ -103,7 +103,9 @@ def patched_llm(call_llm):
 
     original = backend.call_llm
 
-    def _wrapped(prompt, max_tokens=1024, purpose=None):
+    def _wrapped(prompt, max_tokens=1024, purpose=None, usage=None):
+        # usage (engine.consolidate が debug のときに渡す診断用の出力引数) は差し替え先に渡さない:
+        # 差し替え先の形は (prompt, max_tokens, purpose) のまま。debug の usage は None になる。
         return call_llm(prompt, max_tokens=max_tokens, purpose=purpose)
 
     backend.call_llm = _wrapped
