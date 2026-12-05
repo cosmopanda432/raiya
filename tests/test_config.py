@@ -267,6 +267,9 @@ class TestPerKeySalvage(ConfigCase):
             "llm:\n  timeout_sec: true\n": "llm.timeout_sec",       # bool は数として受けない
             "llm:\n  openai_max_completion_tokens: true\n": "llm.openai_max_completion_tokens",
             "llm:\n  openai_max_completion_tokens: 1.5\n": "llm.openai_max_completion_tokens",
+            "llm:\n  effort: 3\n": "llm.effort",
+            "llm:\n  effort: true\n": "llm.effort",
+            "llm:\n  effort: [low]\n": "llm.effort",
         }
         for text, key in cases.items():
             with self.subTest(text=text):
@@ -285,12 +288,22 @@ class TestPerKeySalvage(ConfigCase):
             "llm:\n  timeout_sec: -3\n": "llm.timeout_sec",
             "llm:\n  timeout_sec: .inf\n": "llm.timeout_sec",
             "llm:\n  openai_max_completion_tokens: 0\n": "llm.openai_max_completion_tokens",
+            "llm:\n  effort: ultra\n": "llm.effort",
+            "llm:\n  effort: ''\n": "llm.effort",
+            "llm:\n  effort: Low\n": "llm.effort",    # 大文字小文字は区別する (API の値は小文字)
         }
         for text, key in cases.items():
             with self.subTest(text=text):
                 cfg = self.load(text)
                 self.assertEqual(self.categories(cfg), [("bad_value", key)])
                 self.assertEqual(cfg.values, {})
+
+    def test_effort_levels_accepted(self):
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            with self.subTest(level=level):
+                cfg = self.load("llm:\n  effort: {}\n".format(level))
+                self.assertEqual(cfg.values, {"llm.effort": level})
+                self.assertEqual(cfg.issues, ())
 
     def test_int_timeout_accepted(self):
         self.assertEqual(self.load("llm:\n  timeout_sec: 30\n").values, {"llm.timeout_sec": 30})

@@ -49,3 +49,8 @@ llm:
   ## openai-api が送る max_completion_tokens。推論トークンもこの上限に含まれる。
   ## 出力上限の低いモデルに替えたら下げる。>= 1。既定 64000。(このファイルだけ・openai-api だけ)
   # openai_max_completion_tokens: 64000
+
+  ## anthropic-api が送る effort (思考・応答の手間): low | medium | high | xhigh | max。
+  ## 書かなければ送らず、モデルの既定 (claude-haiku-5-5 は medium) のまま。(このファイルだけ・anthropic-api だけ)
+  ## effort を持たないモデル (例: Haiku 4.5) に設定すると API が 400 を返す (再試行されず、統合は失敗する)。モデルを替えるときは外す。
+  # effort: medium

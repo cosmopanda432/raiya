@@ -4268,7 +4268,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
         ],
         # Settings: NamedTuple の欄 (注釈だけ)。呼び出し 1 回ぶんの設定で、`_settings` が毎回作る。
         "backend.py": [
-            ("Settings", "backend", ": str"), ("Settings", "command", ": Optional[str]"), ("Settings", "max_completion_tokens", ": int"),
+            ("Settings", "backend", ": str"), ("Settings", "command", ": Optional[str]"), ("Settings", "effort", ": Optional[str]"), ("Settings", "max_completion_tokens", ": int"),
             ("Settings", "model", ": Optional[str]"), ("Settings", "propose_model", ": Optional[str]"), ("Settings", "timeout_sec", ": float"),
         ],
         # Config・Issue: NamedTuple の欄。`source` の既定は定数 `SRC_NONE` (str)。

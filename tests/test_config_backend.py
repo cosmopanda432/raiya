@@ -130,6 +130,96 @@ class TestFileOnlyKnobs(_Case):
         self.assertEqual(payloads[backend.ANTHROPIC_API_URL]["max_tokens"], backend.ANTHROPIC_MAX_TOKENS)
         self.assertNotIn("max_completion_tokens", payloads[backend.ANTHROPIC_API_URL])
 
+    def _payloads(self, backend_names):
+        """backend ごとに call_llm を 1 回呼び、urlopen に渡った payload を {url: payload} で返す (本物の API は呼ばない)。"""
+        os.environ["OPENAI_API_KEY"] = "k"
+        os.environ["ANTHROPIC_API_KEY"] = "k"
+        payloads = {}
+
+        def fake_urlopen(req, timeout=None):
+            payloads[req.full_url] = json.loads(req.data.decode("utf-8"))
+            return _Resp(OK_BODY)
+
+        with mock.patch.object(backend.urllib.request, "urlopen", fake_urlopen):
+            for name in backend_names:
+                os.environ["RAIYA_BACKEND"] = name
+                backend.call_llm("p", purpose="propose")
+        return payloads
+
+    def test_no_effort_setting_leaves_anthropic_payload_without_output_config(self):
+        self.write_cfg("llm:\n  backend: anthropic-api\n")
+        payload = self._payloads(["anthropic-api"])[backend.ANTHROPIC_API_URL]
+        self.assertNotIn("output_config", payload)
+        self.assertEqual(sorted(payload), ["max_tokens", "messages", "model"])
+
+    def test_effort_setting_reaches_anthropic_payload(self):
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            with self.subTest(level=level):
+                self.write_cfg("llm:\n  effort: {}\n".format(level))
+                payload = self._payloads(["anthropic-api"])[backend.ANTHROPIC_API_URL]
+                self.assertEqual(payload["output_config"], {"effort": level})
+                self.assertEqual(payload["max_tokens"], backend.ANTHROPIC_MAX_TOKENS)
+
+    def test_effort_is_not_sent_to_openai_api(self):
+        self.write_cfg("llm:\n  effort: low\n")
+        payloads = self._payloads(["openai-api", "anthropic-api"])
+        self.assertEqual(payloads[backend.ANTHROPIC_API_URL]["output_config"], {"effort": "low"})
+        self.assertNotIn("output_config", payloads[backend.OPENAI_API_URL])
+        self.assertNotIn("effort", payloads[backend.OPENAI_API_URL])
+
+    def test_explicit_settings_carry_effort_to_the_payload(self):
+        # settings= を明示して渡したとき、effort は設定ファイルでなく渡した settings から運ばれる
+        os.environ["ANTHROPIC_API_KEY"] = "k"
+        self.write_cfg("llm:\n  backend: anthropic-api\n")
+        base = backend._settings()
+        self.assertIsNone(base.effort)
+        sent = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.append(json.loads(req.data.decode("utf-8")))
+            return _Resp(OK_BODY)
+
+        with mock.patch.object(backend.urllib.request, "urlopen", fake_urlopen):
+            backend._call_anthropic_api("p", 1, settings=base._replace(effort="high"))
+            backend._call_anthropic_api("p", 1, settings=base)
+            self.write_cfg("llm:\n  backend: anthropic-api\n  effort: low\n")
+            backend._call_anthropic_api("p", 1, settings=base)  # ファイルが low でも、渡した settings (None) が勝つ
+        self.assertEqual(sent[0]["output_config"], {"effort": "high"})
+        self.assertNotIn("output_config", sent[1])
+        self.assertNotIn("output_config", sent[2])
+
+    def test_settings_resolve_effort_from_the_file_only(self):
+        self.write_cfg("llm:\n  effort: xhigh\n")
+        self.assertEqual(backend._settings().effort, "xhigh")
+        with mock.patch.dict(os.environ, {"RAIYA_EFFORT": "low", "RAIYA_LLM_EFFORT": "low", "EFFORT": "low"}):
+            self.assertEqual(backend._settings().effort, "xhigh")  # env では上書きしない
+        self.write_cfg("llm:\n  model: m\n")
+        self.assertIsNone(backend._settings().effort)
+
+    def test_effort_is_not_sent_to_subprocess_backends(self):
+        self.write_cfg("llm:\n  effort: low\n  command: cat\n")
+        for name in ("claude-cli", "command"):
+            os.environ["RAIYA_BACKEND"] = name
+            with mock.patch.object(backend.subprocess, "run") as run:
+                run.return_value = mock.Mock(returncode=0, stdout="out", stderr="")
+                backend.call_llm("p")
+            argv = run.call_args.args[0]  # claude-cli は引数の列、command は (shell=True でなければ) 実行する列
+            self.assertNotIn("low", argv, name)
+            self.assertFalse([a for a in argv if "effort" in str(a)], name)
+
+    def test_bad_effort_stops_the_call_like_any_bad_key(self):
+        os.environ["ANTHROPIC_API_KEY"] = "k"
+        os.environ["RAIYA_BACKEND"] = "anthropic-api"
+        for text in ("ultra", "''", "3", "true", "[low]", "Low"):
+            with self.subTest(text=text):
+                self.write_cfg("llm:\n  effort: {}\n".format(text))
+                with mock.patch.object(backend.urllib.request, "urlopen") as urlopen:
+                    with self.assertRaises(backend.BackendError) as cm:
+                        backend.call_llm("p")
+                urlopen.assert_not_called()
+                self.assertIn("llm.effort", cm.exception.reason)
+                self.assertNotIn("ultra", cm.exception.reason)
+
     def test_default_max_completion_tokens_is_the_constant(self):
         self.write_cfg("")
         os.environ["OPENAI_API_KEY"] = "k"

@@ -27,6 +27,8 @@ from typing import NamedTuple, Optional, Tuple
 CONFIG_ENV = "RAIYA_CONFIG"
 SCHEMA_VERSION = 1
 VALID_BACKENDS = ("openai-api", "claude-cli", "anthropic-api", "command")
+# llm.effort の許される値 (anthropic-api の output_config.effort。claude-haiku-5-5 の既定は medium)。
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 # config_src (hook_end のレベル 1 キー)
 SRC_DISABLED = "disabled"
@@ -36,7 +38,7 @@ SRC_NONE = "none"
 
 _TOP_KEYS = ("version", "state_dir", "inject_dispositions", "llm")
 _LLM_STR_KEYS = ("backend", "model", "propose_model", "command")
-_LLM_KEYS = _LLM_STR_KEYS + ("timeout_sec", "openai_max_completion_tokens")
+_LLM_KEYS = _LLM_STR_KEYS + ("timeout_sec", "openai_max_completion_tokens", "effort")
 
 SUMMARY_MAX_ISSUES = 8
 # socket.settimeout(1e12) は OverflowError になる。巨大な値が下流 (socket / subprocess) で溢れないように上限を置く。
@@ -235,6 +237,14 @@ def _validate(data):
                     bad("bad_value", "llm.openai_max_completion_tokens", _brief(v))
                 else:
                     values["llm.openai_max_completion_tokens"] = v
+            v = llm.get("effort")
+            if v is not None:
+                if not isinstance(v, str):
+                    bad("bad_type", "llm.effort", type(v).__name__)
+                elif v not in VALID_EFFORTS:
+                    bad("bad_value", "llm.effort", _brief(v))
+                else:
+                    values["llm.effort"] = v
     return values, issues
 
 

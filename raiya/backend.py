@@ -9,6 +9,8 @@ record_introspection/audit) はこのモジュールに依存しない。MCP サ
 設定の優先順位は env (空でない値) > 設定ファイル (`llm:` 節・raiya/config.py) > 既定。
 `llm.timeout_sec` / `llm.openai_max_completion_tokens` はファイルだけ (env の対応物なし):
 ファイルが無ければ定数 REQUEST_TIMEOUT_SEC / OPENAI_MAX_COMPLETION_TOKENS が既定。
+`llm.effort` (low|medium|high|xhigh|max) もファイルだけで、anthropic-api のときだけ payload に
+`"output_config": {"effort": 値}` を足す (無ければ payload は足さない = モデルの既定)。他の backend へは送らない。
 設定ファイルに issue が 1 つでもあれば、LLM を呼ぶ経路 (call_llm と各 `_call_*`) は
 BackendError で止まる (fail-closed: `command` 利用者の backend のタイプミスで、台帳の
 本文を既定の openai-api へ黙って送らないため。設計書 2026-10-23-config-file-design.md §5.2)。
@@ -124,6 +126,7 @@ class Settings(NamedTuple):
     model: Optional[str]
     propose_model: Optional[str]
     command: Optional[str]
+    effort: Optional[str]  # anthropic-api の output_config.effort (llm.effort・ファイルだけ。None = 送らない)
     timeout_sec: float
     max_completion_tokens: int
 
@@ -139,6 +142,7 @@ def _resolve(cfg):
         model=pick("RAIYA_MODEL", "model"),
         propose_model=pick("RAIYA_PROPOSE_MODEL", "propose_model"),
         command=pick("RAIYA_LLM_CMD", "command"),
+        effort=values.get("llm.effort"),  # ファイルだけ (env の対応物なし)。値は config が許可リストで検証済み
         timeout_sec=values.get("llm.timeout_sec", REQUEST_TIMEOUT_SEC),
         max_completion_tokens=values.get("llm.openai_max_completion_tokens", OPENAI_MAX_COMPLETION_TOKENS),
     )
@@ -402,6 +406,9 @@ def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=N
         "max_tokens": ANTHROPIC_MAX_TOKENS,
         "messages": [{"role": "user", "content": prompt}],
     }
+    # settings.effort (llm.effort。ファイルだけ・検証済み)。無ければ足さない = payload は従来と同じ (モデルの既定 effort)。
+    if settings.effort is not None:
+        payload["output_config"] = {"effort": settings.effort}
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         ANTHROPIC_API_URL,
