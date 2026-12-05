@@ -750,6 +750,57 @@ class TestCmdStop(_HooksTestCase):
         self.assertIn("detail_len={}".format(expected_detail_len), log_text)
         self.assertNotIn("SENTINEL_HTTP_本文", log_text)
 
+    def _fill_window_with_anthropic_body(self, session_id, body):
+        """anthropic-api の偽応答 (HTTP 200) を返させて窓を満たし、統合を 1 回走らせる。"""
+
+        class _Resp:
+            def __init__(self, b):
+                self._buf = io.BytesIO(json.dumps(b).encode("utf-8"))
+
+            def __enter__(self):
+                return self._buf
+
+            def __exit__(self, *exc):
+                return False
+
+        os.environ["RAIYA_BACKEND"] = "anthropic-api"
+        os.environ["ANTHROPIC_API_KEY"] = "dummy"
+        saved_urlopen = backend.urllib.request.urlopen
+        backend.urllib.request.urlopen = lambda req, timeout=None: _Resp(body)
+        try:
+            self._fill_window(session_id, "何か発話です", "ok")
+        finally:
+            backend.urllib.request.urlopen = saved_urlopen
+
+    def _assert_window_kept_and_log_bounded(self, expected_in_log):
+        """統合は失敗として記録され、窓は消費されず (pending = CONSOLIDATE_EVERY のまま)、
+        hooks.log に本文・category は出ない (§10.3d)。テストごとに tmpdir が別なので前の名残は無い。"""
+        log_text = self._log_text()
+        self.assertIn("consolidate失敗: BackendError:", log_text)
+        self.assertIn(expected_in_log, log_text)
+        self.assertNotIn("SENTINEL_", log_text)
+        eng = MemoryEngine(state_dir=self.tmpdir, new_life=False)
+        self.assertEqual(eng.audit()["ledger"]["pending"], hooks.CONSOLIDATE_EVERY)
+
+    def test_consolidate_anthropic_refusal_keeps_window(self):
+        # 本文が "[]" (空配列として解析できる) の辞退: F1 が無いと窓が消費される。
+        self._fill_window_with_anthropic_body("s-ant-refusal", {
+            "content": [{"type": "text", "text": "[]"}], "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "SENTINEL_CAT_秘密"}})
+        self._assert_window_kept_and_log_bounded("stop_reason=refusal")
+
+    def test_consolidate_anthropic_propose_truncated_unparseable_json_keeps_window(self):
+        self._fill_window_with_anthropic_body("s-ant-cut", {
+            "content": [{"type": "text", "text": '[{"content": "SENTINEL_CUT_秘密'}],
+            "stop_reason": "max_tokens"})
+        self._assert_window_kept_and_log_bounded("打ち切られました")
+
+    def test_consolidate_anthropic_propose_truncated_parseable_json_keeps_window(self):
+        # 切れた本文が "[]" と解析できる場合: F1 が無いと窓が消費される。
+        self._fill_window_with_anthropic_body("s-ant-cut2", {
+            "content": [{"type": "text", "text": "[]"}], "stop_reason": "max_tokens"})
+        self._assert_window_kept_and_log_bounded("打ち切られました")
+
     def test_consolidate_backend_error_via_claude_cli_nonzero_exit_logs_bounded_summary_only(self):
         """claude-cli backend の stderr (会話や秘密を含みうる) が hooks.log に
         生のまま載らないこと (記憶機能設計書§10.3d)。subprocess.run を差し替え、

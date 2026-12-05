@@ -972,7 +972,8 @@ class MemoryEngine:
         2 つの `_locked` の間 (lock の外) で埋める: `window_ids`/`window_sessions`/`window_n`、
         LLM 呼び出しの前に `backend`/`model`/`prompt`/`prompt_len`、呼び出しの後 (例外でも)
         `llm_ms`/`raw`/`raw_len`/`usage` (例外時は raw=None。usage は anthropic-api の
-        トークン数の dict か None)。dict 以外は無視。engine は何も書かない。
+        トークン数の dict か None。HTTP・接続・解析の失敗では None、応答を受けた後の失敗
+        (辞退・空の応答・propose の打ち切り) では dict が入る)。dict 以外は無視。engine は何も書かない。
         """
 
         def _read():
@@ -1025,7 +1026,8 @@ class MemoryEngine:
                 debug.update(
                     llm_ms=int((time.monotonic() - started) * 1000), raw=raw,
                     raw_len=len(raw) if isinstance(raw, str) else None,
-                    # anthropic-api のときだけ dict (課金区分ごとのトークン数)。他の backend・例外時は None。
+                    # anthropic-api のときだけ dict (課金区分ごとのトークン数)。他の backend と、HTTP・接続・解析の失敗では None
+                    # (応答を受けた後の失敗 = 辞退・空・打ち切りでは入る)。
                     usage=usage_kw["usage"] or None,
                 )
         proposals = _parse_consolidation(raw, notes=notes)

@@ -18,7 +18,7 @@ from raiya import backend, config  # noqa: E402
 LLM_ENV = ("RAIYA_BACKEND", "RAIYA_MODEL", "RAIYA_PROPOSE_MODEL", "RAIYA_LLM_CMD",
            "RAIYA_OPENAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 
-OK_BODY = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "content": []}
+OK_BODY = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "content": [{"type": "text", "text": "ok"}]}
 
 
 class _Resp:

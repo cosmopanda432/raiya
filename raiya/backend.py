@@ -61,6 +61,8 @@ DEFAULT_BACKEND = "openai-api"
 # BackendError.reason に埋め込んでよい値をこれに限定する (記憶機能設計書§10.3d:
 # 長命ログに書ける有界な事実は許可リストの値だけ。リスト外の生値は "other" に丸める)。
 FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "function_call")
+# anthropic-api が stop_reason に返しうる既知の値。reason に埋め込むのはこの値だけ (§10.3d)。
+STOP_REASONS = ("end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal")
 # call_llm(usage=dict) に書き写す anthropic-api の usage の欄 (課金区分ごとのトークン数。本文は持たない)。
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
@@ -82,9 +84,10 @@ class BackendError(RuntimeError):
 
     `reason` = 失敗カテゴリ(このモジュールが書いた定型文。有界な事実=HTTP status・
     backend/model 名(operator の env 設定)・例外クラス名・FINISH_REASONS 許可リスト内の
-    finish_reason 値 だけを埋め込んでよい)。
+    finish_reason 値・STOP_REASONS 許可リスト内の stop_reason 値 だけを埋め込んでよい)。
     `detail` = backend が返した本文(stderr / HTTP body / 応答 body / 接続エラー文 /
-    許可リスト外の finish_reason 生値)。長命な平文ログ(hooks.log)には reason と
+    許可リスト外の finish_reason / stop_reason 生値・anthropic-api の辞退の stop_details.category
+    (値の決まっていない集合なので reason に入れない))。長命な平文ログ(hooks.log)には reason と
     len(detail) だけを書く(記憶機能設計書§10.3c/10.3d)。
     str(e) の書式("reason: detail"、detail が空なら reason のみ)自体は変わらないが、
     中身は §10.3d 以前と2点だけ異なる: (1) 解析失敗の2サイト (openai-api/
@@ -187,7 +190,8 @@ def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
 
     `usage`: 省略可の dict (診断用・engine の `debug` と同じ型の出力引数)。dict のときだけ、
     anthropic-api の応答の usage のうち整数の欄 (USAGE_FIELDS) を書き写す。呼び出しの頭と各試行の
-    頭で空にするので、他の backend・失敗した呼び出しでは空のまま、再試行したときは最後の試行の分だけ残る。
+    頭で空にするので、他の backend と HTTP・接続・解析の失敗では空のまま、応答を受けた後の失敗
+    (辞退・空の応答・propose の打ち切り) では写した値が残る。再試行したときは最後の試行の分だけ残る。
     """
     if isinstance(usage, dict):
         usage.clear()
@@ -196,7 +200,7 @@ def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
     dispatch = {
         "openai-api": lambda p: _call_openai_api(p, max_tokens, purpose=purpose, settings=settings),
         "claude-cli": lambda p: _call_claude_cli(p, purpose=purpose, settings=settings),
-        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, settings=settings, usage=usage),
+        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, purpose=purpose, settings=settings, usage=usage),
         "command": lambda p: _call_command(p, settings=settings),
     }
     fn = dispatch.get(backend_name)
@@ -361,7 +365,7 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
     return text
 
 
-def _call_anthropic_api(prompt, max_tokens, settings=None, usage=None):
+def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=None):
     if isinstance(usage, dict):
         usage.clear()
     if settings is None:
@@ -413,9 +417,42 @@ def _call_anthropic_api(prompt, max_tokens, settings=None, usage=None):
             (k, got[k]) for k in USAGE_FIELDS
             if isinstance(got.get(k), int) and not isinstance(got.get(k), bool)
         )
-    parts = body.get("content", []) if isinstance(body, dict) else []
+    if not isinstance(body, dict):
+        body = {}
+    parts = body.get("content", [])
+    if not isinstance(parts, list):
+        parts = []
+    # thinking ブロックが text の前に来うる (claude-haiku-5-5 は既定で思考する) ので type で拾う。
     texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
-    return "".join(texts).strip()
+    text = "".join(texts).strip()
+    raw_stop = body.get("stop_reason")
+    stop = raw_stop if raw_stop in STOP_REASONS else ("None" if raw_stop is None else "other")
+    if raw_stop == "refusal":
+        # 安全分類器の辞退 (HTTP 200・サーバ側の fallback は無い)。category は値の決まっていない
+        # 集合なので reason に入れず detail へ置く (記憶機能設計書§10.3d)。
+        details = body.get("stop_details")
+        category = details.get("category") if isinstance(details, dict) else None
+        raise BackendError(
+            "anthropic-api が応答を辞退しました (model={}, stop_reason=refusal)".format(model),
+            detail="category={!r}".format(category),
+        )
+    if not text:
+        # 思考だけで終わった応答・text の無い end_turn など。空文字を返すと呼び出し元は
+        # 「LLM が何も言わなかった」(健全) と区別できない。許可リスト外の生値だけ detail へ。
+        raise BackendError(
+            "anthropic-api が空の応答を返しました (model={}, stop_reason={})".format(model, stop),
+            detail="stop_reason={!r}".format(raw_stop) if stop == "other" else "",
+        )
+    if purpose == "propose" and raw_stop == "max_tokens":
+        # openai-api の finish_reason=length と同じ扱い (上の _call_openai_api を参照): 途中で
+        # 切れた JSON を返すと engine._parse_consolidation で健全な空配列と区別できず窓を消費する。
+        # purpose なし (対話・内観) は切れた本文をそのまま返す。切れた本文は detail へ。
+        raise BackendError(
+            "anthropic-api の出力が stop_reason=max_tokens で打ち切られました"
+            " (上限で切れた, model={})".format(model),
+            detail=text,
+        )
+    return text
 
 
 def _call_command(prompt, settings=None):

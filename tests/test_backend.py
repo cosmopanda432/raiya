@@ -551,6 +551,90 @@ class TestAnthropicApiBackend(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(usage, {"input_tokens": 7, "output_tokens": 2})
 
+    def test_refusal_raises_with_category_in_detail_only(self):
+        self._respond({"content": [], "stop_reason": "refusal",
+                       "stop_details": {"type": "refusal", "category": "SENTINEL_CAT"}})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト", purpose="propose")
+        self.assertIn("辞退", ctx.exception.reason)
+        self.assertIn("stop_reason=refusal", ctx.exception.reason)
+        self.assertNotIn("SENTINEL_CAT", ctx.exception.reason)
+        self.assertIn("SENTINEL_CAT", ctx.exception.detail)
+
+    def test_refusal_still_copies_usage(self):
+        self._respond({"content": [], "stop_reason": "refusal", "stop_details": None,
+                       "usage": {"input_tokens": 5, "output_tokens": 0}})
+        usage = {"stale": 1}
+        with self.assertRaises(backend.BackendError):
+            backend.call_llm("テスト", usage=usage)
+        self.assertEqual(usage, {"input_tokens": 5, "output_tokens": 0})
+
+    def test_thinking_only_reply_raises_empty(self):
+        self._respond({"content": [{"type": "thinking", "thinking": "", "signature": "s"}],
+                       "stop_reason": "max_tokens"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertIn("空の応答", ctx.exception.reason)
+        self.assertIn("stop_reason=max_tokens", ctx.exception.reason)
+
+    def test_unknown_stop_reason_is_bounded_in_reason(self):
+        self._respond({"content": [], "stop_reason": "SENTINEL_STOP"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertIn("空の応答", ctx.exception.reason)
+        self.assertIn("stop_reason=other", ctx.exception.reason)
+        self.assertNotIn("SENTINEL_STOP", ctx.exception.reason)
+        self.assertIn("SENTINEL_STOP", ctx.exception.detail)
+
+    def test_thinking_content_is_not_returned(self):
+        self._respond({"content": [{"type": "thinking", "thinking": "SENTINEL_TH"},
+                                   {"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
+        got = backend.call_llm("テスト")
+        self.assertEqual(got, "ok")
+        self.assertNotIn("SENTINEL_TH", got)
+
+    def test_text_less_end_turn_raises_empty(self):
+        self._respond({"content": [], "stop_reason": "end_turn"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertIn("空の応答", ctx.exception.reason)
+        self.assertIn("stop_reason=end_turn", ctx.exception.reason)
+        self.assertEqual(ctx.exception.detail, "")
+
+    def test_missing_stop_reason_is_labeled_none(self):
+        self._respond({"content": []})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertIn("空の応答", ctx.exception.reason)
+        self.assertIn("stop_reason=None", ctx.exception.reason)
+        self.assertNotIn("other", ctx.exception.reason)
+        self.assertEqual(ctx.exception.detail, "")
+
+    def test_refusal_with_text_without_purpose_raises_refusal(self):
+        self._respond({"content": [{"type": "text", "text": "SENTINEL_TXT"}], "stop_reason": "refusal"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertIn("辞退", ctx.exception.reason)
+        self.assertNotIn("SENTINEL_TXT", ctx.exception.reason)
+
+    def test_propose_truncated_by_max_tokens_raises(self):
+        self._respond({"content": [{"type": "text", "text": '[{"content": "SENTINEL_CUT'}],
+                       "stop_reason": "max_tokens"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト", purpose="propose")
+        self.assertIn("打ち切られました", ctx.exception.reason)
+        self.assertNotIn("SENTINEL_CUT", ctx.exception.reason)
+        self.assertIn("SENTINEL_CUT", ctx.exception.detail)
+
+    def test_truncated_reply_without_purpose_is_returned(self):
+        self._respond({"content": [{"type": "text", "text": "途中まで"}], "stop_reason": "max_tokens"})
+        self.assertEqual(backend.call_llm("テスト"), "途中まで")
+
+    def test_text_after_thinking_block_is_returned(self):
+        self._respond({"content": [{"type": "thinking", "thinking": "", "signature": "s"},
+                                   {"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
+        self.assertEqual(backend.call_llm("テスト", purpose="propose"), "ok")
+
 
 class TestClaudeCliBackendProposeExtensions(unittest.TestCase):
     """claude-cli backend は全 purpose で再帰ガード env と --strict-mcp-config を付け
