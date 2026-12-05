@@ -3,6 +3,7 @@
 拒まれる側のテストは、存在しない ABSENT の下にしか当てない。消すのは自作の mkdtemp の中だけ。
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -408,6 +409,68 @@ class TestBackstopInAChild(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("dwb=True", r.stdout)
         self.assertEqual(snapshot(), before)
+
+    def _run_parallel_probe(self, probe_body, expect_in_stdout):
+        # 守る印のファイルは親 (このテスト) が作った dir にある。子は作っていないので、子の guard は消す操作を拒む。
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        mark = os.path.join(d, "must_survive.txt")
+        with open(mark, "w") as f:
+            f.write("mark")
+        probe = os.path.join(d, "test_probe.py")
+        with open(probe, "w") as f:
+            f.write(probe_body % mark)
+        # PYTHONPATH で子が tests の package (guard が立つ) を import できる。-p conftest で repo 直下の conftest.py を子に読ませる。
+        env = dict(os.environ, PYTHONPATH=REPO_ROOT, PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run(
+            [sys.executable, "-m", "pytest", "-n", "2", "-p", "no:cacheprovider", "-p", "conftest", "-q", probe],
+            cwd=d,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(expect_in_stdout, r.stdout, r.stdout + r.stderr)  # -p の import 誤りなどの別の理由で落ちたのではない
+        self.assertTrue(os.path.exists(mark), r.stdout + r.stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec("xdist"), "pytest-xdist is not installed")
+    def test_parallel_run_fails_on_swallowed_refusal(self):
+        self._run_parallel_probe(
+            "import os, threading\n"
+            "from tests import _audit_guard\n"
+            "def test_swallow():\n"
+            "    assert _audit_guard.installed()\n"
+            "    def run():\n"
+            "        try:\n"
+            "            os.remove(%r)\n"
+            "        except BaseException:\n"
+            "            pass\n"
+            "    t = threading.Thread(target=run); t.start(); t.join()\n"
+            "def test_other():\n"
+            "    pass\n",
+            "1 error",
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("xdist"), "pytest-xdist is not installed")
+    def test_parallel_run_fails_on_refusal_in_setupclass(self):
+        self._run_parallel_probe(
+            "import os, unittest\n"
+            "from tests import _audit_guard\n"
+            "class C(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        assert _audit_guard.installed()\n"
+            "        try:\n"
+            "            os.remove(%r)\n"
+            "        except BaseException:\n"
+            "            pass\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    def test_b(self):\n"
+            "        pass\n",
+            "unexpected refusal(s) since the last report",
+        )
 
     def test_clean_child_exits_zero(self):
         r = self._run("")

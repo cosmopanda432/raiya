@@ -18,9 +18,10 @@ dependencies = ["PyYAML>=6.0.1,<7"]
 # MCP サーバ (raiya/mcp_server.py, `raiya-mcp-server`) だけは公式 MCP Python SDK を必要とする:
 #   pip install -e ".[mcp]"   (mcp 2.x は Python 3.10+)
 mcp = ["mcp>=2,<3"]
-# テスト自体は標準ライブラリの unittest のみを使う (MCP サーバのテストは上記 extra が
-# 無ければ skip する)。この節は「開発時に何かインストールしたくなったら」のための空の受け皿。
-dev = []
+# テスト自体は標準ライブラリの unittest のみで書く (MCP サーバのテストは上記 extra が
+# 無ければ skip する)。dev は開発時だけの道具: pytest + pytest-xdist で全体を並列に走らせる
+# (scripts/test/all.sh。2026-12-05)。コアの依存には入らない。
+dev = ["pytest>=8.0", "pytest-xdist>=3"]
 
 [project.scripts]
 raiya-cli = "raiya.cli:main"
