@@ -26,7 +26,8 @@ API キー (RAIYA_OPENAI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY) は env �
                          (claude-cli の propose 呼び出しは `--no-session-persistence`
                          も付ける)
 
-呼び出し失敗時は 1 回だけ再試行し、それでも失敗すれば BackendError を送出する。
+呼び出し失敗時は 1 回だけ再試行し (再試行しても同じ結果になる失敗 = BackendError.retryable が False
+のものは再試行しない)、それでも失敗すれば BackendError を送出する。
 BackendError は reason (有界な事実のみの定型文) と detail (backend の生出力。stderr /
 HTTP body 等で会話本文や秘密を含みうるため長命な平文ログには書かない) に分かれる
 (記憶機能設計書§10.3d)。
@@ -67,6 +68,14 @@ STOP_REASONS = ("end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_tu
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 
+def _http_retryable(code):
+    """HTTP status が再試行に値するか。4xx は同じ要求なら同じ結果なので False。
+    ただし 408 (timeout)・409 (conflict)・429 (rate limit) は一時的なので True。5xx は True。"""
+    if 400 <= code < 500:
+        return code in (408, 409, 429)
+    return True
+
+
 def _finish_reason_label(value):
     """finish_reason を BackendError.reason へ埋め込める有界なラベルに丸める。
 
@@ -89,15 +98,21 @@ class BackendError(RuntimeError):
     許可リスト外の finish_reason / stop_reason 生値・anthropic-api の辞退の stop_details.category
     (値の決まっていない集合なので reason に入れない))。長命な平文ログ(hooks.log)には reason と
     len(detail) だけを書く(記憶機能設計書§10.3c/10.3d)。
+    `retryable` = call_llm が再試行してよいか (キーワード専用・既定 True)。False は再試行しても
+    同じ結果になる失敗 (鍵・設定が無い・HTTP 4xx (408/409/429 を除く)・辞退) で、call_llm が包んだ
+    BackendError にも写す。
     str(e) の書式("reason: detail"、detail が空なら reason のみ)自体は変わらないが、
     中身は §10.3d 以前と2点だけ異なる: (1) 解析失敗の2サイト (openai-api/
     anthropic-api) は reason に例外クラス名が増えた。(2) finish_reason が
     許可リスト外のとき reason 側は "other" に丸められ、生値は detail 側へ移る。
     """
 
-    def __init__(self, reason, detail=""):
+    def __init__(self, reason, detail="", *, retryable=True):
         self.reason = reason
         self.detail = detail or ""
+        # call_llm が再試行してよいか。False は「もう一度呼んでも同じ結果になる」失敗
+        # (鍵・設定が無い・HTTP 4xx (408/409/429 を除く)・辞退)。reason・str(e) には出さない。
+        self.retryable = bool(retryable)
         message = "{}: {}".format(reason, self.detail) if self.detail else reason
         super().__init__(message)
 
@@ -179,7 +194,9 @@ def describe(purpose=None):
 def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
     """設定された backend で LLM を呼び出し、応答テキストを返す。
 
-    失敗時は 1 回再試行し、それでも失敗すれば BackendError を送出する。
+    失敗時は 1 回再試行し、それでも失敗すれば BackendError を送出する。ただし
+    `BackendError.retryable` が False の失敗 (鍵・設定が無い・HTTP 4xx (408/409/429 を除く)・
+    辞退) は再試行せず、すぐ送出する。
     設定は再試行ループの外で 1 回だけ解決する (設定ファイルの不正は再試行しない)。
 
     `purpose="propose"` を渡すと propose 専用モデル (RAIYA_PROPOSE_MODEL。既定は
@@ -217,9 +234,12 @@ def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
             return fn(prompt)
         except BackendError as e:
             last_err = e
+            if not e.retryable:
+                break
     raise BackendError(
         "LLM 呼び出しに失敗しました (backend={}): {}".format(backend_name, last_err.reason),
         detail=last_err.detail,
+        retryable=last_err.retryable,
     )
 
 
@@ -265,7 +285,7 @@ def _call_claude_cli(prompt, purpose=None, settings=None):
             stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError as e:
-        raise BackendError("claude コマンドが見つかりません (Claude Code がインストールされていますか)") from e
+        raise BackendError("claude コマンドが見つかりません (Claude Code がインストールされていますか)", retryable=False) from e
     except subprocess.TimeoutExpired as e:
         raise BackendError("claude -p の呼び出しがタイムアウトしました") from e
     if result.returncode != 0:
@@ -289,7 +309,7 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
         settings = _settings()
     api_key = os.environ.get("RAIYA_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        raise BackendError("OPENAI_API_KEY (または RAIYA_OPENAI_API_KEY) が設定されていません")
+        raise BackendError("OPENAI_API_KEY (または RAIYA_OPENAI_API_KEY) が設定されていません", retryable=False)
     model = _model_for("openai-api", purpose, settings)
     payload = {
         "model": model,
@@ -313,7 +333,9 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
-        raise BackendError("openai-api が HTTP {} を返しました".format(e.code), detail=detail) from e
+        raise BackendError(
+            "openai-api が HTTP {} を返しました".format(e.code), detail=detail, retryable=_http_retryable(e.code)
+        ) from e
     except urllib.error.URLError as e:
         raise BackendError("openai-api への接続に失敗しました", detail=str(e)) from e
     except (TimeoutError, socket.timeout) as e:
@@ -372,7 +394,7 @@ def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=N
         settings = _settings()
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        raise BackendError("ANTHROPIC_API_KEY が設定されていません")
+        raise BackendError("ANTHROPIC_API_KEY が設定されていません", retryable=False)
     model = _model_for("anthropic-api", None, settings)
     payload = {
         "model": model,
@@ -396,7 +418,9 @@ def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=N
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
-        raise BackendError("anthropic-api が HTTP {} を返しました".format(e.code), detail=detail) from e
+        raise BackendError(
+            "anthropic-api が HTTP {} を返しました".format(e.code), detail=detail, retryable=_http_retryable(e.code)
+        ) from e
     except urllib.error.URLError as e:
         raise BackendError("anthropic-api への接続に失敗しました", detail=str(e)) from e
     except (TimeoutError, socket.timeout) as e:
@@ -435,6 +459,7 @@ def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=N
         raise BackendError(
             "anthropic-api が応答を辞退しました (model={}, stop_reason=refusal)".format(model),
             detail="category={!r}".format(category),
+            retryable=False,
         )
     if not text:
         # 思考だけで終わった応答・text の無い end_turn など。空文字を返すと呼び出し元は
@@ -460,7 +485,7 @@ def _call_command(prompt, settings=None):
         settings = _settings()
     cmd = settings.command
     if not cmd:
-        raise BackendError("RAIYA_LLM_CMD が設定されていません")
+        raise BackendError("RAIYA_LLM_CMD が設定されていません", retryable=False)
     try:
         result = subprocess.run(
             cmd,

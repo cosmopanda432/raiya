@@ -136,6 +136,19 @@ class _FakeResponse:
         return False
 
 
+class _RawBytesResponse:
+    """JSON でない本文を返す偽の応答 (解析の失敗を起こす)。"""
+
+    def __init__(self, raw):
+        self._buf = io.BytesIO(raw)
+
+    def __enter__(self):
+        return self._buf
+
+    def __exit__(self, *exc):
+        return False
+
+
 class TestOpenAiApiBackend(unittest.TestCase):
     """openai-api backend (既定 backend) の pin。実 API は呼ばない
     (urllib.request.urlopen を差し替える)。"""
@@ -175,6 +188,90 @@ class TestOpenAiApiBackend(unittest.TestCase):
         os.environ.pop("OPENAI_API_KEY", None)
         with self.assertRaises(backend.BackendError):
             backend.call_llm("テスト")
+
+    def _raise_http(self, code):
+        calls = []
+
+        def _urlopen(req, timeout=None):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                backend.OPENAI_API_URL, code, "x", {}, io.BytesIO(b'{"error":"SENTINEL_BODY"}')
+            )
+
+        backend.urllib.request.urlopen = _urlopen
+        return calls
+
+    def test_missing_key_is_not_retried_and_never_calls_urlopen(self):
+        os.environ.pop("OPENAI_API_KEY", None)
+        calls = self._raise_http(500)
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(calls, [])
+        self.assertFalse(ctx.exception.retryable)
+
+    def _assert_retried(self, make_result, **call_kwargs):
+        """偽の urlopen で call_llm し、MAX_RETRIES+1 回呼ばれ retryable が True なことを確かめる。
+        make_result は呼ぶたびに 例外 (投げる) か応答 (返す) を新しく作る (応答の buffer は 1 回で尽きるため)。"""
+        calls = []
+
+        def _urlopen(req, timeout=None):
+            calls.append(1)
+            result = make_result()
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        backend.urllib.request.urlopen = _urlopen
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト", **call_kwargs)
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_openai_connection_failure_is_retried(self):
+        self._assert_retried(lambda: urllib.error.URLError("down"))
+
+    def test_openai_parse_failure_is_retried(self):
+        self._assert_retried(lambda: _RawBytesResponse(b"not-json"))
+
+    def test_openai_missing_choices_is_retried(self):
+        for body in ({}, {"choices": []}):
+            self._assert_retried(lambda body=body: _FakeResponse(body))
+
+    def test_openai_propose_length_truncation_is_still_retried(self):
+        self._assert_retried(
+            lambda: _FakeResponse({"choices": [{"message": {"content": "切れ"}, "finish_reason": "length"}]}),
+            purpose="propose",
+        )
+
+    def test_http_400_is_not_retried(self):
+        calls = self._raise_http(400)
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_http_429_and_5xx_are_retried(self):
+        for code in (429, 503):
+            calls = self._raise_http(code)
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+            self.assertEqual(len(calls), backend.MAX_RETRIES + 1, code)
+            self.assertTrue(ctx.exception.retryable, code)
+
+    def test_length_and_content_filter_empty_replies_are_still_retried(self):
+        for finish in ("length", "content_filter"):
+            calls = []
+            body = {"choices": [{"message": {"content": ""}, "finish_reason": finish}]}
+
+            def _urlopen(req, timeout=None):
+                calls.append(1)
+                return _FakeResponse(body)
+
+            backend.urllib.request.urlopen = _urlopen
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+            self.assertEqual(len(calls), backend.MAX_RETRIES + 1, finish)
+            self.assertTrue(ctx.exception.retryable, finish)
 
     def test_raiya_openai_api_key_takes_precedence(self):
         os.environ["RAIYA_OPENAI_API_KEY"] = "sk-raiya"
@@ -569,6 +666,96 @@ class TestAnthropicApiBackend(unittest.TestCase):
             backend.call_llm("テスト", usage=usage)
         self.assertEqual(usage, {"input_tokens": 5, "output_tokens": 0})
 
+    def _count_calls(self, outcome):
+        """偽の urlopen。outcome は 例外 (投げる) か dict (応答)。呼ばれた回数を数える list を返す。"""
+        calls = []
+
+        def _urlopen(req, timeout=None):
+            calls.append(1)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _FakeResponse(outcome)
+
+        backend.urllib.request.urlopen = _urlopen
+        return calls
+
+    def _http_error(self, code):
+        return urllib.error.HTTPError(
+            backend.ANTHROPIC_API_URL, code, "x", {}, io.BytesIO(b'{"error":"SENTINEL_BODY"}')
+        )
+
+    def test_http_400_and_401_are_not_retried(self):
+        for code in (400, 401):
+            calls = self._count_calls(self._http_error(code))
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+            self.assertEqual(len(calls), 1, code)
+            self.assertFalse(ctx.exception.retryable, code)
+            self.assertIn("HTTP {}".format(code), ctx.exception.reason)
+
+    def test_http_429_and_5xx_are_retried(self):
+        for code in (408, 409, 429, 500, 529):
+            calls = self._count_calls(self._http_error(code))
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+            self.assertEqual(len(calls), backend.MAX_RETRIES + 1, code)
+            self.assertTrue(ctx.exception.retryable, code)
+
+    def test_refusal_is_not_retried_and_keeps_first_usage(self):
+        calls = self._count_calls({"content": [], "stop_reason": "refusal", "stop_details": None,
+                                   "usage": {"input_tokens": 5, "output_tokens": 0}})
+        usage = {"stale": 1}
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト", usage=usage)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(usage, {"input_tokens": 5, "output_tokens": 0})
+
+    def test_empty_reply_is_still_retried(self):
+        calls = self._count_calls({"content": [], "stop_reason": "end_turn"})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_propose_truncation_is_still_retried(self):
+        calls = self._count_calls({"content": [{"type": "text", "text": "切れ"}], "stop_reason": "max_tokens"})
+        with self.assertRaises(backend.BackendError):
+            backend.call_llm("テスト", purpose="propose")
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
+
+    def test_anthropic_parse_failure_is_retried(self):
+        calls = []
+
+        def _urlopen(req, timeout=None):
+            calls.append(1)
+            return _RawBytesResponse(b"not-json")
+
+        backend.urllib.request.urlopen = _urlopen
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_connection_failure_is_retried(self):
+        calls = self._count_calls(urllib.error.URLError("down"))
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_missing_key_is_not_retried_and_never_calls_urlopen(self):
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        calls = self._count_calls({"content": [{"type": "text", "text": "ok"}]})
+        with self.assertRaises(backend.BackendError) as ctx:
+            backend.call_llm("テスト")
+        self.assertEqual(calls, [])
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(
+            ctx.exception.reason,
+            "LLM 呼び出しに失敗しました (backend=anthropic-api): ANTHROPIC_API_KEY が設定されていません",
+        )
+
     def test_thinking_only_reply_raises_empty(self):
         self._respond({"content": [{"type": "thinking", "thinking": "", "signature": "s"}],
                        "stop_reason": "max_tokens"})
@@ -835,15 +1022,64 @@ class TestSubprocessBackendErrorTranslation(unittest.TestCase):
         self.assertIs(ctx.exception.__cause__, exc)
 
     def test_call_llm_retries_then_raises_backend_error(self):
+        # タイムアウトは一時的な失敗なので MAX_RETRIES 回再試行する。
+        os.environ["RAIYA_BACKEND"] = "claude-cli"
+        exc = backend.subprocess.TimeoutExpired(cmd="claude", timeout=1)
+        with mock.patch.object(backend.subprocess, "run", side_effect=exc) as run:
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+        self.assertEqual(run.call_count, backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_call_llm_does_not_retry_when_claude_is_missing(self):
         os.environ["RAIYA_BACKEND"] = "claude-cli"
         with mock.patch.object(backend.subprocess, "run", side_effect=FileNotFoundError("claude")) as run:
             with self.assertRaises(backend.BackendError) as ctx:
                 backend.call_llm("テスト")
-        self.assertEqual(run.call_count, backend.MAX_RETRIES + 1)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(ctx.exception.retryable)
         self.assertEqual(
             ctx.exception.reason,
             "LLM 呼び出しに失敗しました (backend=claude-cli): claude コマンドが見つかりません (Claude Code がインストールされていますか)",
         )
+
+    def test_claude_cli_nonzero_exit_is_still_retried(self):
+        os.environ["RAIYA_BACKEND"] = "claude-cli"
+
+        class _Fail:
+            returncode = 1
+            stdout = ""
+            stderr = "boom"
+
+        with mock.patch.object(backend.subprocess, "run", return_value=_Fail()) as run:
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+        self.assertEqual(run.call_count, backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_command_missing_cmd_is_not_retried(self):
+        os.environ["RAIYA_BACKEND"] = "command"
+        os.environ.pop("RAIYA_LLM_CMD", None)
+        with mock.patch.object(backend.subprocess, "run") as run:
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+        self.assertEqual(run.call_count, 0)
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_command_nonzero_exit_is_still_retried(self):
+        os.environ["RAIYA_BACKEND"] = "command"
+        os.environ["RAIYA_LLM_CMD"] = "dummy-llm"
+
+        class _Fail:
+            returncode = 1
+            stdout = ""
+            stderr = "boom"
+
+        with mock.patch.object(backend.subprocess, "run", return_value=_Fail()) as run:
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.call_llm("テスト")
+        self.assertEqual(run.call_count, backend.MAX_RETRIES + 1)
+        self.assertTrue(ctx.exception.retryable)
 
     def test_call_llm_recovers_when_retry_succeeds(self):
         os.environ["RAIYA_BACKEND"] = "command"
@@ -875,6 +1111,20 @@ class TestBackendErrorClass(unittest.TestCase):
         self.assertEqual(e.reason, "reason-text")
         self.assertEqual(e.detail, "detail-text")
         self.assertEqual(str(e), "reason-text: detail-text")
+
+    def test_retryable_defaults_to_true_and_is_keyword_only(self):
+        self.assertIs(backend.BackendError("x").retryable, True)
+        self.assertIs(backend.BackendError("x", detail="d").retryable, True)
+        self.assertIs(backend.BackendError("x", retryable=False).retryable, False)
+        with self.assertRaises(TypeError):
+            backend.BackendError("x", "d", False)
+
+    def test_retryable_does_not_change_str_or_reason(self):
+        e = backend.BackendError("reason-text", detail="detail-text", retryable=False)
+        self.assertEqual(str(e), "reason-text: detail-text")
+        self.assertEqual(e.reason, "reason-text")
+        self.assertEqual(e.detail, "detail-text")
+        self.assertEqual(str(backend.BackendError("r", retryable=False)), "r")
 
 
 class TestDescribeMatchesActualCall(unittest.TestCase):
