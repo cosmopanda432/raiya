@@ -259,6 +259,13 @@ class TestMemoryEnginePropose(unittest.TestCase):
         eng.propose(turn)
         self.assertEqual(calls, ["propose"])
 
+    def test_propose_does_not_pass_a_schema(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        turn = sansho.Turn(user_text="私は猫が好きです", assistant_text="")
+        with mock.patch("raiya.backend.call_llm", return_value="[]") as call:
+            eng.propose(turn)
+        self.assertNotIn("schema", call.call_args.kwargs)
+
     def test_engine_module_does_not_import_backend_at_top_level(self):
         # engine.py 自体のトップレベルは backend を import しない (propose() の
         # 関数本体の中だけで遅延 import する)。モジュール直下の文だけを ast で見る
@@ -802,6 +809,97 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertEqual(result["skipped"], "already_consolidated")
         self.assertEqual(result["decisions"], [])
         self.assertEqual(eng.audit()["seed_count"], 0)
+
+    # --- structured outputs (設計書 2026-12-05-structured-outputs-design.md T3) ---
+    def test_consolidation_schema_root_has_only_proposals(self):
+        schema = engine._consolidation_schema()
+        self.assertEqual(list(schema["properties"]), ["proposals"])
+        self.assertEqual(schema["required"], ["proposals"])
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(schema["properties"]["proposals"]["type"], "array")
+
+    def test_consolidation_schema_items_follow_the_prompt_order_and_constants(self):
+        from raiya import alaya
+        items = engine._consolidation_schema()["properties"]["proposals"]["items"]
+        order = ["kind", "action", "target_id", "content", "conditions", "polarity", "evidence"]
+        self.assertEqual(list(items["properties"]), order)
+        self.assertEqual(items["required"], order)
+        props = items["properties"]
+        self.assertEqual(props["kind"]["enum"], list(alaya.VALID_KINDS))
+        self.assertEqual(props["action"]["enum"], list(alaya.VALID_ACTIONS))
+        self.assertEqual(props["polarity"]["enum"], list(alaya.VALID_POLARITIES))
+        self.assertEqual(props["target_id"]["type"], ["integer", "null"])
+        self.assertEqual(props["evidence"]["items"]["properties"]["source"]["enum"], list(engine.EVIDENCE_SOURCES))
+        self.assertEqual(engine.EVIDENCE_SOURCES, ("user", "assistant"))
+
+    def test_consolidation_schema_uses_only_keywords_both_apis_accept(self):
+        banned = {"maxItems", "minItems", "minLength", "maxLength", "pattern", "format", "oneOf", "allOf",
+                  "anyOf", "not", "$ref", "minimum", "maximum", "description"}
+
+        def walk(node, path):
+            if isinstance(node, dict):
+                self.assertFalse(banned & set(node), path)
+                if node.get("type") == "object":
+                    self.assertIs(node.get("additionalProperties"), False, path)
+                    self.assertEqual(node.get("required"), list(node["properties"]), path)
+                for k, v in node.items():
+                    walk(v, path + "/" + str(k))
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    walk(v, "{}[{}]".format(path, i))
+
+        schema = engine._consolidation_schema()
+        walk(schema, "")
+        json.dumps(schema)
+
+    def test_consolidation_schema_is_a_fresh_object_each_call(self):
+        first = engine._consolidation_schema()
+        pristine = json.loads(json.dumps(first))
+        first["properties"]["proposals"]["items"]["properties"]["kind"]["enum"].append("X")
+        first["properties"]["extra"] = {}
+        self.assertEqual(engine._consolidation_schema(), pristine)
+
+    def test_consolidate_passes_the_schema_to_call_llm(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("猫が好き", "いいですね")
+        with mock.patch("raiya.backend.call_llm", return_value='{"proposals": []}') as call:
+            result = eng.consolidate()
+        self.assertEqual(call.call_args.kwargs["schema"], engine._consolidation_schema())
+        self.assertIsNone(result["skipped"])
+        self.assertEqual(eng.audit()["ledger"]["pending"], 0)
+
+    def test_wrapped_and_bare_arrays_parse_the_same(self):
+        good = {"kind": "決定", "action": "reinforce", "target_id": 3, "content": "A を採用",
+                "conditions": ["A"], "polarity": "善", "evidence": [{"source": "user", "span": "A にする"}]}
+        bracket = dict(good, content="A を採用 [x]", evidence=[{"source": "user", "span": "A]で"}])
+        cases = {
+            "empty": [],
+            "good": [good],
+            "over_max": [dict(good, content="c{}".format(i)) for i in range(engine.CONSOLIDATE_MAX + 1)],
+            "delete": [dict(good, action="delete")],
+            "brackets": [bracket],
+        }
+        for name, x in cases.items():
+            with self.subTest(case=name):
+                n_wrapped, n_bare = [], []
+                wrapped = engine._parse_consolidation(json.dumps({"proposals": x}, ensure_ascii=False), notes=n_wrapped)
+                bare = engine._parse_consolidation(json.dumps(x, ensure_ascii=False), notes=n_bare)
+                self.assertEqual(wrapped, bare)
+                self.assertEqual(n_wrapped, n_bare)
+                self.assertIsNotNone(wrapped)
+
+    def test_truncated_wrapped_output_is_unparseable(self):
+        notes = []
+        self.assertIsNone(engine._parse_consolidation('{"proposals": [{"content": "a"', notes=notes))
+        self.assertTrue(notes)
+
+    def test_consolidate_wrapped_truncation_keeps_the_window(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("猫が好き", "いいですね")
+        with mock.patch("raiya.backend.call_llm", return_value='{"proposals": [{"content": "a"'):
+            result = eng.consolidate()
+        self.assertEqual(result["skipped"], "unparseable")
+        self.assertEqual(eng.audit()["ledger"]["pending"], 1)
 
     def test_consolidate_parse_notes_on_broken_output(self):
         eng = MemoryEngine(state_dir=self.tmpdir)

@@ -38,7 +38,7 @@ SRC_NONE = "none"
 
 _TOP_KEYS = ("version", "state_dir", "inject_dispositions", "llm")
 _LLM_STR_KEYS = ("backend", "model", "propose_model", "command")
-_LLM_KEYS = _LLM_STR_KEYS + ("timeout_sec", "openai_max_completion_tokens", "effort")
+_LLM_KEYS = _LLM_STR_KEYS + ("timeout_sec", "openai_max_completion_tokens", "effort", "structured_outputs")
 
 SUMMARY_MAX_ISSUES = 8
 # socket.settimeout(1e12) は OverflowError になる。巨大な値が下流 (socket / subprocess) で溢れないように上限を置く。
@@ -245,6 +245,12 @@ def _validate(data):
                     bad("bad_value", "llm.effort", _brief(v))
                 else:
                     values["llm.effort"] = v
+            v = llm.get("structured_outputs")
+            if v is not None:
+                if isinstance(v, bool):
+                    values["llm.structured_outputs"] = v
+                else:
+                    bad("bad_type", "llm.structured_outputs", type(v).__name__)
     return values, issues
 
 

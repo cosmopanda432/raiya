@@ -974,6 +974,10 @@ class MemoryEngine:
         `llm_ms`/`raw`/`raw_len`/`usage` (例外時は raw=None。usage は anthropic-api の
         トークン数の dict か None。HTTP・接続・解析の失敗では None、応答を受けた後の失敗
         (辞退・空の応答・propose の打ち切り) では dict が入る)。dict 以外は無視。engine は何も書かない。
+
+        LLM には `schema=_consolidation_schema()` を渡す。設定 `llm.structured_outputs` が真で backend が
+        anthropic-api / openai-api のときだけ API に送られ (応答は `{"proposals": [...]}`)、それ以外は
+        捨てられる。解析は今の寛容なパーサのまま (包んだ形も配列の形も同じ結果)。
         """
 
         def _read():
@@ -1020,7 +1024,9 @@ class MemoryEngine:
         usage_kw = {"usage": {}} if isinstance(debug, dict) else {}
         started = time.monotonic()
         try:
-            raw = backend.call_llm(prompt, max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose", **usage_kw)
+            raw = backend.call_llm(
+                prompt, max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose", schema=_consolidation_schema(), **usage_kw
+            )
         finally:
             if isinstance(debug, dict):
                 debug.update(
@@ -1296,6 +1302,52 @@ SCOPE_GUIDE = (
     "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
 )
 KIND_JSON_FIELD = '"kind": "決定 または 回避策 または 所在 または 再開点 または 性向", '
+# 統合の提案の evidence の source として許す値 (structured outputs のスキーマの enum。alaya は字面で比べる)。
+EVIDENCE_SOURCES = ("user", "assistant")
+
+
+def _consolidation_schema():
+    """統合の応答の JSON Schema (structured outputs 用)。呼ぶたびに新しい dict を返す。
+
+    根は object `{"proposals": [...]}` (OpenAI は根が object 必須)。欄の順はプロンプトの例と同じ。
+    両 API が受ける部分だけで組む (maxItems・minLength・oneOf などは使わない)。件数の上限
+    (CONSOLIDATE_MAX) と空の content の却下は今までどおりパーサに残す。
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "proposals": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(VALID_KINDS)},
+                        "action": {"type": "string", "enum": list(VALID_ACTIONS)},
+                        "target_id": {"type": ["integer", "null"]},
+                        "content": {"type": "string"},
+                        "conditions": {"type": "array", "items": {"type": "string"}},
+                        "polarity": {"type": "string", "enum": list(VALID_POLARITIES)},
+                        "evidence": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "source": {"type": "string", "enum": list(EVIDENCE_SOURCES)},
+                                    "span": {"type": "string"},
+                                },
+                                "required": ["source", "span"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["kind", "action", "target_id", "content", "conditions", "polarity", "evidence"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["proposals"],
+        "additionalProperties": False,
+    }
 
 
 def _build_propose_prompt(user_text, assistant_text):

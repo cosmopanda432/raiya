@@ -84,6 +84,7 @@ llm:
   timeout_sec: 60             # 0 < x <= 10**9 (ファイルのみ。socket.settimeout が溢れないための上限)
   openai_max_completion_tokens: 64000   # >= 1 (ファイルのみ・openai-api だけに効く)
   effort: medium              # low | medium | high | xhigh | max (ファイルのみ・anthropic-api だけに効く。書かなければ送らない)
+  structured_outputs: false   # bool (ファイルのみ・anthropic-api / openai-api の統合だけに効く。既定 false。openai-api は本物で未確認)
 ```
 
 - **置き場所** (最初に当たった 1 つだけ): `RAIYA_CONFIG` が空文字 → 使わない / `RAIYA_CONFIG` が

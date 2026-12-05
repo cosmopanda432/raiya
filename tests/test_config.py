@@ -298,6 +298,20 @@ class TestPerKeySalvage(ConfigCase):
                 self.assertEqual(self.categories(cfg), [("bad_value", key)])
                 self.assertEqual(cfg.values, {})
 
+    def test_structured_outputs_bool_accepted(self):
+        for text, want in (("true", True), ("false", False)):
+            with self.subTest(value=text):
+                cfg = self.load("llm:\n  structured_outputs: {}\n".format(text))
+                self.assertEqual(cfg.values, {"llm.structured_outputs": want})
+                self.assertEqual(cfg.issues, ())
+
+    def test_structured_outputs_non_bool_is_bad_type(self):
+        for text in ('"yes"', "1", '"true"'):
+            with self.subTest(value=text):
+                cfg = self.load("llm:\n  structured_outputs: {}\n".format(text))
+                self.assertEqual(self.categories(cfg), [("bad_type", "llm.structured_outputs")])
+                self.assertEqual(cfg.values, {})
+
     def test_effort_levels_accepted(self):
         for level in ("low", "medium", "high", "xhigh", "max"):
             with self.subTest(level=level):

@@ -11,6 +11,8 @@ record_introspection/audit) はこのモジュールに依存しない。MCP サ
 ファイルが無ければ定数 REQUEST_TIMEOUT_SEC / OPENAI_MAX_COMPLETION_TOKENS が既定。
 `llm.effort` (low|medium|high|xhigh|max) もファイルだけで、anthropic-api のときだけ payload に
 `"output_config": {"effort": 値}` を足す (無ければ payload は足さない = モデルの既定)。他の backend へは送らない。
+`llm.structured_outputs` (bool・既定 false) もファイルだけ。真のとき、`call_llm(schema=...)` の JSON Schema を
+anthropic-api は `output_config.format`、openai-api は `response_format` (strict) で送る (claude-cli・command には送らない)。
 設定ファイルに issue が 1 つでもあれば、LLM を呼ぶ経路 (call_llm と各 `_call_*`) は
 BackendError で止まる (fail-closed: `command` 利用者の backend のタイプミスで、台帳の
 本文を既定の openai-api へ黙って送らないため。設計書 2026-10-23-config-file-design.md §5.2)。
@@ -58,6 +60,8 @@ MAX_RETRIES = 1  # 失敗時の再試行回数 (合計で最大 MAX_RETRIES+1 �
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_API_VERSION = "2023-06-01"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+# openai-api の response_format.json_schema.name (API の規則: a-z A-Z 0-9 _ - で 64 字まで)。
+OPENAI_SCHEMA_NAME = "raiya_response"
 DEFAULT_BACKEND = "openai-api"
 
 # openai-api が finish_reason に返しうる既知の値 (OpenAI API 仕様上の enum)。
@@ -101,7 +105,8 @@ class BackendError(RuntimeError):
     (値の決まっていない集合なので reason に入れない))。長命な平文ログ(hooks.log)には reason と
     len(detail) だけを書く(記憶機能設計書§10.3c/10.3d)。
     `retryable` = call_llm が再試行してよいか (キーワード専用・既定 True)。False は再試行しても
-    同じ結果になる失敗 (鍵・設定が無い・HTTP 4xx (408/409/429 を除く)・辞退) で、call_llm が包んだ
+    同じ結果になる失敗 (鍵・設定が無い・HTTP 4xx (408/409/429 を除く)・辞退 (anthropic-api の stop_reason=refusal・
+    schema を送った openai-api の refusal)) で、call_llm が包んだ
     BackendError にも写す。
     str(e) の書式("reason: detail"、detail が空なら reason のみ)自体は変わらないが、
     中身は §10.3d 以前と2点だけ異なる: (1) 解析失敗の2サイト (openai-api/
@@ -127,6 +132,7 @@ class Settings(NamedTuple):
     propose_model: Optional[str]
     command: Optional[str]
     effort: Optional[str]  # anthropic-api の output_config.effort (llm.effort・ファイルだけ。None = 送らない)
+    structured_outputs: bool  # 統合の応答を JSON Schema で縛るか (llm.structured_outputs・ファイルだけ。既定 False)
     timeout_sec: float
     max_completion_tokens: int
 
@@ -143,6 +149,7 @@ def _resolve(cfg):
         propose_model=pick("RAIYA_PROPOSE_MODEL", "propose_model"),
         command=pick("RAIYA_LLM_CMD", "command"),
         effort=values.get("llm.effort"),  # ファイルだけ (env の対応物なし)。値は config が許可リストで検証済み
+        structured_outputs=values.get("llm.structured_outputs", False),  # ファイルだけ (env の対応物なし)。bool は config が検証済み
         timeout_sec=values.get("llm.timeout_sec", REQUEST_TIMEOUT_SEC),
         max_completion_tokens=values.get("llm.openai_max_completion_tokens", OPENAI_MAX_COMPLETION_TOKENS),
     )
@@ -195,7 +202,7 @@ def describe(purpose=None):
     return settings.backend, _model_for(settings.backend, purpose, settings)
 
 
-def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
+def call_llm(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
     """設定された backend で LLM を呼び出し、応答テキストを返す。
 
     失敗時は 1 回再試行し、それでも失敗すれば BackendError を送出する。ただし
@@ -213,15 +220,22 @@ def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
     anthropic-api の応答の usage のうち整数の欄 (USAGE_FIELDS) を書き写す。呼び出しの頭と各試行の
     頭で空にするので、他の backend と HTTP・接続・解析の失敗では空のまま、応答を受けた後の失敗
     (辞退・空の応答・propose の打ち切り) では写した値が残る。再試行したときは最後の試行の分だけ残る。
+
+    `schema`: 応答の根の JSON Schema (dict) か None。`schema` が None でなく、かつ設定の
+    `llm.structured_outputs` が真のときだけ、anthropic-api は `output_config.format`、openai-api は
+    `response_format` (strict) で送る (どちらかが偽なら `_call_*` の呼び方は前と同じ)。claude-cli と
+    command では黙って捨てる (プロンプトの指示と寛容なパーサだけで今までどおり)。戻り値・例外・再試行は変えない。
     """
     if isinstance(usage, dict):
         usage.clear()
     settings = _settings()
     backend_name = settings.backend
+    # schema は設定が真で schema が渡されたときだけ _call_* に渡す (偽なら呼び方は前と同じ)。
+    schema_kw = {"schema": schema} if (schema is not None and settings.structured_outputs) else {}
     dispatch = {
-        "openai-api": lambda p: _call_openai_api(p, max_tokens, purpose=purpose, settings=settings),
+        "openai-api": lambda p: _call_openai_api(p, max_tokens, purpose=purpose, settings=settings, **schema_kw),
         "claude-cli": lambda p: _call_claude_cli(p, purpose=purpose, settings=settings),
-        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, purpose=purpose, settings=settings, usage=usage),
+        "anthropic-api": lambda p: _call_anthropic_api(p, max_tokens, purpose=purpose, settings=settings, usage=usage, **schema_kw),
         "command": lambda p: _call_command(p, settings=settings),
     }
     fn = dispatch.get(backend_name)
@@ -297,7 +311,7 @@ def _call_claude_cli(prompt, purpose=None, settings=None):
     return result.stdout.strip()
 
 
-def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
+def _call_openai_api(prompt, max_tokens, purpose=None, settings=None, schema=None):
     """OpenAI Chat Completions API を叩く (urllib)。
 
     propose (熏習提案) 呼び出しは RAIYA_PROPOSE_MODEL、それ以外は RAIYA_MODEL を使い、
@@ -308,6 +322,8 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
     hooks の再帰ガード (RAIYA_HOOK_ACTIVE) はここでは不要。
     max_tokens は受け取るが送らない: 上限は常に settings.max_completion_tokens
     (設定ファイルの llm.openai_max_completion_tokens、無ければ OPENAI_MAX_COMPLETION_TOKENS。Issue #9)。
+    schema が None でなければ response_format (json_schema・strict) で送り、応答の refusal が空でない
+    文字列なら BackendError (retryable=False) にする。schema が None のときは refusal の欄を見ない。
     """
     if settings is None:
         settings = _settings()
@@ -322,6 +338,11 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
         "max_completion_tokens": settings.max_completion_tokens,
         "messages": [{"role": "user", "content": prompt}],
     }
+    if schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": OPENAI_SCHEMA_NAME, "strict": True, "schema": schema},
+        }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         OPENAI_API_URL,
@@ -358,6 +379,14 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
         raise BackendError("openai-api の応答に choices がありません", detail="{}".format(body))
     choice = choices[0] if isinstance(choices[0], dict) else {}
     message = choice.get("message") or {}
+    refusal = message.get("refusal")
+    if schema is not None and isinstance(refusal, str) and refusal:
+        # structured outputs の辞退は content が空で refusal の欄に文が入る。空の応答 (再試行する) と
+        # 区別し、再試行しても同じ結果なので retryable=False。辞退の文はモデルの出力なので reason に入れず
+        # detail へ置く (記憶機能設計書§10.3d)。
+        raise BackendError(
+            "openai-api が応答を辞退しました (model={})".format(model), detail=refusal, retryable=False
+        )
     text = (message.get("content") or "").strip()
     if not text:
         # max_completion_tokens を reasoning tokens が食い切った場合などは content が空になる。
@@ -391,7 +420,7 @@ def _call_openai_api(prompt, max_tokens, purpose=None, settings=None):
     return text
 
 
-def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=None):
+def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=None, schema=None):
     if isinstance(usage, dict):
         usage.clear()
     if settings is None:
@@ -409,6 +438,9 @@ def _call_anthropic_api(prompt, max_tokens, purpose=None, settings=None, usage=N
     # settings.effort (llm.effort。ファイルだけ・検証済み)。無ければ足さない = payload は従来と同じ (モデルの既定 effort)。
     if settings.effort is not None:
         payload["output_config"] = {"effort": settings.effort}
+    # schema (call_llm が structured_outputs が真のときだけ渡す) があれば、同じ output_config に format を並べる。
+    if schema is not None:
+        payload.setdefault("output_config", {})["format"] = {"type": "json_schema", "schema": schema}
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         ANTHROPIC_API_URL,

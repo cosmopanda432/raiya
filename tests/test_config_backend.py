@@ -196,6 +196,18 @@ class TestFileOnlyKnobs(_Case):
         self.write_cfg("llm:\n  model: m\n")
         self.assertIsNone(backend._settings().effort)
 
+    def test_settings_structured_outputs_defaults_false_and_reads_file_only(self):
+        self.assertIs(backend._resolve(config.get()).structured_outputs, False)
+        self.write_cfg("llm:\n  model: m\n")
+        self.assertIs(backend._resolve(config.get()).structured_outputs, False)
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        self.assertIs(backend._resolve(config.get()).structured_outputs, True)
+        with mock.patch.dict(os.environ, {"RAIYA_STRUCTURED_OUTPUTS": "0", "RAIYA_LLM_STRUCTURED_OUTPUTS": "0"}):
+            self.assertIs(backend._resolve(config.get()).structured_outputs, True)  # env では上書きしない
+        self.write_cfg("llm:\n  structured_outputs: false\n")
+        with mock.patch.dict(os.environ, {"RAIYA_STRUCTURED_OUTPUTS": "1"}):
+            self.assertIs(backend._resolve(config.get()).structured_outputs, False)
+
     def test_effort_is_not_sent_to_subprocess_backends(self):
         self.write_cfg("llm:\n  effort: low\n  command: cat\n")
         for name in ("claude-cli", "command"):
@@ -232,6 +244,145 @@ class TestFileOnlyKnobs(_Case):
         with mock.patch.object(backend.urllib.request, "urlopen", fake_urlopen):
             backend.call_llm("p")
         self.assertEqual(got["max_completion_tokens"], backend.OPENAI_MAX_COMPLETION_TOKENS)
+
+
+SCHEMA_S = {
+    "type": "object",
+    "properties": {"proposals": {"type": "array", "items": {"type": "string"}}},
+    "required": ["proposals"],
+    "additionalProperties": False,
+}
+REFUSAL_BODY = {"choices": [{"message": {"content": None, "refusal": "SENTINEL_REFUSAL"}, "finish_reason": "stop"}]}
+
+
+class TestStructuredOutputs(_Case):
+    """llm.structured_outputs と call_llm(schema=) の配線 (設計書 2026-12-05-structured-outputs-design.md §5.2・T2)。
+    本物の API は呼ばない (urlopen / subprocess.run を差し替える)。"""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["OPENAI_API_KEY"] = "k"
+        os.environ["ANTHROPIC_API_KEY"] = "k"
+
+    def _payload(self, backend_name, schema, body=None):
+        """backend_name に call_llm を 1 回呼び (purpose=propose)、urlopen に渡った payload を返す。"""
+        os.environ["RAIYA_BACKEND"] = backend_name
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(json.loads(req.data.decode("utf-8")))
+            return _Resp(OK_BODY if body is None else body)
+
+        with mock.patch.object(backend.urllib.request, "urlopen", fake_urlopen):
+            kw = {} if schema is None else {"schema": schema}
+            backend.call_llm("p", purpose="propose", **kw)
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def _urlopen_raising(self, make_error_or_resp):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(1)
+            r = make_error_or_resp()
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        return calls, mock.patch.object(backend.urllib.request, "urlopen", fake_urlopen)
+
+    # --- 新しい挙動 ---
+    def test_schema_reaches_anthropic_output_config_format(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        payload = self._payload("anthropic-api", SCHEMA_S)
+        self.assertEqual(payload["output_config"], {"format": {"type": "json_schema", "schema": SCHEMA_S}})
+
+    def test_effort_and_format_share_output_config(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n  effort: low\n")
+        payload = self._payload("anthropic-api", SCHEMA_S)
+        self.assertEqual(
+            payload["output_config"], {"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA_S}}
+        )
+
+    def test_schema_reaches_openai_response_format(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        payload = self._payload("openai-api", SCHEMA_S)
+        self.assertEqual(
+            payload["response_format"],
+            {"type": "json_schema", "json_schema": {"name": backend.OPENAI_SCHEMA_NAME, "strict": True, "schema": SCHEMA_S}},
+        )
+        self.assertNotIn("output_config", payload)
+
+    def test_openai_schema_name_matches_the_api_rule(self):
+        self.assertRegex(backend.OPENAI_SCHEMA_NAME, r"\A[A-Za-z0-9_-]{1,64}\Z")
+
+    def test_openai_refusal_with_schema_is_not_retried(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        os.environ["RAIYA_BACKEND"] = "openai-api"
+        calls, patch = self._urlopen_raising(lambda: _Resp(REFUSAL_BODY))
+        with patch:
+            with self.assertRaises(backend.BackendError) as cm:
+                backend.call_llm("p", purpose="propose", schema=SCHEMA_S)
+        e = cm.exception
+        self.assertIn("辞退", e.reason)
+        self.assertNotIn("SENTINEL_REFUSAL", e.reason)
+        self.assertIn("SENTINEL_REFUSAL", e.detail)
+        self.assertIs(e.retryable, False)
+        self.assertEqual(len(calls), 1)
+
+    def test_schema_is_not_sent_when_structured_outputs_is_off(self):
+        for text in ("", "llm:\n  structured_outputs: false\n"):
+            with self.subTest(cfg=text):
+                self.write_cfg(text)
+                anth = self._payload("anthropic-api", SCHEMA_S)
+                self.assertEqual(sorted(anth), ["max_tokens", "messages", "model"])
+                oai = self._payload("openai-api", SCHEMA_S)
+                self.assertNotIn("response_format", oai)
+
+    def test_schema_is_not_sent_to_subprocess_backends(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n  command: cat\n")
+        for name in ("claude-cli", "command"):
+            os.environ["RAIYA_BACKEND"] = name
+            calls = []
+            for kw in ({}, {"schema": SCHEMA_S}):
+                with mock.patch.object(backend.subprocess, "run") as run:
+                    run.return_value = mock.Mock(returncode=0, stdout="out", stderr="")
+                    backend.call_llm("p", purpose="propose", **kw)
+                calls.append((run.call_args.args, run.call_args.kwargs))
+            self.assertEqual(calls[0], calls[1], name)
+
+    def test_http_400_with_schema_is_not_retried(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        os.environ["RAIYA_BACKEND"] = "anthropic-api"
+        calls, patch = self._urlopen_raising(
+            lambda: backend.urllib.error.HTTPError(
+                backend.ANTHROPIC_API_URL, 400, "x", {}, io.BytesIO(b'{"error":"SENTINEL_BODY"}')
+            )
+        )
+        with patch:
+            with self.assertRaises(backend.BackendError) as cm:
+                backend.call_llm("p", purpose="propose", schema=SCHEMA_S)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(cm.exception.retryable, False)
+        self.assertNotIn("SENTINEL_BODY", cm.exception.reason)
+
+    # --- 既存の挙動の固定 ---
+    def test_on_without_schema_sends_no_format(self):
+        self.write_cfg("llm:\n  structured_outputs: true\n")
+        anth = self._payload("anthropic-api", None)
+        self.assertNotIn("output_config", anth)
+        oai = self._payload("openai-api", None)
+        self.assertNotIn("response_format", oai)
+
+    def test_openai_refusal_field_is_ignored_without_schema(self):
+        self.write_cfg("")
+        os.environ["RAIYA_BACKEND"] = "openai-api"
+        calls, patch = self._urlopen_raising(lambda: _Resp(REFUSAL_BODY))
+        with patch:
+            with self.assertRaises(backend.BackendError) as cm:
+                backend.call_llm("p", purpose="propose")
+        self.assertIn("空の応答", cm.exception.reason)
+        self.assertEqual(len(calls), backend.MAX_RETRIES + 1)
 
 
 class TestFailClosed(_Case):

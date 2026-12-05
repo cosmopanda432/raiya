@@ -79,7 +79,7 @@ class TestDryRun(_Case):
         seen = []
         original = bench._fake_call_llm
 
-        def spy(prompt, max_tokens=1024, purpose=None, usage=None):
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             seen.append({"prompt": prompt, "effort": config.get().values.get("llm.effort"),
                          "max_tokens": max_tokens, "purpose": purpose})
             return original(prompt, max_tokens, purpose, usage)
@@ -138,7 +138,7 @@ class TestDryRun(_Case):
         ticks = iter(range(0, 1000))
         clock = mock.Mock(monotonic=lambda: float(next(ticks)))
 
-        def spy(prompt, max_tokens=1024, purpose=None, usage=None):
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             values = config.get().values
             seen.append((values.get("llm.backend"), values.get("llm.model"), values.get("llm.timeout_sec"),
                          values.get("llm.effort")))
@@ -191,7 +191,7 @@ class TestDryRun(_Case):
             self.assertEqual(engine.consolidate()["window"], list(range(1, 11)))
         seen = {}
 
-        def spy(prompt, max_tokens=1024, purpose=None, usage=None):
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             seen.setdefault(prompt, None)
             return "[]"
 
@@ -247,7 +247,7 @@ class TestDryRun(_Case):
     def _bench_prompts(self):
         seen = {}
 
-        def spy(prompt, max_tokens=1024, purpose=None, usage=None):
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             seen.setdefault(prompt, None)
             return "[]"
 
@@ -316,8 +316,8 @@ class TestDryRun(_Case):
         receipt = self.receipt()
         self.assertEqual(len(receipt["runs"]), 4)
         for run in receipt["runs"]:
-            self.assertEqual(set(run) - {"error"}, {"window", "level", "llm_ms", "usage", "raw_len", "unparseable",
-                                                   "proposals", "sansho"})
+            self.assertEqual(set(run) - {"error"}, {"window", "level", "structured", "llm_ms", "usage", "raw_len",
+                                                   "unparseable", "proposals", "sansho", "off_enum"})
         self.assertTrue(all(r["usage"]["input_tokens"] > 0 and r["usage"]["output_tokens"] > 0 for r in receipt["runs"]))
         self.assertTrue(receipt["dry_run"])
         self.assertTrue(receipt["complete"])
@@ -343,6 +343,197 @@ class TestDryRun(_Case):
             self.assertEqual(os.environ["RAIYA_BACKEND"], "command")
             self.assertEqual(os.environ["RAIYA_CONFIG"], "")
             self.assertEqual(config.get().values, {})
+
+
+class TestStructuredArms(_Case):
+    """--structured off,on と --windows-from (設計書 2026-12-05-structured-outputs-design.md T4)。本物の API は呼ばない。"""
+
+    def write_receipt(self, windows):
+        path = os.path.join(self.root, "x72.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"windows": [{"first_id": a, "last_id": b} for a, b in windows]}, f)
+        return path
+
+    def open_engine(self):
+        return MemoryEngine(state_dir=self.prod, new_life=False)
+
+    def test_windows_from_receipt_reproduces_the_ids(self):
+        path = self.write_receipt([(1, 5), (11, 15), (21, 25)])
+        windows, total = bench.windows_from_receipt(self.open_engine(), path, 25)
+        self.assertEqual(total, 3)
+        self.assertEqual([[t.id for t in w["turns"]] for w in windows],
+                         [[1, 2, 3, 4, 5], [11, 12, 13, 14, 15], [21, 22, 23, 24, 25]])
+        self.assertTrue(all("view" in w for w in windows))
+
+    def test_windows_from_with_windows_takes_the_first_n(self):
+        path = self.write_receipt([(1, 5), (11, 15), (21, 25)])
+        rc, _, err = self.run_main("--dry-run", "--windows", "1", "--windows-from", path)
+        self.assertEqual(rc, 0, err)
+        receipt = self.receipt()
+        self.assertEqual([(w["first_id"], w["last_id"]) for w in receipt["windows"]], [(1, 5)])
+        self.assertEqual(receipt["windows_from"], path)
+        self.assertEqual(receipt["windows_available"], 3)
+        rc, _, err = self.run_main("--dry-run", "--windows-from", path)  # 既定の 25 は受領書の全部
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([(w["first_id"], w["last_id"]) for w in self.receipt()["windows"]],
+                         [(1, 5), (11, 15), (21, 25)])
+
+    def test_windows_from_rejects_ids_beyond_consolidated(self):
+        engine = self.open_engine()
+        for windows in ([(41, 45)], [(1, 5), (38, 42)], [(0, 4)], [(5, 1)]):
+            with self.subTest(windows=windows):
+                with self.assertRaises(bench.BenchError):
+                    bench.windows_from_receipt(engine, self.write_receipt(windows), 25)
+        rc, _, err = self.run_main("--dry-run", "--windows-from", self.write_receipt([(41, 45)]))
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_windows_from_rejects_a_malformed_receipt(self):
+        path = os.path.join(self.root, "bad.json")
+        for text in ("not json", "[]", '{"windows": []}', '{"windows": [{"first_id": "1", "last_id": 5}]}'):
+            with self.subTest(text=text):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                with self.assertRaises(bench.BenchError):
+                    bench.windows_from_receipt(self.open_engine(), path, 25)
+
+    def test_windows_from_rejects_a_gap_in_the_ledger(self):
+        engine = self.open_engine()
+        real = engine.ledger.turns_by_ids
+        # 統合済みの範囲 (1〜5) から 1 行を欠かした台帳を返させる
+        short = lambda ids: [t for t in real(ids) if t.id != 3]
+        path = self.write_receipt([(1, 5)])
+        with mock.patch.object(engine.ledger, "turns_by_ids", short):
+            with self.assertRaises(bench.BenchError) as cm:
+                bench.windows_from_receipt(engine, path, 25)
+        self.assertIn("揃っていません", str(cm.exception))
+
+    def test_windows_from_records_no_window_turns_option(self):
+        path = self.write_receipt([(1, 3), (11, 13)])
+        rc, _, err = self.run_main("--dry-run", "--windows-from", path, "--window-turns", "7")
+        self.assertEqual(rc, 0, err)
+        receipt = self.receipt()
+        self.assertIsNone(receipt["window_turns"])  # 窓の大きさは受領書から取る (--window-turns は使わない)
+        self.assertEqual([w["n_turns"] for w in receipt["windows"]], [3, 3])
+
+    def test_windows_from_missing_file_is_refused(self):
+        rc, _, err = self.run_main("--dry-run", "--windows-from", os.path.join(self.root, "nope.json"))
+        self.assertEqual(rc, 2)
+        self.assertIn("--windows-from", err)
+
+    def test_structured_arm_writes_the_key_to_tmp_config(self):
+        cfg_path = os.path.join(self.root, "tmp_config.yaml")
+        env = bench._Env(cfg_path)
+        with env:
+            env.use_level("default", True)
+            with open(cfg_path, encoding="utf-8") as f:
+                self.assertIn("  structured_outputs: true\n", f.read())
+            self.assertIs(backend._resolve(config.get()).structured_outputs, True)
+            env.use_level("default", False)
+            with open(cfg_path, encoding="utf-8") as f:
+                self.assertNotIn("structured_outputs", f.read())
+            self.assertIs(backend._resolve(config.get()).structured_outputs, False)
+            env.use_level("low")
+            self.assertIs(backend._resolve(config.get()).structured_outputs, False)
+
+    def test_parse_arms(self):
+        self.assertEqual(bench.parse_arms("off,on"), ["off", "on"])
+        self.assertEqual(bench.parse_arms("on"), ["on"])
+        for bad in ("", "on,on", "maybe", "off,"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(bench.BenchError):
+                    bench.parse_arms(bad)
+        rc, _, err = self.run_main("--dry-run", "--structured", "on,on")
+        self.assertEqual(rc, 2)
+        self.assertIn("--structured", err)
+
+    def test_cells_alternate_order_on_odd_windows(self):
+        used = []
+
+        def call_llm(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            return "[]"
+
+        windows = [{"id": "a", "prompt": "p", "turns": []}, {"id": "b", "prompt": "p", "turns": []}]
+        env = mock.Mock()
+        env.use_level = lambda level, structured=False: used.append(structured)
+        runs = []
+        bench.run_bench(windows, ["default"], env, call_llm, runs, arms=["off", "on"])
+        self.assertEqual([r["structured"] for r in runs], [False, True, True, False])
+        self.assertEqual([r["window"] for r in runs], ["a", "a", "b", "b"])
+        self.assertEqual(used, [False, True, True, False])  # 呼ぶ前に、その組の設定へ切り替えている
+
+    def test_bench_passes_the_same_schema_as_engine(self):
+        from raiya.engine import _consolidation_schema
+        seen = []
+        original = bench._fake_call_llm
+
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            seen.append(schema)
+            return original(prompt, max_tokens, purpose, usage)
+
+        with mock.patch.object(bench, "_fake_call_llm", spy):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(seen, [_consolidation_schema()] * 2)
+
+    def test_off_enum_counts_values_outside_the_constants(self):
+        from raiya.ledger import LedgerTurn
+        turns = [LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)]
+        good = {"kind": "決定", "action": "new", "target_id": None, "content": "c", "conditions": ["タブ幅"],
+                "polarity": "無記", "evidence": [{"source": "user", "span": "タブ幅を4にする"}]}
+        raw = json.dumps({"proposals": [
+            good,
+            dict(good, action="Reinforce", evidence=[{"source": "User", "span": "タブ幅を4にする"}]),  # 外れ 2
+            {"content": "kind の欄が無い", "conditions": ["タブ幅"], "evidence": [{"source": "user", "span": "x"}]},  # 数えない
+        ]}, ensure_ascii=False)
+        self.assertEqual(bench.analyse(raw, turns)["off_enum"], 2)
+        bad_kind = json.dumps([dict(good, kind="メモ", polarity="良い")], ensure_ascii=False)
+        self.assertEqual(bench.analyse(bad_kind, turns)["off_enum"], 2)
+        self.assertEqual(bench.analyse(json.dumps([good], ensure_ascii=False), turns)["off_enum"], 0)
+        self.assertEqual(bench.analyse("配列ではない", turns)["off_enum"], 0)
+
+    def test_dry_run_on_arm_returns_wrapped_and_parses(self):
+        rc, _, err = self.run_main("--dry-run", "--windows", "2", "--structured", "off,on", "--levels", "default")
+        self.assertEqual(rc, 0, err)
+        receipt = self.receipt()
+        self.assertEqual(receipt["structured"], ["off", "on"])
+        self.assertIsNone(receipt["windows_from"])
+        self.assertEqual(sorted(receipt["summary"]), ["default/off", "default/on"])
+        off, on = receipt["summary"]["default/off"], receipt["summary"]["default/on"]
+        self.assertEqual((off["unparseable"], on["unparseable"]), (0, 0))
+        self.assertEqual(off["proposals_total"], on["proposals_total"])
+        self.assertGreater(off["proposals_total"], 0)
+        self.assertEqual((off["off_enum_total"], on["off_enum_total"]), (0, 0))
+        by_window = {}
+        for r in receipt["runs"]:
+            by_window.setdefault(r["window"], {})[r["structured"]] = r["raw_len"]
+        for window, lens in by_window.items():
+            self.assertGreater(lens[True], lens[False], window)  # on は {"proposals": [...]} に包まれて返る
+
+    def test_single_arm_summary_keys_are_unchanged(self):
+        runs = [{"window": "w", "level": level, "llm_ms": 1000, "usage": None} for level in ("default", "low")]
+        s = bench.summarize(runs, ["default", "low"], 60)
+        self.assertEqual(sorted(s), ["default", "low"])
+        self.assertEqual(s["default"]["off_enum_total"], 0)
+        s = bench.summarize(runs, ["default", "low"], 60, arms=["on"])
+        self.assertEqual(sorted(s), ["default", "low"])
+
+    def test_two_arm_summary_splits_by_structured_and_sums_off_enum(self):
+        def run(structured, off_enum):
+            return {"window": "w", "level": "default", "structured": structured, "llm_ms": 1000, "usage": None,
+                    "off_enum": off_enum}
+
+        runs = [run(False, 1), run(True, 2), run(True, 3)]
+        s = bench.summarize(runs, ["default"], 60, arms=["off", "on"])
+        self.assertEqual((s["default/off"]["calls"], s["default/off"]["off_enum_total"]), (1, 1))
+        self.assertEqual((s["default/on"]["calls"], s["default/on"]["off_enum_total"]), (2, 5))
+
+    def test_plan_counts_the_arms_and_calls_nothing(self):
+        with mock.patch.object(backend, "call_llm", side_effect=AssertionError("API を呼んではいけない")):
+            rc, out, _ = self.run_main("--windows", "2", "--structured", "off,on")
+        self.assertEqual(rc, 0)
+        self.assertIn("呼び出し 8 回", out)  # 2 窓 x 既定 2 水準 x 2 群
+        self.assertFalse(os.path.exists(self.out))
 
 
 class TestNoYes(_Case):
@@ -384,7 +575,7 @@ class TestRunAndSummary(unittest.TestCase):
     def test_backend_error_is_recorded_without_its_detail(self):
         calls = []
 
-        def call_llm(prompt, max_tokens=1024, purpose=None, usage=None):
+        def call_llm(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             calls.append(1)
             usage.update(input_tokens=7)
             if len(calls) == 1:
@@ -413,9 +604,9 @@ class TestRunAndSummary(unittest.TestCase):
                          ensure_ascii=False)
         result = bench.analyse(raw, turns)
         self.assertEqual(result, {"unparseable": False, "proposals": 3,
-                                  "sansho": {"圓成實": 1, "依他起": 1, "遍計所執": 1}})
-        self.assertEqual(bench.analyse("[]", turns), {"unparseable": False, "proposals": 0, "sansho": {}})
-        self.assertEqual(bench.analyse("配列ではない", turns), {"unparseable": True, "proposals": None, "sansho": {}})
+                                  "sansho": {"圓成實": 1, "依他起": 1, "遍計所執": 1}, "off_enum": 0})
+        self.assertEqual(bench.analyse("[]", turns), {"unparseable": False, "proposals": 0, "sansho": {}, "off_enum": 0})
+        self.assertEqual(bench.analyse("配列ではない", turns), {"unparseable": True, "proposals": None, "sansho": {}, "off_enum": 0})
 
     def test_analyse_gate_cut_quote_is_quarantined(self):
         from raiya.ledger import GATE_CUT_CHAR, LedgerTurn

@@ -416,7 +416,8 @@ def run(call_llm=None, state_dir=None, receipts_dir=None, force=False):
 
         patched = backend.call_llm
 
-        def _wrapped(prompt, max_tokens=1024, purpose=None):
+        def _wrapped(prompt, max_tokens=1024, purpose=None, schema=None):
+            # schema (engine.consolidate が渡す structured outputs 用) は差し替え先に渡さない。
             return call_llm(prompt, max_tokens=max_tokens, purpose=purpose)
 
         backend.call_llm = _wrapped

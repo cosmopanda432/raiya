@@ -212,7 +212,7 @@ class TestEngineConsolidateDebug(_TmpCase):
         from unittest import mock
         from raiya import backend
 
-        def fake_call(prompt, max_tokens=1024, purpose=None, usage=None):
+        def fake_call(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             usage.update(input_tokens=7, output_tokens=2)
             return "[]"
 
@@ -303,7 +303,7 @@ class TestHooksDirectCalls(_TmpCase):
         os.environ["RAIYA_LLM_CMD"] = "cat"
         wrote = {"input_tokens": 11, "output_tokens": 5}
 
-        def _fake_llm(prompt, max_tokens=1024, purpose=None, usage=None):
+        def _fake_llm(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
             usage.update(wrote)
             return "[]"
 

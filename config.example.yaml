@@ -54,3 +54,9 @@ llm:
   ## 書かなければ送らず、モデルの既定 (claude-haiku-5-5 は medium) のまま。(このファイルだけ・anthropic-api だけ)
   ## effort を持たないモデル (例: Haiku 4.5) に設定すると API が 400 を返す (再試行されず、統合は失敗する)。モデルを替えるときは外す。
   # effort: medium
+
+  ## 統合 (consolidate) の応答を JSON Schema で縛る (structured outputs)。true | false。既定 false。
+  ## (このファイルだけ・anthropic-api と openai-api だけに効く。統合だけに掛かり、claude-cli・command には効かない)
+  ## スキーマを受けないモデルでは API が 400 を返す (再試行されず、統合は失敗するが窓は残る)。
+  ## openai-api での true は本物の API で確かめていない (既定モデルが json_schema を受けるか未確認)。
+  # structured_outputs: false
