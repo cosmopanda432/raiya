@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""manual_effort_bench.py -- anthropic-api の effort 水準・structured outputs の比較測定 (監査 F3・F4・F6。手動)
+"""manual_effort_bench.py -- anthropic-api の effort 水準・structured outputs・指示文の比較測定 (監査 F3・F4・F6・Issue #20。手動)
 
 本番 DB の複製から、統合済みの往復を連続 --window-turns 往復 (既定 CONSOLIDATE_EVERY = 5 = 本番の統合が走る間隔) ずつの窓に切って N 本固定で選び、各窓を
 effort の水準ごとに 1 回ずつ、engine.consolidate と同じプロンプトで `backend.call_llm` に投げて記録する。
@@ -11,6 +11,12 @@ effort の水準ごとに 1 回ずつ、engine.consolidate と同じプロンプ
 engine と同じ `schema=_consolidation_schema()` を渡す) で比べる (既定は `off` = 今までと同じ受領書の形)。
 `--windows-from <受領書.json>` は、前の受領書の `windows[].first_id・last_id` と同じ窓を使う
 (`--windows N` と一緒なら頭から N 本)。応答の列挙の外の値 (kind・action・polarity・evidence の source) は `off_enum` で数える。
+
+`--scope-guide old,new` で、各窓を指示文 `SCOPE_GUIDE` の「前」(old = 5375455 より前の文 = OLD_SCOPE_GUIDE) と
+「今」(new = engine のプロンプトそのまま) で比べる (既定は `new` = 今までと同じ動き)。old のプロンプトは、今のプロンプトの
+engine.SCOPE_GUIDE (ちょうど 1 回出る) を OLD_SCOPE_GUIDE に置き換えた文字列 (engine は変えない)。提案の content が作業の進み
+(PROGRESS_RE) を含む数を kind ごとに `progress` で数える (受領書に content の文は書かず、数だけ)。
+受領書の `windows[].prompt_len` は、`--scope-guide` に関わらず今の指示文 (new) のプロンプトの長さ。
 
 - 本物の API は `--yes` を付けたときだけ呼ぶ。無ければ、回数と見込みの入力の字数だけを出して終わる。
 - `--dry-run` は call_llm を偽にする (API も鍵も使わない)。
@@ -24,13 +30,14 @@ engine と同じ `schema=_consolidation_schema()` を渡す) で比べる (既�
   `llm_ms` は call_llm 1 回ぶん (BackendError の再試行 = F5 の 1 回を含みうる)。
 
 実行: python3 scripts/manual_effort_bench.py --state-db ~/.raiya/raiya.db --out <受領書.json>
-       [--windows 25] [--levels default,low] [--structured off,on] [--windows-from <受領書.json>] [--dry-run] [--yes]
+       [--windows 25] [--levels default,low] [--structured off,on] [--scope-guide old,new] [--windows-from <受領書.json>] [--dry-run] [--yes]
 """
 import argparse
 import datetime
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import statistics
@@ -46,6 +53,7 @@ for _p in (SCRIPTS_DIR, BASE_DIR):
         sys.path.insert(0, _p)
 
 from raiya import backend, config, sansho  # noqa: E402
+from raiya import engine as engine_module  # noqa: E402
 from raiya.engine import (  # noqa: E402
     CONSOLIDATE_GROUPS_MAX,
     CONSOLIDATE_MAX_TOKENS,
@@ -74,6 +82,17 @@ DEFAULT_LEVELS = "default,low"
 LEVEL_DEFAULT = "default"
 ARMS = ("off", "on")
 DEFAULT_ARMS = "off"
+GUIDES = ("old", "new")
+DEFAULT_GUIDES = "new"
+# 5375455 より前の engine.SCOPE_GUIDE と一字一句同じ (old の指示文)。
+OLD_SCOPE_GUIDE = (
+    "抽出しないもの: コード・git 履歴・設定ファイルの内容など、リポジトリを読めば再取得できる事実。"
+    "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
+)
+# 提案の content が「作業の進み」(コミット・push が済んだか、どの commit まで進んだか) を含むかの判定。
+PROGRESS_RE = re.compile(
+    r"未 ?コミット|未 ?commit|未 ?push|push 済|コミット済|commit 済|[0-9a-f]{7,40}\s?(?:まで|に push|で push)"
+)
 SANSHO_CLASSES = ("圓成實", "依他起", "遍計所執")
 
 
@@ -104,6 +123,29 @@ def parse_arms(text):
         if arm not in ARMS:
             raise BenchError("--structured の値が不正です: {} ({})".format(arm, " | ".join(ARMS)))
     return arms
+
+
+def parse_guides(text):
+    guides = [x.strip() for x in text.split(",")]
+    if not text.strip() or not all(guides):
+        raise BenchError("--scope-guide が空です")
+    if len(set(guides)) != len(guides):
+        raise BenchError("--scope-guide に重複があります")
+    for guide in guides:
+        if guide not in GUIDES:
+            raise BenchError("--scope-guide の値が不正です: {} ({})".format(guide, " | ".join(GUIDES)))
+    return guides
+
+
+def prompt_for_guide(prompt, guide):
+    """窓のプロンプト (= engine の今のプロンプト) を指示文 guide (old | new) のものにする。new はそのまま。
+    old は prompt の中の engine.SCOPE_GUIDE (ちょうど 1 回) を OLD_SCOPE_GUIDE に置き換える (0 回・2 回以上は BenchError)。"""
+    if guide == "new":
+        return prompt
+    found = prompt.count(engine_module.SCOPE_GUIDE)
+    if found != 1:
+        raise BenchError("プロンプトに SCOPE_GUIDE が {} 回出ます (1 回のはず)。old の指示文を作れません".format(found))
+    return prompt.replace(engine_module.SCOPE_GUIDE, OLD_SCOPE_GUIDE)
 
 
 def snapshot_db(src_db, dst_state_dir):
@@ -234,21 +276,33 @@ def count_off_enum(raw):
 
 def analyse(raw, turns):
     """応答の解析。engine の `_parse_consolidation` + 三性ゲートの判定 (読むだけ・何も書かない)。
-    `off_enum` = 列挙の外の値の数 (count_off_enum)。"""
+    `off_enum` = 列挙の外の値の数 (count_off_enum)。`kinds` = 提案の kind ごとの数 (kind が文字列でない・欠けるものは "?")、
+    `progress` = content が PROGRESS_RE に当たる提案の kind ごとの数。content の文は返さない。"""
     proposals = _parse_consolidation(raw)
     if proposals is None:
-        return {"unparseable": True, "proposals": None, "sansho": {}, "off_enum": 0}
+        return {"unparseable": True, "proposals": None, "sansho": {}, "off_enum": 0, "kinds": {}, "progress": {}}
     gate_window = _gate_window(turns)
     blank = None
     counts = Counter()
+    kinds = Counter()
+    progress = Counter()
     for p in proposals:
+        raw_kind = p.get("kind")
+        # 受領書の鍵に LLM の出力の文字列をそのまま入れない: 列挙の外は "other" にまとめる (数は off_enum が数える)。
+        kind = ("?" if not isinstance(raw_kind, str)
+                else raw_kind if raw_kind in VALID_KINDS else "other")
+        kinds[kind] += 1
+        # 今のパーサ (_parse_consolidation) は content を str() にするので、この検査には届かない。パーサが変わったときの備え。
+        if isinstance(p.get("content"), str) and PROGRESS_RE.search(p["content"]):
+            progress[kind] += 1
         if _quotes_gate_cut(p):
             blank = blank or _blank_window(turns)
             decision = sansho.evaluate_proposal(p, blank)
         else:
             decision = sansho.evaluate_proposal(p, gate_window)
         counts[decision["sansho"]] += 1
-    return {"unparseable": False, "proposals": len(proposals), "sansho": dict(counts), "off_enum": count_off_enum(raw)}
+    return {"unparseable": False, "proposals": len(proposals), "sansho": dict(counts), "off_enum": count_off_enum(raw),
+            "kinds": dict(kinds), "progress": dict(progress)}
 
 
 def _write_tmp_config(path, level, model=None, timeout_sec=None, structured=False):
@@ -326,11 +380,13 @@ def percentile(values, p):
     return ordered[max(0, math.ceil(p / 100 * len(ordered)) - 1)]
 
 
-def summarize(runs, levels, timeout_sec, arms=(DEFAULT_ARMS,)):
-    """組 (水準 x 群) ごとの集計。arms が 1 つなら鍵は水準の名、2 つ以上なら "{水準}/{群}" (群 = off | on)。"""
+def summarize(runs, levels, timeout_sec, arms=(DEFAULT_ARMS,), guides=(DEFAULT_GUIDES,)):
+    """組 (水準 x 群 x 指示文) ごとの集計。arms が 1 つなら鍵は水準の名、2 つ以上なら "{水準}/{群}" (群 = off | on)。
+    guides が 2 つ以上なら、末尾に "/{指示文}" (old | new) を足す。"""
     summary = {}
-    for level, arm in [(level, arm) for level in levels for arm in arms]:
-        mine = [r for r in runs if r["level"] == level and r.get("structured", False) == (arm == "on")]
+    for level, arm, guide in [(level, arm, guide) for level in levels for arm in arms for guide in guides]:
+        mine = [r for r in runs if r["level"] == level and r.get("structured", False) == (arm == "on")
+                and r.get("scope_guide", DEFAULT_GUIDES) == guide]
         ms = [r["llm_ms"] for r in mine]
         outs = [r["usage"].get("output_tokens") for r in mine if isinstance(r.get("usage"), dict)]
         outs = [x for x in outs if isinstance(x, int)]
@@ -339,7 +395,15 @@ def summarize(runs, levels, timeout_sec, arms=(DEFAULT_ARMS,)):
         sansho_total = Counter()
         for r in mine:
             sansho_total.update(r.get("sansho") or {})
-        summary[level if len(arms) == 1 else "{}/{}".format(level, arm)] = {
+        kinds_total = Counter()
+        progress_total = Counter()
+        for r in mine:
+            kinds_total.update(r.get("kinds") or {})
+            progress_total.update(r.get("progress") or {})
+        key = level if len(arms) == 1 else "{}/{}".format(level, arm)
+        if len(guides) > 1:
+            key = "{}/{}".format(key, guide)
+        summary[key] = {
             "calls": len(mine),
             "llm_ms_basis": "all_calls",
             "llm_ms_median": statistics.median(ms) if ms else None,
@@ -354,25 +418,34 @@ def summarize(runs, levels, timeout_sec, arms=(DEFAULT_ARMS,)):
             "proposals_total": sum(r["proposals"] for r in mine if isinstance(r.get("proposals"), int)),
             "off_enum_total": sum(r["off_enum"] for r in mine if isinstance(r.get("off_enum"), int)),
             "sansho": {k: sansho_total.get(k, 0) for k in SANSHO_CLASSES},
+            "kinds_total": dict(kinds_total),
+            "progress_total": dict(progress_total),
+            "progress_proposals_total": sum(progress_total.values()),
         }
     return summary
 
 
-def run_bench(windows, levels, env, call_llm, runs, arms=(DEFAULT_ARMS,)):
+def run_bench(windows, levels, env, call_llm, runs, arms=(DEFAULT_ARMS,), guides=(DEFAULT_GUIDES,)):
     """runs (空のリスト) に 1 回ごとの記録を足していく。途中で止まっても、そこまでの分が呼び元に残る。
-    組 = 水準 x 群 (arms: off | on。on は tmp の設定に structured_outputs: true を書く)。"""
-    cells = [(level, arm) for level in levels for arm in arms]
+    組 = 水準 x 群 x 指示文 (arms: off | on。on は tmp の設定に structured_outputs: true を書く。guides: old | new)。
+    指示文のプロンプトは呼び出しの前に全部作る (old が作れない窓があれば、1 回も呼ばずに BenchError)。"""
+    cells = [(level, arm, guide) for level in levels for arm in arms for guide in guides]
+    prompts = [{guide: prompt_for_guide(w["prompt"], guide) for guide in guides} for w in windows]
     for index, w in enumerate(windows):
         # 窓ごとに組を回し、奇数番の窓では順を逆にする (時間帯の揺れ・先に呼ぶ側の有利を組に偏らせない)。
-        for level, arm in (cells if index % 2 == 0 else cells[::-1]):
+        for level, arm, guide in (cells if index % 2 == 0 else cells[::-1]):
             structured = arm == "on"
             env.use_level(level, structured)
             usage = {}
             record = {"window": w["id"], "level": level, "structured": structured}
+            if len(guides) > 1:
+                record["scope_guide"] = guide
+            record["kinds"] = {}
+            record["progress"] = {}
             started = time.monotonic()
             raw = None
             try:
-                raw = call_llm(w["prompt"], max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose", usage=usage,
+                raw = call_llm(prompts[index][guide], max_tokens=CONSOLIDATE_MAX_TOKENS, purpose="propose", usage=usage,
                                schema=_consolidation_schema())
             except backend.BackendError as e:
                 record["error"] = {"reason": e.reason, "detail_len": len(e.detail), "retryable": e.retryable}
@@ -382,7 +455,7 @@ def run_bench(windows, levels, env, call_llm, runs, arms=(DEFAULT_ARMS,)):
                 record["raw_len"] = len(raw)
                 result = analyse(raw, w["turns"])
                 record.update(unparseable=result["unparseable"], proposals=result["proposals"], sansho=result["sansho"],
-                              off_enum=result["off_enum"])
+                              off_enum=result["off_enum"], kinds=result["kinds"], progress=result["progress"])
             runs.append(record)
 
 
@@ -397,6 +470,8 @@ def build_parser():
                     help="水準 (カンマ区切り。default = effort を送らない。既定 {})".format(DEFAULT_LEVELS))
     ap.add_argument("--structured", default=DEFAULT_ARMS,
                     help="structured outputs の群 (カンマ区切り。off | on。既定 {})".format(DEFAULT_ARMS))
+    ap.add_argument("--scope-guide", default=DEFAULT_GUIDES,
+                    help="指示文 SCOPE_GUIDE の群 (カンマ区切り。old = 5375455 より前 | new = 今。既定 {})".format(DEFAULT_GUIDES))
     ap.add_argument("--windows-from", default=None, metavar="RECEIPT",
                     help="前の受領書の windows[].first_id・last_id と同じ窓を使う (--windows N と一緒なら頭から N 本)")
     ap.add_argument("--dry-run", action="store_true", help="call_llm を偽にする (API を呼ばない)")
@@ -420,6 +495,7 @@ def _main(args):
         raise BenchError("--window-turns は 1 以上 {} 以下".format(CONSOLIDATE_WINDOW_MAX))
     levels = parse_levels(args.levels)
     arms = parse_arms(args.structured)
+    guides = parse_guides(args.scope_guide)
     src_dir = os.path.dirname(os.path.realpath(args.state_db))
     out_path = os.path.realpath(args.out)
     if os.path.commonpath([src_dir, out_path]) == src_dir:
@@ -439,13 +515,16 @@ def _main(args):
         if not windows:
             raise BenchError("統合済みの往復から窓が取れませんでした")
 
-        cells = len(levels) * len(arms)
+        cells = len(levels) * len(arms) * len(guides)
         calls = len(windows) * cells
-        prompt_chars = sum(w["prompt_len"] for w in windows)
-        print("統合済みの窓 {} 本のうち {} 本を使う / 水準 {} / structured {} / 呼び出し {} 回".format(
-            total, len(windows), ",".join(levels), ",".join(arms), calls))
+        # 指示文ごとの字数 (old が作れない窓があればここで BenchError。呼び出しの前に止める)。
+        per_guide = {g: sum(len(prompt_for_guide(w["prompt"], g)) for w in windows) for g in guides}
+        prompt_chars = sum(per_guide.values()) // len(guides)
+        total_chars = sum(per_guide.values()) * len(levels) * len(arms)
+        print("統合済みの窓 {} 本のうち {} 本を使う / 水準 {} / structured {} / 指示文 {} / 呼び出し {} 回".format(
+            total, len(windows), ",".join(levels), ",".join(arms), ",".join(guides), calls))
         print("入力の見込み: 窓あたり平均 {} 字、全体 {} 字 (組 {} 回ぶん。トークン数は字数の約 1/2〜1/3。on は形の説明が少し足される)".format(
-            prompt_chars // len(windows), prompt_chars * cells, cells))
+            prompt_chars // len(windows), total_chars, cells))
         if not args.dry_run and not args.yes:
             print("本物の API は呼びません (--yes で実行 / --dry-run で偽の呼び出し)。")
             return 0
@@ -467,7 +546,7 @@ def _main(args):
             backend_name, model = backend.describe("propose")
             complete = False
             try:
-                run_bench(windows, levels, env, call_llm, runs, arms=arms)
+                run_bench(windows, levels, env, call_llm, runs, arms=arms, guides=guides)
                 complete = True
             finally:  # 途中で止まっても (Ctrl-C など)、そこまでの分は受領書に残す (課金した呼び出しを失わない)
                 receipt = {
@@ -479,6 +558,7 @@ def _main(args):
                     "model": model,
                     "levels": levels,
                     "structured": arms,
+                    "scope_guide": guides,
                     "windows_from": args.windows_from,
                     "timeout_sec": timeout_sec,
                     # --windows-from のときは窓の大きさを受領書から取る (--window-turns は使わない) ので null。
@@ -488,7 +568,7 @@ def _main(args):
                     "windows_available": total,
                     "windows": [{k: w[k] for k in ("id", "first_id", "last_id", "n_turns", "prompt_len")} for w in windows],
                     "runs": runs,
-                    "summary": summarize(runs, levels, timeout_sec, arms=arms),
+                    "summary": summarize(runs, levels, timeout_sec, arms=arms, guides=guides),
                 }
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
                 with open(out_path, "w", encoding="utf-8") as f:

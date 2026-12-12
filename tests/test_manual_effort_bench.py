@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import manual_effort_bench as bench  # noqa: E402
 from raiya import backend, config  # noqa: E402
+from raiya import engine as engine_mod  # noqa: E402
 from raiya.engine import CONSOLIDATE_MAX_TOKENS, CONSOLIDATE_WINDOW_MAX, MemoryEngine  # noqa: E402
 from raiya.hooks.core import CONSOLIDATE_EVERY  # noqa: E402
 
@@ -317,7 +319,7 @@ class TestDryRun(_Case):
         self.assertEqual(len(receipt["runs"]), 4)
         for run in receipt["runs"]:
             self.assertEqual(set(run) - {"error"}, {"window", "level", "structured", "llm_ms", "usage", "raw_len",
-                                                   "unparseable", "proposals", "sansho", "off_enum"})
+                                                   "unparseable", "proposals", "sansho", "off_enum", "kinds", "progress"})
         self.assertTrue(all(r["usage"]["input_tokens"] > 0 and r["usage"]["output_tokens"] > 0 for r in receipt["runs"]))
         self.assertTrue(receipt["dry_run"])
         self.assertTrue(receipt["complete"])
@@ -536,6 +538,281 @@ class TestStructuredArms(_Case):
         self.assertFalse(os.path.exists(self.out))
 
 
+OLD_GUIDE_TEXT = (
+    "抽出しないもの: コード・git 履歴・設定ファイルの内容など、リポジトリを読めば再取得できる事実。"
+    "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
+)
+PROGRESS_SENTENCE = "未 push は 0 本。abc1234 まで push 済"
+STATE_SENTENCE = "タブ幅を試す。未コミットのまま置く"
+
+
+def _proposal(content, kind="決定", span="タブ幅を4にする"):
+    item = {"action": "new", "target_id": None, "content": content, "conditions": ["タブ幅"], "polarity": "無記",
+            "evidence": [{"source": "user", "span": span}]}
+    if kind is not None:
+        item["kind"] = kind
+    return item
+
+
+class TestScopeGuide(_Case):
+    """--scope-guide old,new (設計書 2026-12-11-stale-value-seed-design.md §5 の 2・§6)。本物の API は呼ばない。"""
+
+    def test_old_scope_guide_is_the_text_before_5375455(self):
+        self.assertEqual(bench.OLD_SCOPE_GUIDE, OLD_GUIDE_TEXT)
+        self.assertNotIn("作業の進み", bench.OLD_SCOPE_GUIDE)
+        self.assertIn("作業の進み", engine_mod.SCOPE_GUIDE)
+
+    def test_parse_guides(self):
+        self.assertEqual(bench.parse_guides("new"), ["new"])
+        self.assertEqual(bench.parse_guides("old"), ["old"])
+        self.assertEqual(bench.parse_guides("old,new"), ["old", "new"])
+        self.assertEqual(bench.parse_guides("new, old"), ["new", "old"])
+        for bad in ("", " ", "old,old", "newer", "old,", "old,x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(bench.BenchError):
+                    bench.parse_guides(bad)
+        rc, _, err = self.run_main("--dry-run", "--scope-guide", "old,old")
+        self.assertEqual(rc, 2)
+        self.assertIn("--scope-guide", err)
+        self.assertEqual(bench.build_parser().parse_args(["--state-db", "a", "--out", "b"]).scope_guide, "new")
+
+    def test_prompt_for_guide_swaps_exactly_the_scope_guide(self):
+        prompt = "前文\n" + engine_mod.SCOPE_GUIDE + "後文"
+        self.assertEqual(bench.prompt_for_guide(prompt, "new"), prompt)
+        old = bench.prompt_for_guide(prompt, "old")
+        self.assertEqual(old, "前文\n" + OLD_GUIDE_TEXT + "後文")
+        self.assertNotIn("作業の進み", old)
+
+    def test_prompt_for_guide_refuses_when_the_guide_is_not_exactly_once(self):
+        for prompt in ("ガイドが無い", engine_mod.SCOPE_GUIDE + "間" + engine_mod.SCOPE_GUIDE):
+            with self.subTest(prompt=prompt[:10]):
+                with self.assertRaises(bench.BenchError):
+                    bench.prompt_for_guide(prompt, "old")
+        self.assertEqual(bench.prompt_for_guide("ガイドが無い", "new"), "ガイドが無い")  # new は素通し (今までと同じ)
+
+    def test_real_prompts_hold_the_guide_once_and_old_differs_from_new(self):
+        seen = []
+        original = bench._fake_call_llm
+
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            seen.append(prompt)
+            return original(prompt, max_tokens, purpose, usage)
+
+        with mock.patch.object(bench, "_fake_call_llm", spy):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default", "--scope-guide", "old,new")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen), 4)
+        for index in (0, 1):
+            pair = seen[index * 2:index * 2 + 2]
+            old, new = (pair[0], pair[1]) if index % 2 == 0 else (pair[1], pair[0])  # 奇数番の窓は new が先
+            self.assertEqual(new.count(engine_mod.SCOPE_GUIDE), 1)
+            self.assertEqual(old, new.replace(engine_mod.SCOPE_GUIDE, bench.OLD_SCOPE_GUIDE))
+            self.assertNotIn("作業の進み", old)
+            self.assertIn("作業の進み", new)
+        receipt = self.receipt()
+        self.assertEqual(receipt["scope_guide"], ["old", "new"])
+        self.assertEqual([r["scope_guide"] for r in receipt["runs"]], ["old", "new", "new", "old"])
+
+    def test_default_run_uses_the_engine_prompt_and_keeps_old_keys(self):
+        seen = []
+        original = bench._fake_call_llm
+
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            seen.append(prompt)
+            return original(prompt, max_tokens, purpose, usage)
+
+        with mock.patch.object(bench, "_fake_call_llm", spy):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(p.count(engine_mod.SCOPE_GUIDE) == 1 for p in seen))
+        receipt = self.receipt()
+        self.assertEqual(receipt["scope_guide"], ["new"])
+        self.assertEqual(sorted(receipt["summary"]), ["default"])
+        for run in receipt["runs"]:
+            self.assertNotIn("scope_guide", run)
+            self.assertIn("kinds", run)
+            self.assertIn("progress", run)
+
+    def test_plan_multiplies_the_calls_by_the_guides_and_shows_them(self):
+        with mock.patch.object(backend, "call_llm", side_effect=AssertionError("API を呼んではいけない")):
+            rc, out, _ = self.run_main("--windows", "2", "--scope-guide", "old,new")
+        self.assertEqual(rc, 0)
+        self.assertIn("呼び出し 8 回", out)  # 2 窓 x 既定 2 水準 x 2 指示文
+        self.assertIn("old,new", out)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_plan_input_estimate_counts_each_guide_length(self):
+        seen = []
+        original = bench._fake_call_llm
+
+        def spy(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            seen.append(prompt)
+            return original(prompt, max_tokens, purpose, usage)
+
+        with mock.patch.object(bench, "_fake_call_llm", spy):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default", "--scope-guide", "new")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen), 2)
+        both = sum(len(p) + len(bench.prompt_for_guide(p, "old")) for p in seen)
+        self.assertNotEqual(sum(len(p) for p in seen) * 2, both)  # old と new の長さが違う (掛け算の誤りが見える)
+        with mock.patch.object(backend, "call_llm", side_effect=AssertionError("API を呼んではいけない")):
+            rc, out, _ = self.run_main("--windows", "2", "--levels", "default", "--scope-guide", "old,new")
+        self.assertEqual(rc, 0)
+        m = re.search(r"窓あたり平均 (\d+) 字、全体 (\d+) 字", out)
+        self.assertIsNotNone(m, out)
+        self.assertEqual(int(m.group(2)), both)
+        self.assertEqual(int(m.group(1)), both // 2 // 2)
+
+    def test_analyse_skips_progress_for_non_string_content(self):
+        from raiya.ledger import LedgerTurn
+        turns = [LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)]
+        # _parse_consolidation は content を str() に直すので、list の content は analyse の手前では作れない。
+        # analyse の content の検査を直に確かめるため、パーサの戻りを差し替える (本物のパーサ経由ではこの検査に届かない。
+        # パーサが変わったときの備えを守るテスト)。
+        parsed = [dict(_proposal("x"), content=["未push"])]
+        with mock.patch.object(bench, "_parse_consolidation", return_value=parsed):
+            result = bench.analyse("[]", turns)
+        self.assertEqual(result["proposals"], 1)
+        self.assertEqual(result["kinds"], {"決定": 1})
+        self.assertEqual(result["progress"], {})
+
+    def test_analyse_counts_kinds_and_progress_by_kind(self):
+        from raiya.ledger import LedgerTurn
+        turns = [LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)]
+        raw = json.dumps([
+            _proposal(PROGRESS_SENTENCE, "所在"),
+            _proposal(STATE_SENTENCE, "決定"),
+            _proposal("コミット済の件", "決定"),
+            _proposal("タブ幅は 4 にする", "決定"),
+        ], ensure_ascii=False)
+        result = bench.analyse(raw, turns)
+        self.assertEqual(result["kinds"], {"所在": 1, "決定": 3})
+        self.assertEqual(result["progress"], {"所在": 1, "決定": 2})
+        self.assertEqual(result["proposals"], 4)
+        raw = json.dumps([
+            _proposal("abc1234 に push した", "所在"),
+            _proposal("deadbeef1 まで進めた", None),  # kind 欠け = "?"
+            dict(_proposal("未push のまま", "性向"), kind=3),  # kind が文字列でない = "?"
+            _proposal("タブ幅は 4", None),  # 進みを含まない "?"
+        ], ensure_ascii=False)
+        result = bench.analyse(raw, turns)
+        self.assertEqual(result["kinds"], {"所在": 1, "?": 3})
+        self.assertEqual(result["progress"], {"所在": 1, "?": 2})
+
+    def test_each_progress_form_is_counted_and_plain_text_is_not(self):
+        hits = ["未コミットのまま", "未 commit", "未push", "push 済", "コミット済", "commit 済", "abc1234 まで",
+                "abc1234まで", "abcdef0123456789abcdef0123456789abcdef01 に push", "1234567 で push"]
+        misses = ["タブ幅は 4", "push する予定", "abc123 まで", "ABC1234 まで", "コミットする"]
+        from raiya.ledger import LedgerTurn
+        turns = [LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)]
+        for text in hits:
+            with self.subTest(hit=text):
+                self.assertEqual(bench.analyse(json.dumps([_proposal(text)], ensure_ascii=False), turns)["progress"], {"決定": 1})
+        for text in misses:
+            with self.subTest(miss=text):
+                self.assertEqual(bench.analyse(json.dumps([_proposal(text)], ensure_ascii=False), turns)["progress"], {})
+
+    def test_analyse_unreadable_has_empty_kinds_and_progress(self):
+        result = bench.analyse("配列ではない", [])
+        self.assertEqual((result["kinds"], result["progress"]), ({}, {}))
+        self.assertEqual(bench.analyse("[]", [])["kinds"], {})
+
+    def test_progress_regex_is_the_fixed_one(self):
+        self.assertEqual(bench.PROGRESS_RE.pattern,
+                         "未 ?コミット|未 ?commit|未 ?push|push 済|コミット済|commit 済|[0-9a-f]{7,40}\\s?(?:まで|に push|で push)")
+
+    def test_two_guides_double_the_calls_and_split_the_summary(self):
+        from raiya.ledger import LedgerTurn
+        turn = LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)
+        guide = engine_mod.SCOPE_GUIDE
+        windows = [{"id": "a", "prompt": "P" + guide, "turns": [turn]}, {"id": "b", "prompt": "Q" + guide, "turns": [turn]}]
+        prompts = []
+
+        def call_llm(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            prompts.append(prompt)
+            items = [_proposal("タブ幅は 4"), _proposal(PROGRESS_SENTENCE, "所在")]
+            if "作業の進み" not in prompt:  # old のときだけ進みも決定に植える
+                items.append(_proposal(STATE_SENTENCE, "決定"))
+            return json.dumps(items, ensure_ascii=False)
+
+        runs = []
+        env = mock.Mock()
+        bench.run_bench(windows, ["default"], env, call_llm, runs, guides=["old", "new"])
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual([r["scope_guide"] for r in runs], ["old", "new", "new", "old"])  # 奇数番の窓で逆
+        self.assertEqual([r["window"] for r in runs], ["a", "a", "b", "b"])
+        self.assertEqual(prompts[0], "P" + bench.OLD_SCOPE_GUIDE)
+        self.assertEqual(prompts[1], "P" + guide)
+        self.assertEqual(prompts[2], "Q" + guide)
+        self.assertEqual(prompts[3], "Q" + bench.OLD_SCOPE_GUIDE)
+        s = bench.summarize(runs, ["default"], 60, guides=["old", "new"])
+        self.assertEqual(sorted(s), ["default/new", "default/old"])
+        self.assertEqual((s["default/old"]["calls"], s["default/new"]["calls"]), (2, 2))
+        self.assertEqual(s["default/old"]["kinds_total"], {"決定": 4, "所在": 2})
+        self.assertEqual(s["default/old"]["progress_total"], {"所在": 2, "決定": 2})
+        self.assertEqual(s["default/old"]["progress_proposals_total"], 4)
+        self.assertEqual(s["default/new"]["kinds_total"], {"決定": 2, "所在": 2})
+        self.assertEqual(s["default/new"]["progress_total"], {"所在": 2})
+        self.assertEqual(s["default/new"]["progress_proposals_total"], 2)
+        both = bench.summarize(runs, ["default"], 60, arms=["off", "on"], guides=["old", "new"])
+        self.assertEqual(sorted(both), ["default/off/new", "default/off/old", "default/on/new", "default/on/old"])
+
+    def test_one_guide_summary_keys_are_unchanged_and_carry_the_new_totals(self):
+        runs = [{"window": "w", "level": "default", "llm_ms": 1, "usage": None, "kinds": {"決定": 2, "所在": 1},
+                 "progress": {"決定": 2, "所在": 1}, "proposals": 3}]
+        s = bench.summarize(runs, ["default"], 60)
+        self.assertEqual(sorted(s), ["default"])
+        self.assertEqual((s["default"]["kinds_total"], s["default"]["progress_total"],
+                          s["default"]["progress_proposals_total"]), ({"決定": 2, "所在": 1}, {"決定": 2, "所在": 1}, 3))
+        empty = bench.summarize([], ["default"], 60)["default"]
+        self.assertEqual((empty["kinds_total"], empty["progress_total"], empty["progress_proposals_total"]), ({}, {}, 0))
+
+    def test_old_prompt_that_lacks_the_guide_stops_before_any_call(self):
+        calls = []
+        windows = [{"id": "a", "prompt": "ガイドなし", "turns": []}]
+        with self.assertRaises(bench.BenchError):
+            bench.run_bench(windows, ["default"], mock.Mock(), lambda *a, **k: calls.append(1) or "[]", [],
+                            guides=["new", "old"])
+        self.assertEqual(calls, [])
+
+    def test_receipt_carries_counts_but_no_proposal_text(self):
+        def fake(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            return json.dumps([_proposal(PROGRESS_SENTENCE, "所在"), _proposal(STATE_SENTENCE, "決定")], ensure_ascii=False)
+
+        with mock.patch.object(bench, "_fake_call_llm", fake):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default", "--scope-guide", "old,new")
+        self.assertEqual(rc, 0, err)
+        with open(self.out, encoding="utf-8") as f:
+            text = f.read()
+        for needle in (PROGRESS_SENTENCE, STATE_SENTENCE, "abc1234", "未コミットのまま"):
+            self.assertNotIn(needle, text)
+        summary = self.receipt()["summary"]
+        self.assertEqual(summary["default/old"]["progress_total"], {"所在": 2, "決定": 2})
+        self.assertEqual(summary["default/new"]["progress_proposals_total"], 4)
+
+
+    def test_kind_outside_the_enum_is_bucketed_as_other_in_the_receipt(self):
+        from raiya.ledger import LedgerTurn
+        sentence = "これは種類ではなく文です"
+        turns = [LedgerTurn(user_text="ユーザーはタブ幅を4にすると言った", assistant_text="返答", id=1)]
+        raw = json.dumps([_proposal(PROGRESS_SENTENCE, sentence), _proposal("タブ幅は 4", "決定")], ensure_ascii=False)
+        result = bench.analyse(raw, turns)
+        self.assertEqual(result["kinds"], {"other": 1, "決定": 1})
+        self.assertEqual(result["progress"], {"other": 1})
+
+        def fake(prompt, max_tokens=1024, purpose=None, usage=None, schema=None):
+            return raw
+
+        with mock.patch.object(bench, "_fake_call_llm", fake):
+            rc, _, err = self.run_main("--dry-run", "--windows", "2", "--levels", "default")
+        self.assertEqual(rc, 0, err)
+        with open(self.out, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn(sentence, text)
+        self.assertEqual(self.receipt()["summary"]["default"]["kinds_total"], {"other": 2, "決定": 2})
+
+
 class TestNoYes(_Case):
     def test_without_yes_it_prints_the_plan_and_calls_nothing(self):
         with mock.patch.object(backend, "call_llm", side_effect=AssertionError("API を呼んではいけない")) as real, \
@@ -604,9 +881,12 @@ class TestRunAndSummary(unittest.TestCase):
                          ensure_ascii=False)
         result = bench.analyse(raw, turns)
         self.assertEqual(result, {"unparseable": False, "proposals": 3,
-                                  "sansho": {"圓成實": 1, "依他起": 1, "遍計所執": 1}, "off_enum": 0})
-        self.assertEqual(bench.analyse("[]", turns), {"unparseable": False, "proposals": 0, "sansho": {}, "off_enum": 0})
-        self.assertEqual(bench.analyse("配列ではない", turns), {"unparseable": True, "proposals": None, "sansho": {}, "off_enum": 0})
+                                  "sansho": {"圓成實": 1, "依他起": 1, "遍計所執": 1}, "off_enum": 0,
+                                  "kinds": {"?": 3}, "progress": {}})
+        self.assertEqual(bench.analyse("[]", turns), {"unparseable": False, "proposals": 0, "sansho": {}, "off_enum": 0,
+                                                       "kinds": {}, "progress": {}})
+        self.assertEqual(bench.analyse("配列ではない", turns), {"unparseable": True, "proposals": None, "sansho": {},
+                                                          "off_enum": 0, "kinds": {}, "progress": {}})
 
     def test_analyse_gate_cut_quote_is_quarantined(self):
         from raiya.ledger import GATE_CUT_CHAR, LedgerTurn
