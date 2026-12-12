@@ -1691,6 +1691,7 @@ class TestConsolidationPromptParseAuditAndImprintProject(unittest.TestCase):
             "作業の進み (コミット・push が済んだか、どの commit まで進んだか) も git を読めば分かるので、"
             "決定・所在 として抽出しない。"
             "作業の状態を含む決定 (「〜を試す。未コミットのまま置く」など) は、決定 そのものは抽出し、content から作業の状態の句だけを除く。"
+            "再開点 には、中断時点としての作業の進みを今までどおり書く。"
             "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
         )
         self.assertEqual(engine.SCOPE_GUIDE, expected)
@@ -1698,6 +1699,7 @@ class TestConsolidationPromptParseAuditAndImprintProject(unittest.TestCase):
             "作業の進み (コミット・push が済んだか、どの commit まで進んだか) も git を読めば分かるので、"
             "決定・所在 として抽出しない。"
             "作業の状態を含む決定 (「〜を試す。未コミットのまま置く」など) は、決定 そのものは抽出し、content から作業の状態の句だけを除く。"
+            "再開点 には、中断時点としての作業の進みを今までどおり書く。"
         )
         old_first = "抽出しないもの: コード・git 履歴・設定ファイルの内容など、リポジトリを読めば再取得できる事実。"
         old_last = "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。"
