@@ -1684,6 +1684,29 @@ class TestConsolidationPromptParseAuditAndImprintProject(unittest.TestCase):
         self.assertIn(engine.SCOPE_GUIDE, engine._build_propose_prompt("u", "a"))
         self.assertIn(engine.SCOPE_GUIDE, engine._build_consolidate_prompt([], {"related": [], "related_total": 0, "groups": [], "groups_total": 0}))
 
+    def test_scope_guide_says_work_progress_is_not_extracted(self):
+        # Issue #20 (抽出しない案): 作業の進みは git で再取得できるので 決定・所在 にしない。字面を固定する。
+        expected = (
+            "抽出しないもの: コード・git 履歴・設定ファイルの内容など、リポジトリを読めば再取得できる事実。"
+            "作業の進み (コミット・push が済んだか、どの commit まで進んだか) も git を読めば分かるので、"
+            "決定・所在 として抽出しない。"
+            "作業の状態を含む決定 (「〜を試す。未コミットのまま置く」など) は、決定 そのものは抽出し、content から作業の状態の句だけを除く。"
+            "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
+        )
+        self.assertEqual(engine.SCOPE_GUIDE, expected)
+        new_sentence = (
+            "作業の進み (コミット・push が済んだか、どの commit まで進んだか) も git を読めば分かるので、"
+            "決定・所在 として抽出しない。"
+            "作業の状態を含む決定 (「〜を試す。未コミットのまま置く」など) は、決定 そのものは抽出し、content から作業の状態の句だけを除く。"
+        )
+        old_first = "抽出しないもの: コード・git 履歴・設定ファイルの内容など、リポジトリを読めば再取得できる事実。"
+        old_last = "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。"
+        empty = {"related": [], "related_total": 0, "groups": [], "groups_total": 0}
+        for prompt in (engine._build_propose_prompt("u", "a"), engine._build_consolidate_prompt([], empty)):
+            self.assertIn(new_sentence, prompt)
+            self.assertIn(old_first, prompt)
+            self.assertIn(old_last, prompt)
+
     def test_parse_consolidation_passes_kind_through_and_omits_when_absent(self):
         raw = json.dumps([
             {"content": "a", "kind": "決定", "evidence": {"source": "user", "span": "x"}},
