@@ -18,6 +18,7 @@ import time
 
 from . import config, sansho, storage
 from .alaya import (
+    DEFAULT_KIND,
     GUIDED_KINDS,
     KINDS,
     VALID_ACTIONS,
@@ -27,6 +28,7 @@ from .alaya import (
     _absent_local_paths,
     is_superseded,
     is_withdrawn,
+    kind_spec,
     plant_precheck,
     project_matches,
     seed_conditions,
@@ -618,7 +620,7 @@ class MemoryEngine:
                 cls = s.get("sansho")
                 class_counts[cls] = class_counts.get(cls, 0) + 1
                 kind = seed_kind(s)
-                kind_counts[kind] += 1
+                kind_counts[kind] = kind_counts.get(kind, 0) + 1
                 project = s.get("project") if isinstance(s.get("project"), str) else None
                 project_counts[project or "(全域)"] = project_counts.get(project or "(全域)", 0) + 1
                 if s.get("superseded_by") is not None:
@@ -1440,6 +1442,12 @@ def _truncate_for_prompt(text, limit=CONSOLIDATE_TURN_CHARS):
     return elide_middle(text, limit)[0]
 
 
+def _prompt_kind(seed):
+    """統合プロンプトの行に出す kind。列挙の外の字は LLM に見せず 性向 にする (#102)。"""
+    kind = seed_kind(seed)
+    return kind if kind_spec(kind) is not None else DEFAULT_KIND
+
+
 def _build_consolidate_prompt(window, view):
     """統合プロンプト (改修4 §7・改修5 §3.3)。抽出対象は 5 kind、各提案に kind を求める。
 
@@ -1449,7 +1457,7 @@ def _build_consolidate_prompt(window, view):
     """
     related_lines = [
         "#{} [{}] [{}] {} | 縁: {}".format(
-            s["id"], seed_kind(s), s.get("sansho"), s.get("content", ""), ", ".join(seed_conditions(s))
+            s["id"], _prompt_kind(s), s.get("sansho"), s.get("content", ""), ", ".join(seed_conditions(s))
         )
         for s in view["related"]
     ] or ["(無し)"]
@@ -1461,7 +1469,7 @@ def _build_consolidate_prompt(window, view):
         project = g.get("project")
         group_lines.append(
             "#{} [{}] [{}] {} | 群「{}」{} 件 (project: {})".format(
-                g["representative"], seed_kind(rep if rep.get("kind") else g), rep.get("sansho"),
+                g["representative"], _prompt_kind(rep if rep.get("kind") else g), rep.get("sansho"),
                 rep.get("content", ""), g.get("label"), g.get("size"),
                 project if isinstance(project, str) else "(全域)",
             )

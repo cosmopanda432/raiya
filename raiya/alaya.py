@@ -204,6 +204,7 @@ GERMINATION_REASON_WITHDRAWN = "取り下げ中"
 GERMINATION_REASON_PROJECT = "project 違い"
 GERMINATION_REASON_STRENGTH = "強度不足"
 GERMINATION_REASON_RESUME = "再開点は発芽しない"
+GERMINATION_REASON_UNKNOWN_KIND = "未知の kind"
 GERMINATION_REASON_DISPOSITION = "性向は既定で除外"
 GERMINATION_REASON_CONDITIONS = "縁の一致が足りない ({}/{})"
 GERMINATION_REASON_TWIN = "圓成實の双子 #{} がある"
@@ -213,6 +214,7 @@ INDEX_REASON_SUPERSEDED = "superseded"
 INDEX_REASON_WITHDRAWN = "取り下げ中"
 INDEX_REASON_PROJECT = "project 違い"
 INDEX_REASON_KIND_ZERO = "kind の上限 0"
+INDEX_REASON_UNKNOWN_KIND = "未知の kind"
 INDEX_REASON_CLASS = "class が注入不可"
 INDEX_REASON_TWIN = "圓成實の双子 #{} がある"
 INDEX_REASON_DORMANT = "休眠 (所在の path がこの機械に無い: {})"
@@ -265,9 +267,10 @@ def _ledger_id(turn):
 
 
 def seed_kind(seed):
-    """種子の kind。欄が無い/不正なら 性向 (fail-soft の読み方。移行はしない=E8)。"""
+    """種子の kind。欄が無い・str でなければ 性向 (fail-soft の読み方。移行はしない=E8)。
+    列挙の外の字は、その字を返す (新しい版が足した種類を、古い規則で 性向 と読み替えて併合・強化しないため)。"""
     kind = seed.get("kind")
-    return kind if kind in VALID_KINDS else DEFAULT_KIND
+    return kind if isinstance(kind, str) else DEFAULT_KIND
 
 
 def has_user_span(seed):
@@ -2484,6 +2487,9 @@ class AlayaStore:
             if not _project_matches(seed, project):
                 rejected.append((seed, False, GERMINATION_REASON_PROJECT, []))
                 continue
+            if kind_spec(_seed_kind(seed)) is None:
+                rejected.append((seed, False, GERMINATION_REASON_UNKNOWN_KIND, []))
+                continue
             if seed["strength"] < self._threshold(seed):
                 rejected.append((seed, False, GERMINATION_REASON_STRENGTH, []))
                 continue
@@ -2599,6 +2605,9 @@ class AlayaStore:
                 continue
             if not _project_matches(seed, project):
                 rejected.append((seed, False, INDEX_REASON_PROJECT))
+                continue
+            if kind_spec(_seed_kind(seed)) is None:
+                rejected.append((seed, False, INDEX_REASON_UNKNOWN_KIND))
                 continue
             candidates.append(seed)
         candidates.sort(key=_index_sort_key)
@@ -2831,7 +2840,10 @@ class AlayaStore:
         戻り値: {"related", "related_total", "groups", "groups_total"}。深いコピーは返す分だけ。
         """
         texts_n = [sansho._n(t or "").lower() for t in (texts or [])]
-        live = [s for s in self.state["seeds"] if is_live(s) and _project_matches(s, projects)]
+        live = [
+            s for s in self.state["seeds"]
+            if is_live(s) and _project_matches(s, projects) and kind_spec(_seed_kind(s)) is not None
+        ]
         match_memo = {}
         related = [
             s for s in live if len(_matched_conditions(s, texts_n, match_memo)) >= _needed_conditions(_seed_kind(s))

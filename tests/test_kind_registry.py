@@ -7,6 +7,7 @@ spec: MyDocuments/raiya/docs/superpowers/specs/2026-12-14-seed-kind-registry-des
 """
 import ast
 import collections
+import copy
 import json
 import os
 import shutil
@@ -554,6 +555,337 @@ class TestKindLiteralSites(unittest.TestCase):
         # decorator も、その関数の外で評価されるので外側の名で数える。
         src = 'def f():\n    @d("決定")\n    def g():\n        return 1\n    return g\n'
         self.assertEqual(count(src, names), collections.Counter({("f", "決定"): 1}))
+
+
+UNKNOWN_KIND = "未来の種"
+
+
+def _unknown_kind_seed(**over):
+    seed = {
+        "id": 1, "kind": UNKNOWN_KIND, "sansho": "依他起", "strength": 3, "content": "猫は外に出す",
+        "conditions": ["猫", "外"], "polarity": "無記", "project": None, "superseded_by": None,
+        "evidences": [{"source": "assistant", "span": "猫は外に出す", "turn": 0}], "history": [],
+        "planted_at": 1, "last_fired": None, "fire_count": 0, "miss_streak": 0,
+    }
+    seed.update(over)
+    return seed
+
+
+class TestUnknownKindIsInert(unittest.TestCase):
+    """B2: 列挙の外の kind の種子は、その字のまま読まれ、発芽・索引・統合の眺め・併合・強化・supersede に関わらない。
+    欠けた kind・str でない kind は今までどおり 性向 (E8)。spec §7.3・§7.5・§11 B2。"""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        patcher = mock.patch.dict(os.environ, {"RAIYA_CONFIG": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.state = os.path.join(tmp, "state")
+        os.makedirs(self.state)
+
+    def _fresh_engine(self, seeds):
+        """場面ごとに自作の tmp (mkdtemp + addCleanup) に state を書いて engine を作る。"""
+        from raiya.snapshot import write_state
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        state = os.path.join(tmp, "state")
+        os.makedirs(state)
+        write_state(state, {"seeds": seeds, "alaya_meta": {"life": 3}})
+        return engine.MemoryEngine(state_dir=state, new_life=False)
+
+    def _engine(self, seeds=None):
+        from raiya.snapshot import write_state
+
+        write_state(self.state, {"seeds": seeds if seeds is not None else [_unknown_kind_seed()],
+                                 "alaya_meta": {"life": 3}})
+        return engine.MemoryEngine(state_dir=self.state, new_life=False)
+
+    @staticmethod
+    def _pair(kind):
+        return [_unknown_kind_seed(kind=kind), _unknown_kind_seed(id=2, kind=kind, content="猫は外へ出す")]
+
+    def _seed(self, eng, seed_id=1):
+        return [s for s in eng.inspect_seeds() if s["id"] == seed_id][0]
+
+    def _disposition_proposal(self, action, target_id=None):
+        return {"kind": "性向", "action": action, "target_id": target_id, "content": "猫は外に出す",
+                "conditions": ["猫", "外"], "polarity": "無記",
+                "evidence": [{"source": "assistant", "span": "猫は外に出す"}]}
+
+    def _imprint(self, eng, proposal):
+        from raiya import sansho
+
+        return eng.imprint([sansho.Turn(user_text="猫の話", assistant_text="猫は外に出す")], [proposal], project=None)
+
+    def test_seed_kind_reads_the_unknown_name_as_it_is(self):
+        self.assertEqual(alaya.seed_kind({"kind": UNKNOWN_KIND}), UNKNOWN_KIND)
+        self.assertEqual(alaya.seed_kind({"kind": "決定"}), "決定")
+
+    def test_unknown_kind_does_not_germinate(self):
+        eng = self._engine()
+        self.assertEqual([s["id"] for s in eng.recall("猫 外", project=None)["seeds"]], [])
+        explained = eng.explain_recall("猫 外", project=None)
+        self.assertEqual([s["id"] for s in explained["germinated"]], [])
+        rejected = [r for r in explained["germination_rejected"] if r["id"] == 1]
+        self.assertEqual(len(rejected), 1)
+        self.assertIn(alaya.GERMINATION_REASON_UNKNOWN_KIND, rejected[0]["reason"])
+        self.assertEqual(alaya.GERMINATION_REASON_UNKNOWN_KIND, "未知の kind")
+        self.assertEqual(rejected[0]["kind"], UNKNOWN_KIND)
+
+    def test_unknown_kind_does_not_germinate_when_dispositions_are_injected(self):
+        eng = self._engine()
+        with mock.patch.dict(os.environ, {engine.INJECT_DISPOSITIONS_ENV: "1"}):
+            self.assertEqual([s["id"] for s in eng.recall("猫 外", project=None)["seeds"]], [])
+            rejected = [r for r in eng.explain_recall("猫 外", project=None)["germination_rejected"] if r["id"] == 1]
+        self.assertIn(alaya.GERMINATION_REASON_UNKNOWN_KIND, rejected[0]["reason"])
+
+    def test_unknown_kind_is_not_in_inject_or_consolidate_index(self):
+        eng = self._engine()
+        for env in ({}, {engine.INJECT_DISPOSITIONS_ENV: "1"}):
+            with mock.patch.dict(os.environ, env):
+                self.assertNotIn(1, [i["id"] for i in eng.recall("無関係な話", project=None)["index"]])
+        verdicts = {id_: (ok, reason) for (seed, ok, reason) in eng.alaya._index_verdicts(None, "consolidate")
+                    for id_ in [seed["id"]]}
+        self.assertEqual(alaya.INDEX_REASON_UNKNOWN_KIND, "未知の kind")
+        self.assertFalse(verdicts[1][0])
+        self.assertIn(alaya.INDEX_REASON_UNKNOWN_KIND, verdicts[1][1])
+        injected = {id_: (ok, reason) for (seed, ok, reason) in eng.alaya._index_verdicts(None, "inject")
+                    for id_ in [seed["id"]]}
+        self.assertFalse(injected[1][0])
+        self.assertEqual(injected[1][1], alaya.INDEX_REASON_KIND_ZERO)
+
+    def test_unknown_kind_is_not_in_consolidation_view(self):
+        # 縁に当たる文でも related に出ず、群にも入らない (同じ字の 2 件は、対照の 決定 なら 1 群になる)。
+        eng = self._engine(self._pair(UNKNOWN_KIND))
+        view = eng.alaya.consolidation_view({None}, ["猫 外"])
+        self.assertEqual(view["related"], [])
+        self.assertEqual(view["related_total"], 0)
+        self.assertEqual(view["groups"], [])
+        self.assertEqual(view["groups_total"], 0)
+
+    def test_known_kind_with_same_text_is_in_consolidation_view(self):
+        # 対照: 同じ種子で kind だけ 決定 なら眺めに出る (上の除外が kind の字によることを示す)。
+        eng = self._engine(self._pair("決定"))
+        view = eng.alaya.consolidation_view({None}, ["猫 外"])
+        self.assertEqual([s["id"] for s in view["related"]], [1, 2])
+        self.assertEqual(view["groups_total"], 1)
+
+    def test_disposition_proposal_never_merges_into_unknown_kind(self):
+        eng = self._engine()
+        before = self._seed(eng)
+        self.assertEqual((before["strength"], len(before["evidences"])), (3, 1))
+        # new: 同じ content・縁でも併合・強化されず、新しい種子が立つ。
+        self._imprint(eng, self._disposition_proposal("new"))
+        after = self._seed(eng)
+        self.assertEqual((after["strength"], len(after["evidences"])), (3, 1))
+        self.assertEqual(len(eng.inspect_seeds()), 2)
+        self.assertEqual(self._seed(eng, 2)["kind"], "性向")
+
+    def test_reinforce_proposal_never_touches_unknown_kind(self):
+        eng = self._engine()
+        self._imprint(eng, self._disposition_proposal("reinforce", 1))
+        after = self._seed(eng)
+        self.assertEqual((after["strength"], len(after["evidences"])), (3, 1))
+        self.assertEqual(len(eng.inspect_seeds()), 2)
+
+    def test_supersede_proposal_never_touches_unknown_kind(self):
+        eng = self._engine()
+        self._imprint(eng, self._disposition_proposal("supersede", 1))
+        after = self._seed(eng)
+        self.assertIsNone(after["superseded_by"])
+        self.assertEqual((after["strength"], len(after["evidences"]), after["history"]), (3, 1, []))
+        self.assertEqual(len(eng.inspect_seeds()), 2)
+
+    def test_cross_supersede_never_reaches_unknown_kind(self):
+        # 横断の supersede (同じ縁 2 語を共有する別の種子) の候補にも、列挙の外の kind は入らない。
+        # 対照: 同じ種子が 性向 なら also_superseded に入る。
+        for kind, expected in (("性向", [1]), (UNKNOWN_KIND, [])):
+            with self.subTest(kind=kind):
+                other = _unknown_kind_seed(id=2, kind="性向", content="猫は庭にいる")
+                eng = self._fresh_engine([_unknown_kind_seed(kind=kind), other])
+                proposal = self._disposition_proposal("supersede", 2)
+                proposal.update(content="猫は外に出さない", evidence=[{"source": "assistant", "span": "猫は外に出さない"}])
+                from raiya import sansho
+
+                result = eng.imprint([sansho.Turn(user_text="猫の話", assistant_text="猫は外に出さない")], [proposal],
+                                     project=None)
+                self.assertEqual(result[0]["also_superseded"], expected)
+                by_id = {s["id"]: s for s in eng.alaya.list_seeds()}
+                self.assertEqual(by_id[1]["superseded_by"] is not None, bool(expected))
+                self.assertEqual(by_id[1]["kind"], kind)
+
+    def test_settled_match_never_uses_unknown_kind(self):
+        # SC' (同 kind・同 project の 圓成實 と content 同一なら記録のみ) の相手にも、列挙の外の kind は入らない。
+        # 対照: 同じ種子が 性向 なら記録のみ (新しい種子は立たない)。
+        for kind, planted in (("性向", 1), (UNKNOWN_KIND, 2)):
+            with self.subTest(kind=kind):
+                eng = self._fresh_engine([_unknown_kind_seed(kind=kind, sansho="圓成實")])
+                self._imprint(eng, self._disposition_proposal("new"))
+                self.assertEqual(len(eng.alaya.list_seeds()), planted)
+                self.assertEqual(self._seed(eng)["strength"], 3)
+
+    def test_unknown_kind_global_group_is_not_counted(self):
+        # recall の circles["global"] (④ の全域の群の件数) は、列挙の外の kind の群を数えない。対照: 決定 なら数える。
+        for kind, expected in (("決定", [{"kind": "決定", "groups": 1, "seeds": 2}]), (UNKNOWN_KIND, [])):
+            with self.subTest(kind=kind):
+                seeds = [dict(s, sansho="圓成實") for s in self._pair(kind)]
+                eng = self._fresh_engine(seeds)
+                self.assertEqual(eng.recall("無関係な話", project="/p")["circles"]["global"], expected)
+
+    def test_withdrawn_unknown_kind_does_not_block(self):
+        # 取り下げ照合 (取り下げ中の種子と同じ content の提案は植えず記録のみ) の相手にも、列挙の外の kind は入らない。
+        # 対照: 同じ種子が 性向 なら withdrawn_match == 1。
+        record = {"by": "太郎", "at": "2026-12-14T00:00:00", "reason": "誤り", "ledger_ids": [], "spans": [],
+                  "life": 1, "replaced_by": None}
+        for kind, matched, count in (("性向", 1, 1), (UNKNOWN_KIND, None, 2)):
+            with self.subTest(kind=kind):
+                eng = self._fresh_engine([_unknown_kind_seed(kind=kind, withdrawn=dict(record))])
+                result = self._imprint(eng, self._disposition_proposal("new"))
+                self.assertEqual(result[0].get("withdrawn_match"), matched)
+                self.assertEqual(len(eng.alaya.list_seeds()), count)
+
+    def test_unknown_kind_forms_its_own_group(self):
+        # 群は (kind, project) ごとに組む: 列挙の外の kind の種子は 性向 の種子と同じ群に入らない。
+        # 対照: 両方 性向 なら同じ群。
+        for kinds, grouped in (((UNKNOWN_KIND, "性向"), False), (("性向", "性向"), True)):
+            with self.subTest(kinds=kinds):
+                seeds = [_unknown_kind_seed(kind=kinds[0], sansho="圓成實"),
+                         _unknown_kind_seed(id=2, kind=kinds[1], content="猫は外へ出す", sansho="圓成實")]
+                eng = self._fresh_engine(seeds)
+                groups, by_seed = alaya._seed_groups_by_seed(eng.alaya.list_seeds())
+                self.assertEqual([sorted(g["member_ids"]) for g in groups], [[1, 2]] if grouped else [])
+                if not grouped:
+                    self.assertEqual(by_seed, {})
+                    self.assertIsNone(eng.alaya.group_of(1))
+                    self.assertIsNone(eng.alaya.group_of(2))
+
+    def test_missing_kind_still_reads_as_disposition(self):
+        no_kind = _unknown_kind_seed()
+        del no_kind["kind"]
+        self.assertEqual(alaya.seed_kind(no_kind), "性向")
+        self.assertEqual(alaya.seed_kind(_unknown_kind_seed(kind=3)), "性向")
+        self.assertEqual(alaya.seed_kind(_unknown_kind_seed(kind=["決定"])), "性向")
+        self.assertEqual(alaya.seed_kind(_unknown_kind_seed(kind=None)), "性向")
+        eng = self._engine([no_kind, _unknown_kind_seed(id=2, kind=3)])
+        counts = eng.audit()["kind_counts"]
+        self.assertEqual(counts["性向"], 2)
+
+    def test_audit_counts_unknown_kind_under_its_name(self):
+        eng = self._engine()
+        counts = eng.audit()["kind_counts"]
+        self.assertEqual(counts[UNKNOWN_KIND], 1)
+        self.assertEqual(counts["性向"], 0)
+        for name in NAMES:
+            self.assertIn(name, counts)
+        self.assertEqual(sum(counts.values()), 1)
+
+    def test_consolidate_prompt_never_shows_unknown_kind(self):
+        # #102: 手で組んだ眺め (列挙の外の kind を含む) を渡しても、LLM に届く行は 性向 になる。
+        bad = {"id": 7, "kind": UNKNOWN_KIND, "sansho": "圓成實", "content": "x", "conditions": ["x"]}
+        view = {"related": [bad], "related_total": 1,
+                "groups": [{"representative": 7, "rep": bad, "kind": UNKNOWN_KIND, "label": "x", "size": 2,
+                            "project": None}],
+                "groups_total": 1}
+        prompt = engine._build_consolidate_prompt([], view)
+        self.assertNotIn(UNKNOWN_KIND, prompt)
+        self.assertEqual(prompt.count("#7 [性向] [圓成實] x"), 2)
+
+
+from tests import test_request_span_echo as _rse  # noqa: E402
+
+
+class TestRequestEchoNewNeverUsesUnknownKind(_rse._Base):
+    """R'-new (依頼文の復唱の二重植え止め) の相手にも、列挙の外の kind の種子は入らない (B2)。
+    足場は tests/test_request_span_echo.py の EX2。対照: 同じ種子が 決定 なら echo_match == sid。"""
+
+    def _run_new(self, kind):
+        store, sid = self._plant(_rse.EX2)
+        if kind != "決定":
+            seed = [s for s in store.state["seeds"] if s["id"] == sid][0]
+            seed["kind"] = kind
+        p = self._prop(_rse.REQ2, _rse.ECHO2, ["夜間バッチ", "実行時刻"],
+                       content="夜間バッチは実行時刻を3時にする決定を採用。", action="new")
+        return self._run(_rse.REQ2, _rse.ECHO2, p, store=store, sid=sid), store, sid
+
+    def test_known_kind_is_the_echo_target(self):
+        r, store, sid = self._run_new("決定")
+        self.assertEqual(r["echo_match"], sid)
+        self.assertEqual(len(store.list_seeds()), 1)
+
+    def test_unknown_kind_is_not_the_echo_target(self):
+        r, store, sid = self._run_new(UNKNOWN_KIND)
+        self.assertIsNone(r.get("echo_match"))
+        self.assertTrue(r["is_new"])
+        self.assertEqual(len(store.list_seeds()), 2)
+
+
+from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests.test_withdrawal import _seed as _wd_seed, _write_state as _wd_write_state  # noqa: E402
+
+
+class TestUnknownKindOnTheAlayaLayer(unittest.TestCase):
+    """B2 の裁定 (2026-12-14): EC2'・双子の影・空の字は「今の挙動のまま」。その挙動を固定する (alaya を直に呼ぶ)。"""
+
+    SPAN = "設定は config.yaml に置く"
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"RAIYA_CONFIG": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _store(self, seeds):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        state = os.path.join(tmp, "state")
+        _wd_write_state(state, seeds, life=1)
+        return alaya_store_at(os.path.join(state, "alaya.json"), os.path.join(state, "imprint_log.json"))
+
+    def test_ec2_echo_with_unknown_kind_injected(self):
+        # EC2' (注入済みの種子を assistant だけが言い直した提案は植えず記録のみ) は、相手の kind を見ない。
+        # 未知の kind でも 決定 (提案の kind と違う) でも EC2' を通り、echo_match == 1・植わらない・種子は不変。
+        # 性向 (提案と同じ kind) は併合の経路の R を通って同じ結果になる (EC2' の対照ではなく、結果の同じさの対照)。
+        for kind, note in ((UNKNOWN_KIND, alaya._EC2_NOTE), ("決定", alaya._EC2_NOTE), ("性向", alaya._R_NOTE)):
+            with self.subTest(kind=kind):
+                seed = _wd_seed(1, ["配置", "場所"], kind=kind, content=self.SPAN, project=None,
+                                sansho_class="依他起", strength=2,
+                                evidences=[{"source": "assistant", "span": self.SPAN}])
+                store = self._store([seed])
+                before = copy.deepcopy(store.get_by_ids([1])[0])
+                win = [LedgerTurn(user_text="質問", assistant_text=self.SPAN + " 配置 場所", id=0, project=None)]
+                proposal = {"content": self.SPAN, "conditions": ["配置", "場所"], "polarity": "無記", "kind": "性向",
+                            "evidence": [{"source": "assistant", "span": self.SPAN}]}
+                r = store.imprint(win, proposal, injected_by_turn={0: {1}})
+                self.assertEqual(r.get("echo_match"), 1, r)
+                self.assertIn(note.format(1), r["reason"])
+                self.assertEqual(len(store.list_seeds()), 1)
+                self.assertEqual(store.get_by_ids([1])[0], before)
+
+    def test_unknown_kind_does_not_shadow_disposition_twin(self):
+        # 双子の影 (同 kind の圓成實 E が同じ縁を共有する依他起 H を隠す): 列挙の外の kind の E は 性向 の H を隠さない。
+        # 対照: E も 性向 なら H は E に隠される。
+        for e_kind, shadowed in ((UNKNOWN_KIND, False), ("性向", True)):
+            with self.subTest(e_kind=e_kind):
+                e = _wd_seed(1, ["配置", "場所"], kind=e_kind, content=self.SPAN, project=None)
+                h = _wd_seed(2, ["配置", "場所"], kind="性向", content=self.SPAN, project=None,
+                             sansho_class="依他起", strength=2)
+                shadows = alaya._twin_shadows([e, h])
+                self.assertEqual(shadows, {id(h): 1} if shadowed else {})
+
+    def test_empty_string_kind_is_an_unknown_kind(self):
+        # `""` は str なので列挙の外の字として読む (発芽しない)。欠けた kind・None・str でない kind は 性向 のまま
+        # (test_missing_kind_still_reads_as_disposition)。境は「str かどうか」。
+        self.assertEqual(alaya.seed_kind({"kind": ""}), "")
+        self.assertEqual(alaya.seed_kind({}), "性向")
+        self.assertEqual(alaya.seed_kind({"kind": None}), "性向")
+        self.assertEqual(alaya.seed_kind({"kind": 0}), "性向")
+        seed = _wd_seed(1, ["猫", "外"], kind="", content="猫は外に出す", project=None, sansho_class="依他起", strength=3)
+        store = self._store([seed])
+        verdicts = {v[0]["id"]: v for v in store._germination_verdicts("猫 外", project=None)}
+        self.assertFalse(verdicts[1][1])
+        self.assertEqual(verdicts[1][2], alaya.GERMINATION_REASON_UNKNOWN_KIND)
 
 
 if __name__ == "__main__":

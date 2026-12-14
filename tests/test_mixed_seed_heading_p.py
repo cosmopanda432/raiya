@@ -155,14 +155,17 @@ class TestPureRender(unittest.TestCase):
                                          "- 所在: /home/dev/a/b.py (強度1・逐語: どこ？・一部推定・往復 3)"))
 
     def test_mixed_without_kind_renders_as_disposition_P_form(self):
-        for bad in ("missing", "不正な種類"):
-            s = self.seed("性向", "依他起", [self.U, self.A], content="簡潔に")
-            if bad == "missing":
-                del s["kind"]
-            else:
-                s["kind"] = bad
-            self.assertEqual(self.lines(s), ("- 性向: 簡潔に(強度1・逐語: どこ？・一部推定・往復 3)",
-                                             "- 性向: 簡潔に (強度1・逐語: どこ？・一部推定・往復 3)"))
+        s = self.seed("性向", "依他起", [self.U, self.A], content="簡潔に")
+        del s["kind"]
+        self.assertEqual(self.lines(s), ("- 性向: 簡潔に(強度1・逐語: どこ？・一部推定・往復 3)",
+                                         "- 性向: 簡潔に (強度1・逐語: どこ？・一部推定・往復 3)"))
+
+    def test_mixed_with_unknown_kind_renders_under_its_name_in_G_form(self):
+        # 列挙の外の字はその字で出て、性向 の P の形にはならない (B2。字は alaya.seed_kind が返す)
+        s = self.seed("性向", "依他起", [self.U, self.A], content="簡潔に")
+        s["kind"] = "不正な種類"
+        self.assertEqual(self.lines(s), ("- 不正な種類: どこ？(強度1・要約: 簡潔に・一部推定・往復 3)",
+                                         "- 不正な種類: どこ？ (強度1・要約: 簡潔に・一部推定・往復 3)"))
 
     def test_mixed_without_assistant_evidence_has_no_partial_mark(self):
         s = self.seed("性向", "依他起", [self.U], content="簡潔に")

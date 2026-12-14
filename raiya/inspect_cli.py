@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from . import config, debuglog
 from .alaya import VALID_KINDS, seed_conditions, seed_kind
-# 頌行は注入文とバイト一致させる必要があるので manas の関数を使う (複製・公開化しない)。kind の表示は alaya.seed_kind 1 本
+# 頌行は注入文とバイト一致させる必要があるので manas の関数を使う (複製・公開化しない)。kind の表示は alaya.seed_kind 1 本 (列挙の外の字はその字で出す。端末へは _esc を通す)
 from .manas import _render_seed_line
 from .engine import ALL_PROJECTS, MemoryEngine, StateNeedsMigration, StateUnreadable, resolve_state_dir
 from .storage import state_status
@@ -370,7 +370,7 @@ def _cmd_explain(engine, args):
     resume_id = resume["id"] if resume is not None else None
 
     def _one_line(s):
-        return "#{} {} {}: {}".format(s["id"], seed_kind(s), _esc(s.get("sansho")), _esc(s.get("content", "")))
+        return "#{} {} {}: {}".format(s["id"], _esc(seed_kind(s)), _esc(s.get("sansho")), _esc(s.get("content", "")))
 
     lines = ["project: {}".format(_project_label(_explain_project(args.project))), "発芽:"]
     for g in result["germinated"]:

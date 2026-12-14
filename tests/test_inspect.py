@@ -341,19 +341,44 @@ class TestReadVerbsDoNotWrite(_StateCase):
         self.assertEqual(os.listdir(self.state), [])  # .lock も DB も作らない
 
 
-class TestUnknownKindIsDisposition(_StateCase):
-    """VALID_KINDS 外の kind は show / why / explain / audit のどこでも 性向 (alaya.seed_kind 1 つ)。"""
+class TestUnknownKindIsShownByItsName(_StateCase):
+    """VALID_KINDS 外の kind の種子は show / why / explain でその字で出て、audit の kind_counts にその字の鍵が立つ
+    (性向 の数に入らない)。欠けた・str でない kind は 性向 (E8)。"""
 
-    def test_unknown_kind_reads_as_seikou_everywhere(self):
+    def test_unknown_kind_is_shown_by_its_name_everywhere(self):
         seed = _seed(1, ["猫"], kind="不明", sansho="圓成實", strength=2, content="猫の話")
         _write_state(self.state, [seed])
         for argv in (["show", "--all"], ["why", "1"], ["explain", "猫"]):
             code, out, _ = self.run_cli(*argv)
             self.assertEqual(code, 0, argv)
-            self.assertIn("性向", out, argv)
-            self.assertNotIn("不明", out, argv)
-        self.assertEqual(self.engine().audit()["kind_counts"].get("性向"), 1)
-        self.assertNotIn("不明", self.engine().audit()["kind_counts"])
+            self.assertIn("不明", out, argv)
+            self.assertNotIn("性向", out, argv)
+        counts = self.engine().audit()["kind_counts"]
+        self.assertEqual(counts.get("不明"), 1)
+        self.assertEqual(counts.get("性向"), 0)
+
+
+class TestUnknownKindIsEscaped(_StateCase):
+    """列挙の外の kind の字は DB の任意の字なので、端末へ出す前に _esc を通る (記録の中身で端末を操作させない)。"""
+
+    BAD = "x\x1b[31mRED\nfake"
+
+    def test_explain_escapes_unknown_kind(self):
+        _write_state(self.state, [_seed(1, ["猫"], kind=self.BAD, sansho="圓成實", strength=2, content="猫の話")])
+        code, out, _ = self.run_cli("explain", "猫")
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("x\\x1b[31mRED\\x0afake", out)
+        for line in out.splitlines():
+            self.assertFalse(line.startswith("fake"), line)
+
+    def test_show_and_why_escape_unknown_kind(self):
+        _write_state(self.state, [_seed(1, ["猫"], kind=self.BAD, sansho="圓成實", strength=2, content="猫の話")])
+        for argv in (["show", "--all"], ["why", "1"]):
+            code, out, _ = self.run_cli(*argv)
+            self.assertEqual(code, 0, argv)
+            self.assertNotIn("\x1b", out, argv)
+            self.assertIn("x\\x1b[31mRED\\x0afake", out, argv)
 
 
 class TestWhy(_StateCase):

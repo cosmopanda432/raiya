@@ -108,8 +108,9 @@ def _has_assistant_evidence(seed):
 
 
 def _kind_label(seed):
-    """kind のラベル (改修5 §7.2)。欄の無い旧形式は 性向 と表示する。"""
-    return seed_kind(seed)  # VALID_KINDS 外・欠落は 性向 (全経路で alaya.seed_kind 1 つ)
+    """kind のラベル (改修5 §7.2)。欠けた kind・str でない kind は 性向、列挙の外の字はその字 (ふつうの形で出る)。
+    見出しの関数は kind の字の制御文字をそのまま通すので、端末へ出す側が呼ぶ側で escape する (inspect は `_esc`)。"""
+    return seed_kind(seed)  # 欠落・非 str は 性向、列挙の外の str はその字 (全経路で alaya.seed_kind 1 つ。B2)
 
 
 def _g_branch_applies(seed):
