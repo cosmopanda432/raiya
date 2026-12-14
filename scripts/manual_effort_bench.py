@@ -72,7 +72,7 @@ from raiya.engine import (  # noqa: E402
     _quotes_gate_cut,
     _truncate_for_prompt,
 )
-from raiya.alaya import VALID_ACTIONS, VALID_KINDS, VALID_POLARITIES  # noqa: E402
+from raiya.alaya import GUIDED_KINDS, VALID_ACTIONS, VALID_POLARITIES  # noqa: E402
 from raiya.hooks.core import CONSOLIDATE_EVERY  # noqa: E402
 from raiya.ledger import gate_text  # noqa: E402
 from raiya.storage import DB_NAME  # noqa: E402
@@ -264,7 +264,7 @@ def count_off_enum(raw):
     for item in items:
         if not isinstance(item, dict):
             continue
-        for key, allowed in (("kind", VALID_KINDS), ("action", VALID_ACTIONS), ("polarity", VALID_POLARITIES)):
+        for key, allowed in (("kind", GUIDED_KINDS), ("action", VALID_ACTIONS), ("polarity", VALID_POLARITIES)):
             if key in item and outside(item[key], allowed):
                 count += 1
         evidence = item.get("evidence")
@@ -290,7 +290,7 @@ def analyse(raw, turns):
         raw_kind = p.get("kind")
         # 受領書の鍵に LLM の出力の文字列をそのまま入れない: 列挙の外は "other" にまとめる (数は off_enum が数える)。
         kind = ("?" if not isinstance(raw_kind, str)
-                else raw_kind if raw_kind in VALID_KINDS else "other")
+                else raw_kind if raw_kind in GUIDED_KINDS else "other")
         kinds[kind] += 1
         # 今のパーサ (_parse_consolidation) は content を str() にするので、この検査には届かない。パーサが変わったときの備え。
         if isinstance(p.get("content"), str) and PROGRESS_RE.search(p["content"]):

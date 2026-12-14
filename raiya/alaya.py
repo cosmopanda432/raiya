@@ -85,10 +85,94 @@ QUARANTINE_MAX = 10         # quarantine(遍計所執の観測用倉庫)の保�
                              # (evict しても id は巻き戻らない=audit 用の別カウンタは不要)。
 VALID_POLARITIES = ("善", "不善", "無記")
 # --- 改修5 (プロジェクト記憶): kind・形の検査・索引の上限 ---
-# 記憶の単位 (spec §3.2)。順序は索引の並び順にもなる (kind → クラス → 強度降順)。
-# 可熏性: 新しい kind はこの列挙への 1 行で足せる。
-VALID_KINDS = ("決定", "回避策", "所在", "再開点", "性向")
 DEFAULT_KIND = "性向"            # kind 欄の無い提案 (MCP memory_imprint / CLI propose) の扱い
+DISPOSITION_GERMINATION_CONDITIONS = 2   # 性向の発芽に要る縁の一致語数 (§6.2。弱い種子は条件を厳しく)
+
+
+class KindSpec(typing.NamedTuple):
+    """種子の種類 (kind) 1 つ分の性質。欄に既定値は置かない (書き忘れは import で TypeError)。
+    spec 2026-12-14-seed-kind-registry-design §5.1。"""
+    name: str                                    # kind の名 (種子・提案の "kind" の値)
+    guide: typing.Optional[str]                  # 人の窓の指示文 (engine.KIND_GUIDE) の 1 項の本文。None = LLM に出さない
+    index_limit: int                             # 注入索引の上限 (INDEX_KIND_LIMITS)
+    index_classes: typing.Tuple[str, ...]        # 注入索引に載せるクラス (INJECTION_INDEX_CLASSES_BY_KIND)
+    germination_conditions: int                  # 発芽に要る縁の一致語数 (_needed_conditions)
+    user_form: bool                              # user の span が形を担えば閾値を 1 に下げ、越境 E を許す
+    user_span_form: bool                         # 圓成實 の形を form_in_user_spans_for_kind で見る (L)・EC2' の対象
+    settled_match: bool                          # SC' の対象
+    echo_new_guard: bool                         # R'-new の対象
+    similarity_merge: bool                       # target の無い提案を類似で既存の種子へ併合するか
+    form_rule: typing.Optional[typing.Callable]  # 種類だけの門の関数 (grounded_spans, window) -> Optional[str]。None = 無し
+
+
+# 記憶の単位 (spec §3.2)。並びは索引の並び順にもなる (kind → クラス → 強度降順)。
+# 可熏性: 新しい kind はこの表への 1 行で足せる (種類は宣言でだけ足す。実行のときに作らせない)。
+KINDS = (
+    KindSpec(
+        name="決定",
+        guide=(
+            "採用したもの (片側だけの決定も 決定)。content には採用側を書き、却下側はユーザーが述べたときだけ"
+            "添える (例:「A を採用」「A を採用 (B は却下: 理由)」)。ユーザーが言っていない却下側を作文しない。"
+            "却下側を述べた発話があれば evidence の span に逐語で含める。"
+            "ユーザーが短い承認 (「GO」「推奨でGO」など) でアシスタントの推奨を採ったときは、推奨を述べたアシスタントの発言と承認のユーザー発言を、"
+            "別々の span として evidence に逐語で含める。"
+            "このとき conditions(縁) には、採った案の名か値 (推奨の発言に逐語で現れる語) を 1 つ以上入れ、content には何についての決定か (題) も書く。"
+            "ユーザーが既存の 決定 の値を替えると言ったときは、conditions(縁) に新しい値 (ユーザー発言に逐語で現れる語) を入れ、"
+            "題の語も 1 つ以上残し、content には題と新しい値を書く。"
+        ),
+        index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
+        user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
+        similarity_merge=True, form_rule=None,
+    ),
+    KindSpec(
+        name="回避策",
+        guide=(
+            "ハマった症状 → 原因 → 回避 (原因を必ず書く)。ユーザーが訂正した発話と、"
+            "それより前の対象の行為を述べた発話を、別々の span として evidence に逐語で含める"
+            "(無ければ 性向 として扱われる)。ユーザー自身が原因と回避を述べた発話は、その 1 本を span に含めてよい。"
+        ),
+        index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
+        user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
+        similarity_merge=True, form_rule=None,
+    ),
+    KindSpec(
+        name="所在", guide="何がどこにあるか (リポジトリの外にある・探しにくいもの)。",
+        index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
+        user_form=False, user_span_form=True, settled_match=False, echo_new_guard=False,
+        similarity_merge=True, form_rule=None,
+    ),
+    KindSpec(
+        name="再開点", guide="中断時点と次の一手。",
+        index_limit=0, index_classes=("圓成實", "依他起"), germination_conditions=1,
+        user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
+        similarity_merge=True, form_rule=None,
+    ),
+    KindSpec(
+        name="性向", guide="持続する好み・方針。",
+        index_limit=0, index_classes=INJECTION_INDEX_CLASSES,
+        germination_conditions=DISPOSITION_GERMINATION_CONDITIONS,
+        user_form=False, user_span_form=True, settled_match=True, echo_new_guard=False,
+        similarity_merge=True, form_rule=None,
+    ),
+)
+
+
+def kind_spec(name):
+    """`KINDS` を前から探す。無ければ None (name が str でなくても None)。呼ぶたびに `KINDS` を読む。"""
+    for spec in KINDS:
+        if spec.name == name:
+            return spec
+    return None
+
+
+# 表から導く眺め (名前は今までどおり)。所属の集合は tuple (list など hash できない値でも `in` が False を返す)。
+VALID_KINDS = tuple(k.name for k in KINDS)
+GUIDED_KINDS = tuple(k.name for k in KINDS if k.guide is not None)   # 人の窓の指示文・スキーマの enum に出す kind
+USER_FORM_KINDS = tuple(k.name for k in KINDS if k.user_form)
+USER_SPAN_FORM_KINDS = tuple(k.name for k in KINDS if k.user_span_form)
+SETTLED_MATCH_KINDS = tuple(k.name for k in KINDS if k.settled_match)
+ECHO_NEW_GUARD_KINDS = tuple(k.name for k in KINDS if k.echo_new_guard)
+SIMILARITY_MERGE_KINDS = tuple(k.name for k in KINDS if k.similarity_merge)
 # 形の検査 (spec §4.3): 価値の判定も LLM に任せず、決定論の文字列検査で切る。
 # 決定 の形 (却下側の印 or 断定の形) の検査は `_resolve_kind`。却下側の印は「必須」ではなく (i) の一方
 # (旧「両側必須」§11.6 は 2026-10-30-decision-without-rejection §7 U で改訂)。全言語の和集合 (marker-table spec)
@@ -108,17 +192,11 @@ APPROVAL_TURN_MAX_CHARS = 25   # 短い承認の往復の字数の上限 (工学
 CONJECTURE_IN_SENTENCE_MARKERS = markers.union("conjecture_in_sentence")   # 推量の印の文中一致の対の役 (R3b・描画のみ)
 # 注入索引の kind 別上限 (spec §6.3)。合計 30 = INDEX_MAX。再開点は索引に入れずセッション先頭で
 # 1 件だけ出す (`resume_point`)。性向は既定で注入しない (§7・§11.2)。
-INDEX_KIND_LIMITS = {"決定": 10, "回避策": 10, "所在": 10, "再開点": 0, "性向": 0}
+INDEX_KIND_LIMITS = {k.name: k.index_limit for k in KINDS}
 # 注入索引に載せるクラス (kind 別・§12.5): 決定系はアシスタントが文にすることが多く依他起に
 # なるので載せる (「(推定)」は user の span を持たない種子だけ)。性向は従来どおり圓成實のみ (改修4 で塞いだ自己強化ループは
 # 性向で起きた)。
-INJECTION_INDEX_CLASSES_BY_KIND = {
-    "決定": ("圓成實", "依他起"),
-    "回避策": ("圓成實", "依他起"),
-    "所在": ("圓成實", "依他起"),
-    "再開点": ("圓成實", "依他起"),
-    "性向": INJECTION_INDEX_CLASSES,
-}
+INJECTION_INDEX_CLASSES_BY_KIND = {k.name: k.index_classes for k in KINDS}
 # 落選理由 (観測 `raiya-inspect explain` 用・inspect spec §1.4)。判定は `_germination_verdicts` /
 # `_index_verdicts` の 1 か所だけで行い、ここはその理由の表示文字列。
 GERMINATION_REASON_SUPERSEDED = "superseded"
@@ -144,7 +222,6 @@ INDEX_REASON_FIRED = "発芽した (① に出る)"
 INDEX_REASON_GLOBAL_GROUP = "全域の群「{}」は件数だけ (④)"
 INDEX_REASON_GROUP_FIRED = "群「{}」は発芽した #{} の ② に出る"
 INDEX_REASON_GROUP_MEMBER = "群「{}」の成員 (代表 #{})"
-DISPOSITION_GERMINATION_CONDITIONS = 2   # 性向の発芽に要る縁の一致語数 (§6.2。弱い種子は条件を厳しく)
 HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS = 2  # 横断 supersede に要る縁の共有語数 (§11.4 / §12.1)
 # 併合・明示 reinforce に要る縁の共有語数の上限 (#104 再試験 x9_3s の裁定 2026-10-30)。実際の要求数は
 # min(これ, 小さい側の縁の数)。双子照合 (#78) / 横断 supersede と同じ 2 語基準。ストップワード表は持たない。
@@ -296,7 +373,7 @@ def form_in_user_spans_for_kind(kind, user_spans, conditions):
     (`PREFERENCE_SUFFIXES`、および 回避策 の入口と認めた訂正の印 `USER_CORRECTION_MARKERS` = 回避策 から落ちた 性向 でも user が形を担う) か縁の 1 語以上 (`sansho._n` で正規化、casefold で大文字小文字は無視)。他の kind は真 (対象外)。"""
     user_spans = user_spans if isinstance(user_spans, (list, tuple)) else []
     conditions = conditions if isinstance(conditions, (list, tuple)) else []
-    if kind not in ("所在", "性向"):
+    if kind not in USER_SPAN_FORM_KINDS:
         return True
     spans = [sansho._n(x) for x in user_spans if isinstance(x, str) and x]
     if kind == "所在" and any(extract_local_paths(t) or URL_RE.search(t) for t in spans):
@@ -1905,7 +1982,7 @@ def _resolve_kind(proposal, grounded_spans=(), conditions=(), window=None, allow
     raw = proposal.get("kind") if isinstance(proposal, dict) else None
     if raw is None:
         return DEFAULT_KIND, None
-    if raw not in VALID_KINDS:
+    if kind_spec(raw) is None:
         return None, "kind {!r} は VALID_KINDS に無いため却下".format(raw)
     content = proposal.get("content") or ""
     pair_note = None
@@ -1919,6 +1996,11 @@ def _resolve_kind(proposal, grounded_spans=(), conditions=(), window=None, allow
         form_note = _workaround_form_note(grounded_spans, window)
         if form_note:
             return DEFAULT_KIND, form_note
+    spec = kind_spec(raw)
+    if spec.form_rule is not None:
+        rule_note = spec.form_rule(grounded_spans, window)
+        if isinstance(rule_note, str):
+            return DEFAULT_KIND, rule_note
     if raw != DEFAULT_KIND and _has_preference_suffix(content):
         return DEFAULT_KIND, "{} の文末が好みの形のため 性向 として受理".format(raw)
     if raw == DEFAULT_KIND and allow_promotion:
@@ -2220,7 +2302,8 @@ def _matched_conditions(seed, texts_n, memo=None):
 
 def _needed_conditions(kind):
     """発芽に要る縁の一致語数 (性向 2 語・それ以外 1 語)。"""
-    return DISPOSITION_GERMINATION_CONDITIONS if kind == DEFAULT_KIND else 1
+    spec = kind_spec(kind)
+    return 1 if spec is None else spec.germination_conditions
 
 
 def germination_sort_key(seed, matched):
@@ -2363,7 +2446,7 @@ class AlayaStore:
         # 見るのは現行の世代 (最後の値の交代の後) の evidences だけ (spec 2026-11-28-threshold-generation-design)。
         if (
             seed.get("sansho") == "依他起"
-            and seed_kind(seed) in ("決定", "回避策")
+            and seed_kind(seed) in USER_FORM_KINDS
             and form_in_user_evidence(seed_kind(seed), current_generation_evidences(seed))
         ):
             return GERMINATION_THRESHOLD_BY_CLASS["圓成實"]
@@ -3087,7 +3170,7 @@ class AlayaStore:
         # L (spec 2026-10-30-question-as-evidence §7): 圓成實 の 所在・性向 は形を担う user の span が無ければ
         # 記録のみ。入力はゲート判定の span と縁だけ (提案の自称は読まない)。人の置き換えは除外。
         # L' (spec §9): 4 つの形の判定は疑の文を除いた残り (U/RP2b/KP/EC6 と同じ `_span_remainders_fn(window)`) に対して行う。
-        if sansho_class == "圓成實" and kind in ("所在", "性向") and replacement_for is None:
+        if sansho_class == "圓成實" and kind in USER_SPAN_FORM_KINDS and replacement_for is None:
             l_remainders_of = _span_remainders_fn(window)
             user_spans = [
                 piece
@@ -3172,7 +3255,7 @@ class AlayaStore:
             return (
                 sansho_class == "依他起"
                 and seed.get("sansho") == "圓成實"
-                and kind in ("決定", "回避策")
+                and kind in USER_FORM_KINDS
                 and form_in_user_evidence(kind, evidence_entries)
             )
 
@@ -3460,7 +3543,7 @@ class AlayaStore:
             if score < MERGE_SIMILARITY_THRESHOLD:
                 continue
             guard = is_withdrawn(seed) or shadows.get(id(seed)) is not None
-            if not guard and (not _shares_condition(seed, grounded) or _vd_of(seed)):
+            if not guard and (kind not in SIMILARITY_MERGE_KINDS or not _shares_condition(seed, grounded) or _vd_of(seed)):
                 continue
             if score > best_score:
                 best_score = score
@@ -3496,7 +3579,7 @@ class AlayaStore:
         # 同 kind・同 project の生きた 圓成實 E と content が同一 (`sansho._n` + strip + casefold で等しい・空は当たりにしない) ∧ 縁を必要語数共有
         # (`_shares_condition`) なら植えず記録のみ (`settled_match` = E の id)。複数なら id 最小。門 SP1'' が new に倒した target は E にしない。
         # 順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。target_id・提案の自称は読まない。類似度は使わない (値を 1 字替えた提案を止めないため、§7.1)。
-        if sansho_class == "依他起" and replacement_for is None and kind in ("決定", "回避策", "性向"):
+        if sansho_class == "依他起" and replacement_for is None and kind in SETTLED_MATCH_KINDS:
             sc_norm = sansho._n(content).strip().casefold() if isinstance(content, str) else ""
             sc_best = None
             if sc_norm:
@@ -3527,7 +3610,7 @@ class AlayaStore:
         if (
             injected_by_turn is not None
             and replacement_for is None
-            and (kind in ("所在", "性向") or (kind == "決定" and approval_pair_only))
+            and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and approval_pair_only))
         ):
             # (i) は疑の文を除いた残りで判定する (EC6, spec §9): 圓成實 の span ごとに窓の user の本文で切った残りを文ごとに渡す
             # (文ごと = `sansho._n` が CJK 隣接の空白を消すので、連結すると縁が文境を跨いで一致しうる)。
@@ -3579,7 +3662,7 @@ class AlayaStore:
         if (
             injected_by_turn is not None
             and replacement_for is None
-            and kind in ("決定", "回避策")
+            and kind in ECHO_NEW_GUARD_KINDS
             and not approval_pair_only
             and proposal_has_user_span
             and isinstance(content, str)

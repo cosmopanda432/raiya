@@ -18,6 +18,8 @@ import time
 
 from . import config, sansho, storage
 from .alaya import (
+    GUIDED_KINDS,
+    KINDS,
     VALID_ACTIONS,
     VALID_KINDS,
     VALID_POLARITIES,
@@ -1277,23 +1279,10 @@ def _log_check(log_path, ledger_last_id):
 
 
 # 記録の種類 (kind) の説明。propose (CLI の一往復) と consolidate (hooks の台帳窓) の両プロンプトで共有する
-# (改修5 §3.3): どちらの経路でも LLM は同じ 5 kind で提案し、形の検査 (alaya._resolve_kind) が同じに効く。
+# (改修5 §3.3): どちらの経路でも LLM は同じ kind の並びで提案し、形の検査 (alaya._resolve_kind) が同じに効く。
 KIND_GUIDE = (
-    "記録の種類 (kind) は次の 5 つです:\n"
-    "- 決定: 採用したもの (片側だけの決定も 決定)。content には採用側を書き、却下側はユーザーが述べたときだけ"
-    "添える (例:「A を採用」「A を採用 (B は却下: 理由)」)。ユーザーが言っていない却下側を作文しない。"
-    "却下側を述べた発話があれば evidence の span に逐語で含める。"
-    "ユーザーが短い承認 (「GO」「推奨でGO」など) でアシスタントの推奨を採ったときは、推奨を述べたアシスタントの発言と承認のユーザー発言を、"
-    "別々の span として evidence に逐語で含める。"
-    "このとき conditions(縁) には、採った案の名か値 (推奨の発言に逐語で現れる語) を 1 つ以上入れ、content には何についての決定か (題) も書く。"
-    "ユーザーが既存の 決定 の値を替えると言ったときは、conditions(縁) に新しい値 (ユーザー発言に逐語で現れる語) を入れ、"
-    "題の語も 1 つ以上残し、content には題と新しい値を書く。\n"
-    "- 回避策: ハマった症状 → 原因 → 回避 (原因を必ず書く)。ユーザーが訂正した発話と、"
-    "それより前の対象の行為を述べた発話を、別々の span として evidence に逐語で含める"
-    "(無ければ 性向 として扱われる)。ユーザー自身が原因と回避を述べた発話は、その 1 本を span に含めてよい。\n"
-    "- 所在: 何がどこにあるか (リポジトリの外にある・探しにくいもの)。\n"
-    "- 再開点: 中断時点と次の一手。\n"
-    "- 性向: 持続する好み・方針。\n"
+    "記録の種類 (kind) は次の {} つです:\n".format(len(GUIDED_KINDS))
+    + "".join("- {}: {}\n".format(k.name, k.guide) for k in KINDS if k.guide is not None)
 )
 # 抽出しないもの (再取得できる事実) の範囲の説明。propose と consolidate の両プロンプトで共有する
 # (改修5 §3.1): どちらの経路でも LLM は「コーディングの続きで忘れて困るもの」だけを記録対象にする。
@@ -1305,7 +1294,7 @@ SCOPE_GUIDE = (
     "再開点 には、中断時点としての作業の進みを今までどおり書く。"
     "一回限りの出来事でも、決定・原因・所在のように再取得できないものは抽出してください。\n"
 )
-KIND_JSON_FIELD = '"kind": "決定 または 回避策 または 所在 または 再開点 または 性向", '
+KIND_JSON_FIELD = '"kind": "' + " または ".join(GUIDED_KINDS) + '", '
 # 統合の提案の evidence の source として許す値 (structured outputs のスキーマの enum。alaya は字面で比べる)。
 EVIDENCE_SOURCES = ("user", "assistant")
 
@@ -1325,7 +1314,7 @@ def _consolidation_schema():
                 "items": {
                     "type": "object",
                     "properties": {
-                        "kind": {"type": "string", "enum": list(VALID_KINDS)},
+                        "kind": {"type": "string", "enum": list(GUIDED_KINDS)},
                         "action": {"type": "string", "enum": list(VALID_ACTIONS)},
                         "target_id": {"type": ["integer", "null"]},
                         "content": {"type": "string"},

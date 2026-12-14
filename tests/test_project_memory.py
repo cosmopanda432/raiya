@@ -18,6 +18,7 @@ from raiya import alaya, sansho  # noqa: E402
 from raiya.alaya import (  # noqa: E402
     DECISION_REJECT_MARKERS,
     DEFAULT_KIND,
+    GUIDED_KINDS,
     INDEX_KIND_LIMITS,
     INDEX_MAX,
     VALID_KINDS,
@@ -1660,7 +1661,7 @@ class TestConsolidationPromptParseAuditAndImprintProject(unittest.TestCase):
         window = [_turn("raiya で決めた", "はい", RAIYA, 7), _turn("古事記の話", "ええ", None, 8)]
         index = [{"id": 3, "kind": "決定", "sansho": "圓成實", "content": "A を採用 (B は却下)", "conditions": ["A"]}]
         prompt = engine._build_consolidate_prompt(window, {"related": index, "related_total": len(index), "groups": [], "groups_total": 0})
-        for kind in VALID_KINDS:
+        for kind in GUIDED_KINDS:
             self.assertIn(kind, prompt)
         self.assertIn('"kind"', prompt)
         self.assertNotIn("採用側と却下側の**両方**", prompt)   # #116: 片側の決定で却下側を作文させない

@@ -3239,7 +3239,8 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
         # `__all__` (公開名の並び。import 時に読まれるだけ)。
         "__init__.py": ["__all__"],
         # 発芽の閾値・索引の上限・注入の許可クラス・全角の疑問符の翻字表 (`str.translate` の引数)。定数の表で、読む (`[...]`・`.get`・`dict(...)`) だけ。
-        "alaya.py": ["GERMINATION_THRESHOLD_BY_CLASS", "INDEX_KIND_LIMITS", "INJECTION_INDEX_CLASSES_BY_KIND", "_FULLWIDTH_TABLE"],
+        # `KINDS` は種類の表 (KindSpec の組。INDEX_KIND_LIMITS・INJECTION_INDEX_CLASSES_BY_KIND はここから導く)。並びは定義の順 (この表は順に敏感)。
+        "alaya.py": ["GERMINATION_THRESHOLD_BY_CLASS", "KINDS", "INDEX_KIND_LIMITS", "INJECTION_INDEX_CLASSES_BY_KIND", "_FULLWIDTH_TABLE"],
         # `claude -p` の隔離の引数 (`cmd += [...] + LIST` で新しい list に連結するだけ)。
         "backend.py": ["CLAUDE_CLI_PROPOSE_ISOLATION"],
         # 設定のメモ (上の modwrite の 3 件が書く唯一の入れ物)。
@@ -4240,7 +4241,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
     #   メタクラスの `__init_subclass__`・`setattr` は見ない (メソッドの中での `cls.<名前> = …`・`<クラス名>.<名前> = …`・`type(self).<名前> = …`・`self.__class__.<名前> = …` は TestClassAttributeWritesAreFixed が数える)。クラス本体の中の式の文 (`register(...)` など) は
     #   名前 `<文>` の行として数える。
     EXPECTED_CLASSES = [
-        ("alaya.py", "AlayaStore"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_RunIndex"),
+        ("alaya.py", "AlayaStore"), ("alaya.py", "KindSpec"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_RunIndex"),
         ("backend.py", "BackendError"), ("backend.py", "Settings"),
         ("cli.py", "Agent"),
         ("config.py", "Config"), ("config.py", "Issue"),
@@ -4265,6 +4266,12 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
             ("_RunIndex", "lengths", ": tuple"), ("_RunIndex", "plain", ": frozenset"), ("_RunIndex", "plain_lengths", ": dict"),
             ("_RunIndex", "runs", ": frozenset"), ("_RunIndex", "sep", ": frozenset"), ("_RunIndex", "sep_lengths", ": dict"),
             ("_RunIndex", "wide", ": frozenset"), ("_RunIndex", "wide_lengths", ": dict"),
+            # KindSpec: NamedTuple の欄 (注釈だけ。種類 1 つぶんの性質で、表 `KINDS` の行になる。種類を足しても行は増えない)。
+            ("KindSpec", "echo_new_guard", ": bool"), ("KindSpec", "form_rule", ": typing.Optional[typing.Callable]"),
+            ("KindSpec", "germination_conditions", ": int"), ("KindSpec", "guide", ": typing.Optional[str]"),
+            ("KindSpec", "index_classes", ": typing.Tuple[str, ...]"), ("KindSpec", "index_limit", ": int"),
+            ("KindSpec", "name", ": str"), ("KindSpec", "settled_match", ": bool"), ("KindSpec", "similarity_merge", ": bool"),
+            ("KindSpec", "user_form", ": bool"), ("KindSpec", "user_span_form", ": bool"),
         ],
         # Settings: NamedTuple の欄 (注釈だけ)。呼び出し 1 回ぶんの設定で、`_settings` が毎回作る。
         "backend.py": [
