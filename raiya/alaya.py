@@ -1201,6 +1201,19 @@ def _approval_row(text, conds):
     return not _has_marker(rest, APPROVAL_MARKERS)   # g4: 承認の文の外で承認の語に再び触れる (「no go」「go back」) は倒す
 
 
+def _assistant_parts(turn):
+    """往復の assistant の本文を `(prior, own)` に分ける (Issue #23 T3・spec 2026-12-15-ledger-gap-design §4.3)。
+    `prior` = 台帳の欄 `prior_assistant_text` (空でない str。無ければ "")。`own` = `assistant_text` が `prior` で始まるならその後ろ
+    (ゲートの窓の写しは欄を GATE_CUT を挟んで前に継ぐ)、そうでなければ `assistant_text` の全体。純関数。"""
+    assistant = getattr(turn, "assistant_text", "") or ""
+    prior = getattr(turn, "prior_assistant_text", None)
+    if not isinstance(prior, str) or not prior.strip():
+        return "", assistant
+    if assistant.startswith(prior):
+        return prior, assistant[len(prior):]
+    return prior, assistant
+
+
 def _approval_pair(spans, conditions, window, session_by_turn=None):
     """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
     ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が縁を (疑の文を除いた残りに) 含み、それに続く同じ座の最初の往復
@@ -1241,14 +1254,20 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
         raw = _span_text(sp) or ""
         if not any(c in _non_question_remainder(raw).casefold() for c in conds):
             continue
+        prior_i, own_i = _assistant_parts(turns[i])
+        norm = sansho._n(raw)
+        in_prior = bool(prior_i) and norm in sansho._n(prior_i)
+        in_own = not prior_i or norm in sansho._n(own_i)
         candidates = []
         later = next((j for j in range(i + 1, size) if seats[j] == seats[i]), None)
-        if later is not None:
+        if later is not None and in_own and not _assistant_parts(turns[later])[0]:
             candidates.append(later)
+        if in_prior:
+            candidates.append(i)
         earlier = next((p for p in range(i - 1, -1, -1) if seats[p] == seats[i]), None)
-        if earlier is not None:
-            prev_assistant = sansho._n(getattr(turns[earlier], "assistant_text", "") or "").casefold()
-            if any(c in prev_assistant for c in conds):
+        if in_own and (prior_i or earlier is not None):
+            before = prior_i or _assistant_parts(turns[earlier])[1]
+            if any(c in sansho._n(before).casefold() for c in conds):
                 candidates.append(i)
         for j in candidates:
             if project_of(i) != project_of(j) or not user_row_is_approval(j):

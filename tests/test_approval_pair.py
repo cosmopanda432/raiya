@@ -18,8 +18,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from raiya import alaya, markers, sansho  # noqa: E402
 from raiya.alaya import APPROVAL_PAIR_NOTE  # noqa: E402
 from raiya import manas  # noqa: E402
+from raiya import engine  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
-from raiya.ledger import LedgerTurn  # noqa: E402
+from raiya.ledger import GATE_CUT, LedgerTurn, gate_text  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 from tests.test_index_reach import _naive, _rand_text  # noqa: E402
 
@@ -639,6 +640,229 @@ class TestApprovalSentenceUnit(_Base):
         r = self._imprint(text)
         self.assertEqual(r["kind"], "決定")
         self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+
+class TestPriorAssistantPair(_Base):
+    """Issue #23 T3 (spec 2026-12-15-ledger-gap-design §4.3・§10 T3): 台帳の欄 `prior_assistant_text` を読む承認の対。
+    窓は `LedgerTurn` を `engine._gate_window` に通した写し (欄は assistant の側に GATE_CUT を挟んで継がれる)。候補の順は 2a → c0 → 2b。
+    LLM は呼ばない。"""
+
+    OTHER = "別件で、ドキュメントのREADMEの章立てを見直してください。"
+    REWORDED = "案3 の SQLite で実装しました"
+
+    def _row(self, user, assistant="了解です", prior=None, ledger_id=1):
+        return LedgerTurn(user_text=user, assistant_text=assistant, id=ledger_id, project=PROJ, prior_assistant_text=prior)
+
+    def _gate(self, rows):
+        return engine._gate_window(rows)
+
+    def _spans(self, rows, evidence, conds=COND):
+        gate = self._gate(rows)
+        d = sansho.evaluate_proposal(_proposal(evidence, conds=conds), gate)
+        return d, gate
+
+    def _pair(self, rows, evidence, conds=COND):
+        d, gate = self._spans(rows, evidence, conds)
+        return alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, None)
+
+    def _imprint(self, rows, evidence, **kw):
+        return self.store.imprint(self._gate(rows), _proposal(evidence), **kw)
+
+    def test_span_in_prior_pairs_with_same_row(self):
+        rows = [self._row("推奨でGO", "了解です", prior=RECOMMEND)]
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        self.assertEqual(self._pair(rows, evidence), (1, 0))
+        r = self._imprint(rows, evidence)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+        self.assertEqual(r["seed"]["sansho"], "依他起")
+        self.assertEqual(r["seed"]["strength"], 1)
+        # 欄を外した同じ窓では、推奨の span がどこにも接地しない
+        bare = [self._row("推奨でGO", "了解です", prior=None)]
+        self.assertNotEqual(self._imprint(bare, evidence)["decision"], "依他起")
+
+    def test_origin_shape(self):
+        # 発端 (seq 1614・1615 の形): 欄に推奨、利用者は承認の文 + 別の指示の文、assistant は縁を含む言い直し
+        prior = "推奨は案3 の SQLite です。"
+        rows = [self._row("推奨どおり。" + self.OTHER, self.REWORDED, prior=prior)]
+        evidence = [("assistant", self.REWORDED), ("user", "推奨どおり")]
+        self.assertEqual(self._pair(rows, evidence), (1, 0))
+        bare = [self._row("推奨どおり。" + self.OTHER, self.REWORDED, prior=None)]
+        self.assertIsNone(self._pair(bare, evidence))
+
+    def test_restatement_does_not_fall_back_when_prior_lacks_condition(self):
+        evidence = [("assistant", self.REWORDED), ("user", "GO")]
+        rows = [self._row("どうしますか", RECOMMEND, ledger_id=1), self._row("GO", self.REWORDED, prior="別の報告です", ledger_id=2)]
+        self.assertIsNone(self._pair(rows, evidence))
+        rows[1] = self._row("GO", self.REWORDED, prior=None, ledger_id=2)
+        self.assertEqual(self._pair(rows, evidence), (1, 1))
+
+    def test_next_row_with_prior_blocks_2a(self):
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [self._row("どうしますか", RECOMMEND, ledger_id=1), self._row("GO", "了解です", prior="別の報告です", ledger_id=2)]
+        self.assertIsNone(self._pair(rows, evidence))
+        rows[1] = self._row("GO", "了解です", prior=None, ledger_id=2)
+        self.assertEqual(self._pair(rows, evidence), (1, 1))
+
+    def test_next_row_without_prior_still_pairs_2a_when_span_is_in_own(self):
+        # 推奨の行 i に欄 (縁なし) が在っても、span が i の自分の言に在り、次の行 j に欄が無ければ今の 2a で立つ
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [self._row("どうしますか", RECOMMEND, prior="別の報告です", ledger_id=1), self._row("GO", "了解です", ledger_id=2)]
+        self.assertEqual(self._pair(rows, evidence), (1, 1))
+
+    def test_prior_span_does_not_pair_with_later_row(self):
+        # 欄の span は同じ行の承認 (c0) だけで立つ。次の行の承認 (2a) は、span が i の自分の言に在るときだけ
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [self._row("どうしますか", "了解です", prior=RECOMMEND, ledger_id=1), self._row("GO", "了解です", ledger_id=2)]
+        self.assertIsNone(self._pair(rows, evidence))
+
+    def test_previous_row_own_text_only(self):
+        # 2b のすぐ前の言は前の行の自分の言 (own) だけで、その行の欄へは遡らない
+        evidence = [("assistant", self.REWORDED), ("user", "GO")]
+        rows = [self._row("どうしますか", "別件です", prior=RECOMMEND, ledger_id=1), self._row("GO", self.REWORDED, ledger_id=2)]
+        self.assertIsNone(self._pair(rows, evidence))
+        rows[0] = self._row("どうしますか", RECOMMEND, ledger_id=1)
+        self.assertEqual(self._pair(rows, evidence), (1, 1))
+
+    def test_question_form_recommendation_in_prior(self):
+        prior = "案3 で SQLite を使う方式でよいですか？"
+        evidence = [("assistant", prior), ("user", "推奨でGO")]
+        self.assertIsNone(self._pair([self._row("推奨でGO", prior=prior)], evidence))
+        statement = "案3 で SQLite を使う方式を推奨します。"
+        self.assertEqual(self._pair([self._row("推奨でGO", prior=statement)], [("assistant", statement), ("user", "推奨でGO")]), (1, 0))
+
+    def test_order_2a_before_c0(self):
+        # 欄と自分の言が同じ推奨を含み、次の行も承認: 今の 2a (次の行) を先に取る。c0 (同じ行) が先なら 0 になる
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [self._row("GO", RECOMMEND, prior=RECOMMEND, ledger_id=1), self._row("GO", "了解です", ledger_id=2)]
+        self.assertEqual(self._pair(rows, evidence), (1, 1))
+
+    def test_windows_without_prior_unchanged(self):
+        # S3: 欄の無い往復の窓 (欄 None・空・空白だけ・plain の写し) は、今の式と同じ戻りを返す
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        for prior in (None, "", "  "):
+            with self.subTest(prior=prior):
+                rows = [self._row("どうしますか", RECOMMEND, prior=prior, ledger_id=1), self._row("推奨でGO", "了解です", prior=prior, ledger_id=2)]
+                self.assertEqual(self._pair(rows, evidence), (1, 1))
+        same = [self._row("GO", self.REWORDED, ledger_id=2)]
+        window = [self._row("どうしますか", RECOMMEND, ledger_id=1)] + same
+        d, gate = self._spans(window, [("assistant", self.REWORDED), ("user", "GO")])
+        self.assertEqual(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate), (1, 1))
+        plain = [sansho.Turn(user_text=t.user_text, assistant_text=t.assistant_text) for t in gate]
+        self.assertEqual(alaya._approval_pair(d["spans"], d["grounded_conditions"], plain), (1, 1))
+
+    def test_assistant_parts(self):
+        row = self._gate([self._row("u", "本文です", prior="欄の推奨です。")])[0]
+        self.assertEqual(alaya._assistant_parts(row), (gate_text("欄の推奨です。"), GATE_CUT + gate_text("本文です")))
+        bare = self._gate([self._row("u", "本文です")])[0]
+        self.assertEqual(alaya._assistant_parts(bare), ("", "本文です"))
+        self.assertEqual(alaya._assistant_parts(sansho.Turn(user_text="u", assistant_text="本文です")), ("", "本文です"))
+        # 写しが欄で始まらない往復は、全体が own
+        odd = LedgerTurn(user_text="u", assistant_text="別の本文", id=1, project=PROJ, prior_assistant_text="欄")
+        self.assertEqual(alaya._assistant_parts(odd), ("欄", "別の本文"))
+        blank = LedgerTurn(user_text="u", assistant_text="  本文", id=1, project=PROJ, prior_assistant_text="  ")
+        self.assertEqual(alaya._assistant_parts(blank), ("", "  本文"))
+
+    def test_echo_rule_still_applies_to_prior_pair(self):
+        # 穴 7 の今の挙動の固定: 欄の推奨の span が注入済みの種子の復唱なら、対の 決定 も記録のみ (今の対と同じ)
+        x = self._plant_injected()
+        before = len(self.store.list_seeds())
+        rows = [self._row("推奨でGO", "了解です", prior=RECOMMEND)]
+        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")], injected_by_turn={0: {x["id"]}})
+        self.assertEqual(r["kind"], "決定")
+        self.assertEqual(r["echo_match"], x["id"])
+        self.assertIsNone(r["seed"])
+        self.assertEqual(len(self.store.list_seeds()), before)
+
+    def _plant_injected(self):
+        span = "案3 で SQLite にした。"
+        return self.store.imprint([_turn(span, "", 1)], _proposal([("user", span)], content="既に決めた案3"))["seed"]
+
+    def test_known_limit_new_recommendation_after_approval_with_prior(self):
+        # E6 (今の挙動の固定): 承認の往復の assistant が、欄と同じ縁を含む新しい選択肢を述べ、提案がそれを引いても対が立つ
+        new_option = "Redis も案3 の SQLite と併用する選択肢があります"
+        rows = [self._row("推奨でGO", new_option, prior=RECOMMEND)]
+        self.assertEqual(self._pair(rows, [("assistant", new_option), ("user", "推奨でGO")]), (1, 0))
+
+    def test_prior_trailing_space_span_does_not_pair(self):
+        # 欄の写しの末尾の空白つきの span は、欄にも own にも在らず (改行に掛かる)、2b の in_own が偽で対にならない
+        rows = [self._row("推奨でGO", "了解です", prior="推奨は案3 の SQLite")]
+        evidence = [("assistant", "推奨は案3 の SQLite "), ("user", "推奨でGO")]
+        cond = ["SQLite", "案3"]
+        d, gate = self._spans(rows, evidence, cond)
+        sp = [s for s in d["spans"] if s.get("sansho") != "圓成實"]
+        self.assertEqual([s["sansho"] for s in sp], ["依他起"])
+        self.assertIsNone(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, None))
+
+    def test_2a_seat_skips_other_seat_prior_row(self):
+        # 2a の「j の欄が空」は座で選んだ later を見る: 間の別の座の行の欄は関係しない
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("x", "了解です", prior="別の報告", ledger_id=2),
+            self._row("GO", "了解です", ledger_id=3),
+        ]
+        d, gate = self._spans(rows, evidence)
+        pair = lambda seats: alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, seats)
+        self.assertEqual(pair(["a", "b", "a"]), (1, 2))
+        self.assertIsNone(pair(["a", "a", "a"]))
+        # row1 の user が承認の語のとき: row1 に別の報告の欄が在れば 2a は立たず (c0・2b も立たない)、欄を外せば立つ
+        approving = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("GO", "了解です", prior="別の報告", ledger_id=2),
+            self._row("GO", "了解です", ledger_id=3),
+        ]
+        d, gate = self._spans(approving, evidence)
+        self.assertIsNone(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, ["a", "a", "a"]))
+        approving[1] = self._row("GO", "了解です", ledger_id=2)
+        d, gate = self._spans(approving, evidence)
+        self.assertEqual(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, ["a", "a", "a"]), (1, 1))
+
+    def test_c0_with_sentence_unit_approval(self):
+        # 欄の推奨 + 承認の文 + 別の指示の文: 同じ行 (c0) で立つ。残りが承認を限る・否定する形では立たない
+        rows = [self._row("推奨どおり。" + self.OTHER, prior=RECOMMEND)]
+        evidence = [("assistant", RECOMMEND), ("user", "推奨どおり")]
+        self.assertEqual(self._pair(rows, evidence), (1, 0))
+        for user in (
+            "推奨どおり。案3 の件は来週もう一度みんなで話し合いましょうね。",
+            "推奨どおり。いや、やっぱり違う方向で考え直してほしいと思っています。",
+            "推奨どおり。と言いたいところですが、まだ承認しないでおきます。ごめんなさい。",
+            "推奨どおり。no go, go back to the previous plan please now ok",
+        ):
+            with self.subTest(user=user):
+                self.assertIsNone(self._pair([self._row(user, prior=RECOMMEND)], evidence))
+
+    def test_span_in_both_prior_and_own_next_not_approval_pairs_same_row(self):
+        # 欄と own に同じ推奨があり、次の行が承認でない: c0 と 2b のどちらでも同じ行に付く (次の行が承認でないので次の候補へ進む)
+        evidence = [("assistant", RECOMMEND), ("user", "GO")]
+        rows = [
+            self._row("GO", RECOMMEND, prior=RECOMMEND, ledger_id=1),
+            self._row("どうしますか", "了解です", ledger_id=2),
+        ]
+        self.assertEqual(self._pair(rows, evidence), (1, 0))
+
+    def test_approval_pair_in_own_without_prior_direct_span(self):
+        # S3 の枝 (`not prior_i or`): 欄なしの往復では in_own は常に真。turn_index が span を含まない往復を指す手作りの span で固定する
+        rows = [self._row("どうしますか", "了解です", ledger_id=1), self._row("GO", "了解です", ledger_id=2)]
+        gate = self._gate(rows)
+        spans = [
+            {"span": RECOMMEND, "sansho": "依他起", "turn_index": 0},
+            {"span": "GO", "sansho": "圓成實", "turn_index": 1},
+        ]
+        self.assertEqual(alaya._approval_pair(spans, COND, gate, None), (1, 1))
+
+    def test_assistant_parts_non_str_prior(self):
+        turn = LedgerTurn(user_text="u", assistant_text="本文", id=1, project=PROJ, prior_assistant_text=123)
+        self.assertEqual(alaya._assistant_parts(turn), ("", "本文"))
+
+    def test_2b_prior_condition_casefold(self):
+        # 2b の「すぐ前の言」が欄のとき、縁 (casefold 済み) との比べは欄の側も casefold する
+        prior = "推奨は SQLite です。"
+        assistant = "SQLite で実装しました"
+        rows = [self._row("GO", assistant, prior=prior)]
+        evidence = [("assistant", assistant), ("user", "GO")]
+        d, gate = self._spans(rows, evidence, ["SQLite"])
+        self.assertEqual(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, None), (1, 0))
 
 
 if __name__ == "__main__":
