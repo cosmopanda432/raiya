@@ -515,5 +515,131 @@ class TestApprovalNegation(_Base):
         self.assertEqual(markers.MARKERS["en"]["approval_negation"], ())
 
 
+class TestApprovalSentenceUnit(_Base):
+    """Issue #22 T1 (spec 2026-12-15-policy-change-design §4.1・§8): 承認を文の単位で判定する。
+    往復全体は 25 字を超えても、承認の文があり、それ以外の文 (残余) が縁・訂正/却下/好みの印・否定の語を持たなければ対が立つ。"""
+
+    GO = "推奨でGO。"
+    OTHER = "別件で、ドキュメントのREADMEの章立てを見直してください。"
+
+    def _pair(self, user_text):
+        window = [_turn("どうしますか", RECOMMEND, 1), _turn(user_text, "了解です", 2)]
+        spans = [
+            {"span": RECOMMEND, "sansho": "依他起", "turn_index": 0},
+            {"span": "推奨でGO", "sansho": "圓成實", "turn_index": 1},
+        ]
+        return alaya._approval_pair(spans, COND, window, None)
+
+    def _imprint(self, user_text):
+        return self.store.imprint(
+            self.prev_window(go=user_text), _proposal([("assistant", RECOMMEND), ("user", "推奨でGO")]))
+
+    def test_approval_sentence_plus_unrelated_instruction_pairs(self):
+        text = self.GO + self.OTHER
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertFalse(alaya._is_approval_text(text))
+        self.assertEqual(self._pair(text), (1, 1))
+        r = self._imprint(text)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_approval_sentence_second_pairs(self):
+        text = self.OTHER + self.GO
+        self.assertEqual(self._pair(text), (1, 1))
+        r = self._imprint(text)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_remainder_with_condition_is_not_approval(self):
+        # g1: 提案の縁 (大文字小文字は問わない) に触れる残余は、利用者が自分の言で述べた事
+        for rest in ("別件で、案3の章立てを見直してください。", "別件で、sqlite の章立てを見直してください。"):
+            with self.subTest(rest=rest):
+                text = self.GO + rest
+                self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+                self.assertIsNone(self._pair(text))
+                self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_remainder_with_correction_marker_is_not_approval(self):
+        text = self.GO + "別件で、ドキュメントの章立てを元に戻してください。"
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertTrue(alaya._has_marker(text, alaya.USER_CORRECTION_MARKERS))
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_remainder_with_reject_marker_is_not_approval(self):
+        text = self.GO + "別件で、ドキュメントは章立てではなく表で書いてください。"
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertTrue(alaya._has_marker(text, alaya.DECISION_REJECT_MARKERS))
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_remainder_with_preference_marker_is_not_approval(self):
+        text = self.GO + "別件で、ドキュメントの章立てを見直してほしいです。"
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertTrue(alaya._has_marker(text, alaya.PREFERENCE_SUFFIXES))
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_remainder_with_negation_marker_is_not_approval(self):
+        # g3: 訂正・却下・好みの印は無く、否定の語だけがある
+        text = self.GO + "別件で、ドキュメントの章立てはまだ見直しの途中です。"
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        for table in (alaya.USER_CORRECTION_MARKERS, alaya.DECISION_REJECT_MARKERS, alaya.PREFERENCE_SUFFIXES):
+            self.assertFalse(alaya._has_marker(text, table))
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_approval_sentence_with_condition_is_not_remainder(self):
+        # 承認の文は残余に入れない: 縁を含む承認の文 (案3でGO) があっても、残余 (OTHER) だけで g1〜g4 を見る
+        text = self.GO + "案3でGO。" + self.OTHER
+        self.assertTrue(alaya._is_approval_text("案3でGO"))
+        self.assertEqual(self._pair(text), (1, 1))
+        self.assertEqual(self._imprint(text)["kind"], "決定")
+
+    def test_remainder_with_ascii_negation_is_not_approval(self):
+        # g4: 英語の打ち消し (no go / go back) は否定の語表に無いので、承認の語の再出で倒す
+        for rest in ("no go", "go back"):
+            with self.subTest(rest=rest):
+                text = self.GO + rest
+                self.assertLessEqual(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+                self.assertIsNone(self._pair(text))
+                self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_remainder_with_other_ascii_words_still_pairs(self):
+        # g4 は承認の語の再出だけを見る。google・ongoing・push は倒さない
+        for rest in ("push して。", "googleのongoingな件。"):
+            with self.subTest(rest=rest):
+                self.assertEqual(self._pair(self.GO + rest), (1, 1))
+
+    def test_remainder_not_yet_still_pairs_known_limit(self):
+        # 既知の限界 (設計書 2026-12-15-policy-change-design §5): 否定の語表は日本語だけで、g4 は承認の語の再出だけを見る
+        for rest in ("not yet", "wait", "let's not do it", "hold off on that", "cancel that", "stop"):
+            with self.subTest(rest=rest):
+                self.assertEqual(self._pair(self.GO + rest), (1, 1))
+
+    def test_approval_sentence_that_is_a_question_is_not_approval(self):
+        text = "推奨でGO？" + self.OTHER
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_single_long_approval_sentence_is_not_approval(self):
+        text = "推奨でGOです、あとで章立ての件も含めて詳しく検討して結果を共有してください"
+        self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertEqual(len(alaya._sentence_pieces(text)[1]), 1)
+        self.assertIsNone(self._pair(text))
+        self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_whole_turn_approval_still_pairs_even_if_sentence_rule_would_not(self):
+        # P1: 残りの全体が承認なら今までどおり真。残余が縁を含む (g1 で倒れる形) でも全体の枝が先に立つ
+        text = "推奨でGO。案3で。"
+        self.assertLessEqual(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertTrue(alaya._is_approval_text(text))
+        self.assertEqual(self._pair(text), (1, 1))
+        r = self._imprint(text)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

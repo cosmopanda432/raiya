@@ -1175,11 +1175,38 @@ def _non_question_remainder(text):
     return "\n".join(n[lo:hi] for lo, hi, question in pieces if not question)
 
 
+def _approval_row(text, conds):
+    """往復の user の本文 `text` が承認の往復か (Issue #22 T1・spec 2026-12-15-policy-change-design §4.1)。`conds` = 正規化・casefold 済みの
+    提案の縁。本文を文に切り、疑の文を除く。次のどちらかで真。(1) 残りの全体が `_is_approval_text` (先に見る)。(2) 残りの文のうち 1 つ以上が
+    単独で `_is_approval_text` で、それ以外の文をつないだもの (残余) が、g1 縁のどれも含まず、g2 訂正・却下・好みの印のどれも含まず、
+    g3 承認の否定の語のどれも含まず、g4 承認の語のどれも含まない。承認の文は残余に入れない。純関数。"""
+    if not isinstance(text, str):
+        return False
+    n, pieces = _sentence_pieces(text)
+    kept = [n[lo:hi] for lo, hi, question in pieces if not question]
+    if _is_approval_text("\n".join(kept)):
+        return True
+    approvals = [_is_approval_text(s) for s in kept]
+    if not any(approvals):
+        return False
+    rest = "\n".join(s for s, ok in zip(kept, approvals) if not ok)
+    folded = rest.casefold()
+    if any(c in folded for c in conds):
+        return False
+    if (_has_marker(rest, USER_CORRECTION_MARKERS) or _has_marker(rest, DECISION_REJECT_MARKERS)
+            or _has_marker(rest, PREFERENCE_SUFFIXES)):
+        return False
+    if _has_marker(rest, APPROVAL_NEGATION_MARKERS):
+        return False
+    return not _has_marker(rest, APPROVAL_MARKERS)   # g4: 承認の文の外で承認の語に再び触れる (「no go」「go back」) は倒す
+
+
 def _approval_pair(spans, conditions, window, session_by_turn=None):
     """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
     ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が縁を (疑の文を除いた残りに) 含み、それに続く同じ座の最初の往復
     (前の往復の推奨の形。先に見る)、または同じ往復 (前の同じ座の往復の assistant の本文に縁がある言い直しの形) の user の本文が
-    短い承認 (`_is_approval_text`) で、その往復で接地する user の span が承認の語であり、2 つの往復の project が同じとき当たる。
+    承認 (`_approval_row`: 短い承認の往復全体、または承認の文 + 縁・訂正・却下・好み・否定の印・承認の語を持たない別の文) で、その往復で接地する
+    user の span が承認の語であり、2 つの往復の project が同じとき当たる。
     座は `session_by_turn` (str 以外は None の 1 つの座。None なら全往復が 1 つの座)。純関数・何も書かない。"""
     turns = window if isinstance(window, (list, tuple)) else ()
     size = len(turns)
@@ -1202,8 +1229,7 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
 
     def user_row_is_approval(j):
         if j not in user_rows:
-            text = getattr(turns[j], "user_text", None)
-            user_rows[j] = isinstance(text, str) and _is_approval_text(_non_question_remainder(text))
+            user_rows[j] = _approval_row(getattr(turns[j], "user_text", None), conds)
         return user_rows[j]
 
     for sp in spans:
