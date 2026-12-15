@@ -40,6 +40,19 @@
   `grounding_text` は、切る前の本文から作ってから切る (下記「台帳に何が入るか」)。応答が空の
   往復・貼り付け/private を除くと空になる往復・サブエージェント (`agent_id`) の往復は記帳
   しない (同節)。
+  **記帳しなかった往復の返答の置き場 (Issue #23)**: 通知・`/` 始まり・短い入力で `skip:skippable_user` に
+  なった往復の返答 (`last_assistant_message`) は、利用者が短い承認で答えた相手の発言でありうるので、次の往復の行に
+  付けるため `sessions/<session_id>.prior` に 1 本だけ置く (`_put_prior_stash`。`core.prepare_prior` で `<private>` を除き
+  8000 字に切る)。順は、主セッションの stop が最初に置き場を読んで消し (`_take_prior_stash`。取った後に倒れても古い言を
+  持ち越さない)、行を書くなら `record_turn(prior_assistant_text=…)` で欄に付ける。置くのは、この往復の recall が
+  キャッシュを書いていて (`fresh`)、受け取った本文が空でない `skip:skippable_user` のときだけ。置かない往復 =
+  `skip:stale_cache`・本文が空 (`<private>` だけの prompt を含む)・応答が空・貼り付け/private を除くと空になる往復・
+  サブエージェント・`stop_hook_active`。いずれも置き場は消える (サブエージェントと `stop_hook_active` は触らない)。
+  通知が続けば後の 1 本が残る。置き場は新しい順に 50 個 (`SESSIONS_MAX_KEEP`) を残す。限り: (a) 置き場の読み書きは
+  symlink を辿る (`sessions/<id>.json` の書き込みと同じ。state dir に書ける者が前提)。(b) `raiya-hook record`
+  (他の CLI 用の口) はこの欄を付けない (今回は足していない)。(c) recall (注入) はこの欄を読まない。
+  通知の本文は置き場にも欄にも渡す呼び出しが無い (渡るのは `last_assistant_message` だけ。assistant が通知の本文を
+  自分の言の中で復唱すれば、その字は載る)。
 - **`SessionEnd` (`session_end`、同期・`"async": true` を付けない)**: 台帳に残った未統合の
   往復を `engine.consolidate()` で統合する (窓が空なら LLM は呼ばれず、ログも出さない)。
   async にすると、セッション終了の後片付けで統合結果を書き出す前にプロセスごと kill され

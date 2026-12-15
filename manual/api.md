@@ -30,12 +30,16 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 `compact` は `window_ledger_ids` (int[]・必須・1000 件まで) と `prompt` (必須・skippable でも skip にしない) と任意の `budget_chars` (int ≥ 0。null・bool・負は `refused:type`) を取り、
 `keep` / `elided` / `unknown_ids` / `narrative` / `cut` / `chars` / `budget_chars` / `window_sessions` / `project` / `warnings` を返す (何も書かない)。
 **内部** (凍結しない): `withdraw_seed` / `replace_seed` / `restore_seed`、`inspect_seeds` / `injection_log` /
-`seed_provenance` / `explain_recall`、`begin_new_life`、engine の属性、注入文
+`seed_provenance` (assistant の span の `body_field` は `assistant_text` か、span がその欄に無く行の `prior_assistant_text` に在るとき
+`prior_assistant_text`。値を足すのは非破壊) / `explain_recall`、`begin_new_life`、engine の属性、注入文
 (`narrative` / `additionalContext`) の文面、`reason` と `*_warning` の文面、`circles` の要素の形、`hooks.log` /
 `debug.log` の行、tool の description、数値の定数 (3200 字・5 件 …)。
 
 **論理キー** (保存の器は #38 で `raiya.db` に替わったが、キーは凍結): 台帳の行 `id` `life` `session_id` `ts` `user_text`
-`assistant_text` `grounding_text` (無し = `user_text` を根拠、`""` = 根拠なし) `project` `tool_refs` (任意、上の[台帳節](state.md))。
+`assistant_text` `grounding_text` (無し = `user_text` を根拠、`""` = 根拠なし) `project` `tool_refs` `prior_assistant_text` (後ろの 2 つは任意、上の[台帳節](state.md))。
+`record_turn` の署名は末尾に任意引数 `prior_assistant_text=None` を足した (利用者の発話のすぐ前に出て台帳に書かれなかった assistant の言。
+str で `strip()` が空でないときだけ行にキーを書き、`<private>` は除く。引数を渡さなければ保存される行は変わらない。Issue #23。
+署名と行のキーを足す裁定は 2026-12-15、`tool_refs` を足したときと同じ形)。`raiya-hook record` はこの欄を受けない (受ける欄を足すのは版を上げる変更で、今回は足していない)。
 種子は上の「種子スキーマ」の欄 + `withdrawn`。台帳のカーソル `next_id` / `consolidated_upto` (`meta` 表の `ledger.next_id` / `ledger.consolidated_upto`)。
 
 **互換規則** (コンテキスト設計書 S2 の継承):

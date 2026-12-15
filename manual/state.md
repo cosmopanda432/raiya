@@ -13,7 +13,7 @@
   raiya.db           状態の正本 (種子倉庫・隔離・末那識ログ/ego_weight・内省・熏習の全決定ログ・台帳の全往復とカーソル)
   raiya.db.bak       直前の統合後の整合な控え (consolidate が成功したときだけ作り直す。recall では作らない)
   .lock              多重書き手対策のファイルロック (下記参照。実データではない)
-  sessions/          hooks 用のセッションキャッシュ (下記「Claude Code hooks」節参照)
+  sessions/          hooks 用のセッションキャッシュ (`<id>.json`) と、飛ばした往復の返答の置き場 (`<id>.prior`) (下記「Claude Code hooks」節参照)
   hooks.log          hooks の実行ログ (下記「Claude Code hooks」節参照)
 ```
 
@@ -102,6 +102,20 @@ DB 単位の異常 (SQLite として開けない・`application_id` が違う・
   "line_start"?, "line_end"?}` / `{"kind": "command", "name": <プログラム名のみ>}` の list)。tool 出力は発芽の縁には
   なりうるが接地の証拠 (因) にはならない (貼り付けと同じ裁定) ので三性ゲートには渡さず、第三のクラスも無い。
   Claude Code の hooks はこのキーを書かない。読み手は今は無い (#63 が決める)。
+- **`prior_assistant_text` (任意キー、Issue #23)**: 利用者の発話のすぐ前に出て、台帳に書かれなかった assistant の言 1 本。
+  Claude Code の hooks は、往復のきっかけが harness の差し込み (裏の仕事の通知など) や短い入力・`/` 始まりだと
+  その往復を台帳に書かない (上記)。その往復の返答は、利用者が短い承認で答えた相手の発言 (推奨つきの問い) であることがあり、
+  捨てると統合に見えない。そこで、書かなかった往復の返答を `sessions/<session_id>.prior` に 1 本だけ置き、利用者の次の
+  往復の行にこのキーで付ける (行は増えない)。str で `strip()` が空でないときだけキーを書き、`<private>` は除き、
+  Claude Code の hooks は 8000 字を超えれば `assistant_text` と同じ印で切る (ライブラリの `record_turn`・`append` は切らない)。**通知の本文は、置き場にもこのキーにも渡す呼び出しが無い**
+  (渡るのは `last_assistant_message` だけ。assistant が通知の本文を自分の言の中で復唱すれば、その字は載る = `assistant_text` と同じ)。
+  三性ゲートと承認の対は `assistant_text` の前に継いで読み (継ぎ目は引用できない区切りで、跨ぐ引用は接地しない)、統合の指示文は「直前のアシスタント:」の行として「ユーザー:」の前に出す。
+  recall はこのキーを読まない。キーの無い行 (古い行を含む) は今までどおり読む。載らないもの: 連なりの途中の言、
+  利用者が答えなかった通知の言、空の本文・`skip:stale_cache` の往復の返答、recall のキャッシュが `fresh` でない飛ばす往復の言
+  (transcript に落ちた往復は置かない)、割り込みで stop が走らなかった往復の言、サブエージェントの言。
+  `sessions/<session_id>.prior` は `{"text", "ts"}` の JSON で、次の主セッションの stop が読んで消す。新しい順に 50 個を残す。
+  会話の本文が平文でもう 1 か所に載る (セッションキャッシュの `prompt` と同じ扱い)。読み書きは symlink を辿る
+  (`sessions/<id>.json` の書き込みと同じ。state dir に書ける者が前提)。
 
 ### 改修4 より前の state
 
