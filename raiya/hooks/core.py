@@ -350,3 +350,15 @@ def prepare_record(user_text, assistant_text, demoted=False, normalize=None):
     prep.user_text, prep.user_truncated = _truncate(user_text, TRUNCATE_LIMIT)
     prep.assistant_text, prep.assistant_truncated = _truncate(assistant_text, TRUNCATE_LIMIT)
     return prep
+
+
+def prepare_prior(text):
+    """飛ばした往復の assistant の言を、次の行の欄 `prior_assistant_text` の形にする (純粋・I/O 無し)。
+
+    str でなければ ("", False)。`strip_private` → `strip()` → `_truncate(…, TRUNCATE_LIMIT)`
+    (`prepare_record` が assistant の側に掛けるのと同じ 2 つ。貼り付けの剥がしは掛けない)。
+    戻り値: (本文, 切り詰めたか)。Issue #23 T4・設計書 2026-12-15-ledger-gap-design §4.1。
+    """
+    if not isinstance(text, str):
+        return "", False
+    return _truncate(strip_private(text).strip(), TRUNCATE_LIMIT)

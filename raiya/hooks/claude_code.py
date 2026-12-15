@@ -59,6 +59,14 @@ SessionEnd だけ `"async": true` を付けない (timeout 120 の同期実行)�
     前の prompt を組にしないよう往復を書かず `skip:stale_cache` を返す (hooks.log に 1 行)。
     書き手は `prompt`・`ts`・`recent` = recall だけ、`consumed` = stop だけ。
     skip 判定 (空/短い/`/`始まり/harness 注入) は stop 側でも独立に再度行う。
+
+置き場 (`$RAIYA_STATE_DIR/sessions/<session_id>.prior` = {"text", "ts"}。Issue #23):
+    本文が空でなく skip 対象 (通知・スラッシュ・短い入力) の往復は台帳に書かれないので、その往復の
+    assistant の言 (stdin の `last_assistant_message` だけ。prompt・キャッシュ・transcript の user の行は
+    入らない) を stop がここへ置く。置くのは、この往復の recall がキャッシュを書いた (status "fresh") ときだけ。
+    次の主セッションの stop が最初にこれを取って消し、行を書くなら欄 `prior_assistant_text` に付ける。
+    書き手は stop だけ。recall は読まず書かない。サブエージェントの stop・`stop_hook_active` は触らない。
+    `.json` で終わらない名にしてあるのは、キャッシュの刈り込み・読みと混ざらないため。
 """
 import json
 import os
@@ -75,7 +83,7 @@ from .core import (  # noqa: F401
     CONSOLIDATE_EVERY, HARNESS_TAGS, MIN_PROMPT_LEN, RECALL_CONTEXT_TURNS, SESSIONS_MAX_KEEP, TRUNCATE_LIMIT,
     _LEADING_TAG_RE, _emit_consolidate, _exc_summary, _hooks_log_path, _is_harness_injected, _is_skippable_prompt,
     _log, _ms, _now_iso, _prune_sessions, _run_consolidation, _safe_session_id, _sessions_dir, _stderr_line,
-    _truncate, prepare_record,
+    _truncate, prepare_prior, prepare_record,
 )
 
 
@@ -228,6 +236,82 @@ def _claim_session_cache(state_dir, session_id):
         if not _write_session_cache_raw(state_dir, session_id, marked):
             _log(state_dir, "session={} キャッシュに使用済みの印を書けず".format(_safe_session_id(session_id)))
     return prompt, "fresh"
+
+
+# --- 飛ばした往復の assistant の言の置き場 (`sessions/<id>.prior`。Issue #23。冒頭の説明を参照) ---
+
+PRIOR_STASH_SUFFIX = ".prior"
+
+
+def _prior_stash_path(state_dir, session_id):
+    """置き場のパス。`session_id` が安全でなければ None。`.json` でなく `.prior` で終わる名 (キャッシュと混ぜない)。"""
+    session_id = _safe_session_id(session_id)
+    if session_id is None:
+        return None
+    return os.path.join(_sessions_dir(state_dir), session_id + PRIOR_STASH_SUFFIX)
+
+
+def _take_prior_stash(state_dir, session_id):
+    """置き場を読んで消し、本文を返す。無い・壊れている・`text` が str でない → ""。例外にしない。
+    壊れていても消す (次の行に「すぐ前でない言」が付かないように)。"""
+    path = _prior_stash_path(state_dir, session_id)
+    if path is None:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    text = data.get("text") if isinstance(data, dict) else None
+    return text if isinstance(text, str) else ""
+
+
+def _put_prior_stash(state_dir, session_id, text):
+    """置き場へ {"text", "ts"} を書き、刈り込む。`text` が空・`session_id` が不正・書けない → False
+    (書けなかったときは途中までのファイルを消す。書く前から在った同じ session の置き場も消える)。
+    `sessions/` は作らない (recall がキャッシュを書いた往復でだけ呼ぶので、在るはず)。"""
+    path = _prior_stash_path(state_dir, session_id)
+    if path is None or not text:
+        return False
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"text": text, "ts": time.time()}, f, ensure_ascii=False)
+    except (OSError, ValueError):  # UnicodeEncodeError (孤立サロゲート) は ValueError の子
+        try:
+            os.remove(path)  # 途中まで書いたファイルを残さない
+        except OSError:
+            pass
+        return False
+    _prune_prior_stashes(_sessions_dir(state_dir))
+    return True
+
+
+def _prune_prior_stashes(sdir, keep=SESSIONS_MAX_KEEP):
+    """`.prior` で終わる名だけを、新しい順に `keep` 個残す。"""
+    try:
+        names = [n for n in os.listdir(sdir) if n.endswith(PRIOR_STASH_SUFFIX)]
+    except OSError:
+        return
+    if len(names) <= keep:
+        return
+    paths = [os.path.join(sdir, n) for n in names]
+
+    def _mtime(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:  # 別の session の stop が先に消した → いちばん古い扱い
+            return 0
+
+    paths.sort(key=_mtime, reverse=True)
+    for stale in paths[keep:]:
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
 
 
 # --- transcript (JSONL) 抽出 ---
@@ -507,11 +591,12 @@ def _emit_stop(payload, state_dir, debug_level, dbg):
     fields = _debug_common(payload, "stop")
     for key in ("project", "user_src", "asst_src", "user_len", "user_len_after_private", "grounding_len",
                 "asst_len", "asst_len_after_private", "truncated", "ledger_id", "pending",
-                "consolidate_triggered", "transcript_read"):
+                "consolidate_triggered", "transcript_read", "prior_len", "stashed_len"):
         fields[key] = dbg.get(key)
     fields["dur_ms"] = _ms(dbg["t0"])
     if debug_level >= 2:
-        for key in ("user_text_raw", "assistant_text_raw", "user_text", "grounding_text", "assistant_text"):
+        for key in ("user_text_raw", "assistant_text_raw", "user_text", "grounding_text", "assistant_text",
+                    "prior_assistant_text"):
             fields[key] = dbg.get(key)
     debuglog.emit(state_dir, debug_level, "stop", **fields)
 
@@ -524,6 +609,9 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
     if _is_subagent_payload(payload):
         _log(state_dir, "session={} skip: サブエージェント (agent_id)".format(_safe_session_id(session_id)))
         return "skip:subagent"
+    # 飛ばした往復の置き場: 主セッションの stop は最初に取って消す (取った後に倒れても、次の行へ古い言を
+    # 持ち越さない側に倒す)。サブエージェント・stop_hook_active は上で戻るので触らない (Issue #23 §4.2)。
+    prior = _take_prior_stash(state_dir, session_id)
     transcript_lines = None  # 遅延読込 (session cache が使えれば読まない)
 
     def _transcript():
@@ -547,7 +635,8 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
         # 剥がした後なので private は無く、transcript 経由のときだけ含みうる (設計書 §9.1)。
         dbg.update(
             reached=True, user_src=user_src, user_text_raw=user_text, user_len=len(user_text),
-            transcript_read=transcript_lines is not None,
+            transcript_read=transcript_lines is not None, prior_len=len(prior), stashed_len=0,
+            prior_assistant_text=prior,
         )
 
     if cache_status == "consumed":
@@ -558,6 +647,12 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
     # fallback でも、空/短い/スラッシュコマンド/harness 注入は台帳にも載せない)。
     if _is_skippable_prompt(user_text):
         _log(state_dir, "session={} skip: user_text が空/短い/スラッシュ/harness 注入".format(_safe_session_id(session_id)))
+        # 置く条件 (設計書 §4.1): この往復の recall がキャッシュを書いた (fresh) ∧ 本文が空でない。
+        # 空の本文 (`<private>` だけ・本当に空) は置かない。transcript へは fallback しない。
+        if cache_status == "fresh" and user_text.strip():
+            stash_text, _ = prepare_prior(payload.get("last_assistant_message"))
+            if stash_text and _put_prior_stash(state_dir, session_id, stash_text) and dbg is not None:
+                dbg["stashed_len"] = len(stash_text)
         return "skip:skippable_user"
 
     # assistant 本文: stdin の last_assistant_message を主に使う (transcript は
@@ -609,7 +704,7 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
     project = resolve_project(payload.get("cwd"))
     recorded = engine.record_turn(
         user_text, assistant_text, session_id, grounding_text=grounding_text,
-        project=project,
+        project=project, prior_assistant_text=prior or None,
     )
     _log(state_dir, "session={} ledger_id={} pending={}".format(_safe_session_id(session_id), recorded["ledger_id"], recorded["pending"]))
     triggered = recorded["pending"] >= CONSOLIDATE_EVERY

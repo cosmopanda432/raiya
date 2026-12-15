@@ -2363,5 +2363,373 @@ def _selective_open_failure(blocked_prefix):
     return _open
 
 
+class TestPriorAssistantStash(_HooksTestCase):
+    """Issue #23 T4: 飛ばした往復 (通知・スラッシュ・短い入力) の assistant の言を `sessions/<id>.prior` に置き、
+    次の stop が取って消して、行の欄 `prior_assistant_text` に付ける (設計書 2026-12-15-ledger-gap-design §4.1・§4.2)。"""
+
+    MARK = "NOTIF-BODY-MARK"
+    NOTIF = "<task-notification>" + MARK + " " + "あ" * 300 + "</task-notification>"
+
+    def _recall(self, prompt, sid="s1"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.cmd_recall({"prompt": prompt, "session_id": sid}, self.tmpdir)
+
+    def _stop(self, assistant, sid="s1", **extra):
+        payload = {"session_id": sid, "last_assistant_message": assistant}
+        payload.update(extra)
+        return hooks.cmd_stop(payload, self.tmpdir)
+
+    def _round(self, prompt, assistant, sid="s1"):
+        self._recall(prompt, sid)
+        return hooks.cmd_stop({"session_id": sid, "last_assistant_message": assistant}, self.tmpdir)
+
+    def _notif(self, assistant, sid="s1"):
+        return self._round(self.NOTIF, assistant, sid)
+
+    def _stash(self, sid="s1"):
+        return os.path.join(hooks._sessions_dir(self.tmpdir), sid + ".prior")
+
+    def _rows(self):
+        return ledger_rows(self.tmpdir)
+
+    def test_notification_stop_stashes_and_next_user_stop_attaches(self):
+        self.assertEqual(self._notif("A1 の報告"), "skip:skippable_user")
+        self.assertEqual(self._rows(), [])
+        self.assertTrue(os.path.exists(self._stash()))
+        self.assertEqual(self._round("次の依頼です", "A2"), "ok")
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["user_text"], "次の依頼です")
+        self.assertEqual(rows[0]["assistant_text"], "A2")
+        self.assertEqual(rows[0]["prior_assistant_text"], "A1 の報告")
+        self.assertFalse(os.path.exists(self._stash()))
+
+    def test_notification_body_is_in_no_field(self):
+        self._notif("A1 の報告")
+        with open(self._stash(), encoding="utf-8") as f:
+            self.assertNotIn(self.MARK, f.read())
+        self._round("次の依頼です", "A2")
+        for row in self._rows():
+            for key, value in row.items():
+                if isinstance(value, str):
+                    self.assertNotIn(self.MARK, value, key)
+        self.assertNotIn(self.MARK, self._log_text())
+
+    def test_last_of_several_notifications_wins(self):
+        self._notif("A1")
+        self._notif("A2")
+        self._notif("A3")
+        self._round("次の依頼です", "B")
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["prior_assistant_text"], "A3")
+
+    def test_second_notification_with_trivial_reply_replaces_the_recommendation(self):
+        # 今の挙動の固定 (設計書 §10 末尾の入力 1): 欄は 2 本目。1 本目の推奨は残らない。
+        self._notif("推奨は案 B です。どれにしますか。")
+        self._notif("残りも届きました")
+        self._round("それでお願いします", "B で進めます")
+        self.assertEqual(self._rows()[0]["prior_assistant_text"], "残りも届きました")
+
+    def test_recorded_turn_leaves_no_stash(self):
+        self._notif("A1")
+        self._round("一つ目の依頼です", "R1")
+        self._round("二つ目の依頼です", "R2")
+        rows = self._rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["prior_assistant_text"], "A1")
+        self.assertNotIn("prior_assistant_text", rows[1])
+
+    def test_private_only_turn_clears_and_does_not_stash(self):
+        self._notif("A1")
+        self.assertEqual(self._round("<private>記憶させない話</private>", "復唱: 記憶させない話"), "skip:skippable_user")
+        self.assertFalse(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+
+    def test_empty_prompt_turn_does_not_stash(self):
+        self._notif("A1")
+        self.assertEqual(self._round("", "空の入力への返答"), "skip:skippable_user")
+        self.assertFalse(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+
+    def test_pasted_only_turn_does_not_stash(self):
+        self._notif("A1")
+        paste = '\n\n<pasted_content id="p">\n再開ポイントを保存しました\n</pasted_content id="p">'
+        self.assertEqual(self._round(paste, "了解しました"), "skip:skippable_after_strip")
+        self.assertFalse(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+
+    def test_empty_assistant_turn_clears(self):
+        self._notif("A1")
+        self.assertEqual(self._round("利用者の依頼です", "  "), "skip:empty_assistant")
+        self.assertFalse(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+
+    def test_slash_turn_stashes(self):
+        self.assertEqual(self._round("/foo", "スラッシュへの返答"), "skip:skippable_user")
+        self._round("次の依頼です", "A2")
+        self.assertEqual(self._rows()[0]["prior_assistant_text"], "スラッシュへの返答")
+
+    def test_agent_message_turn_stashes(self):
+        prompt = "<agent-message>" + self.MARK + " " + "い" * 300 + "</agent-message>"
+        self.assertEqual(self._round(prompt, "報告への返答"), "skip:skippable_user")
+        self._round("次の依頼です", "A2")
+        row = self._rows()[0]
+        self.assertEqual(row["prior_assistant_text"], "報告への返答")
+        self.assertNotIn(self.MARK, json.dumps(row, ensure_ascii=False))
+
+    def test_notification_followed_by_private_block_still_stashes(self):
+        prompt = self.NOTIF + "<private>秘</private>"
+        self.assertEqual(self._round(prompt, "A1"), "skip:skippable_user")
+        self.assertTrue(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        row = self._rows()[0]
+        self.assertEqual(row["prior_assistant_text"], "A1")
+        self.assertNotIn("秘", json.dumps(row, ensure_ascii=False))
+
+    def test_stale_cache_stop_clears_and_does_not_stash(self):
+        self._notif("A1")
+        self.assertEqual(self._stop("使用済みの後の言"), "skip:stale_cache")
+        self.assertFalse(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+
+    def test_no_stash_without_fresh_cache(self):
+        tp = os.path.join(self.tmpdir, "t.jsonl")
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": self.NOTIF}}, ensure_ascii=False) + "\n")
+        self.assertEqual(self._stop("通知への返答", transcript_path=tp), "skip:skippable_user")
+        self.assertFalse(os.path.exists(hooks._sessions_dir(self.tmpdir)))
+        self.assertEqual(sorted(os.listdir(self.tmpdir)), ["hooks.log", "t.jsonl"])
+
+    def test_no_stash_without_fresh_cache_even_if_sessions_exists(self):
+        # sessions/ が在っても、この往復の recall がキャッシュを書いていない (fresh でない) stop は置かない。
+        self._recall("別セッションの依頼です", "s0")
+        self.assertTrue(os.path.isdir(hooks._sessions_dir(self.tmpdir)))
+        with mock.patch.object(hooks, "_find_last_user_text", return_value=self.NOTIF) as find:
+            self.assertEqual(self._stop("通知への返答"), "skip:skippable_user")
+        find.assert_called_once()
+        self.assertFalse(os.path.exists(self._stash()))
+
+    def test_lone_surrogate_reply_is_not_stashed(self):
+        # stdin の JSON の "\ud800" は孤立サロゲートで届く。書けない (UnicodeEncodeError = ValueError) → 置かず、例外にしない。
+        self._recall("/foo")
+        self.assertEqual(self._stop("前\ud800後"), "skip:skippable_user")
+        self.assertEqual(self._round("次の依頼です", "A2"), "ok")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+        self.assertFalse(os.path.exists(self._stash()))
+
+    def test_failed_put_leaves_no_partial_stash(self):
+        self._recall("/foo")
+        self.assertEqual(self._stop("前\ud800後"), "skip:skippable_user")
+        names = os.listdir(hooks._sessions_dir(self.tmpdir))
+        self.assertEqual([n for n in names if n.endswith(".prior")], [])
+
+    def test_prune_survives_stash_vanishing_during_sort(self):
+        self._recall("最初の依頼です", "base")
+        sdir = hooks._sessions_dir(self.tmpdir)
+        keep = 2
+        for i in range(keep + 3):
+            self.assertTrue(hooks._put_prior_stash(self.tmpdir, "p%d" % i, "本文%d" % i))
+            os.utime(os.path.join(sdir, "p%d.prior" % i), (1000 + i, 1000 + i))
+        real = os.path.getmtime
+        raised = []
+
+        def vanishing(p):
+            if os.path.basename(p) == "p1.prior":
+                raised.append(p)
+                raise FileNotFoundError(p)
+            return real(p)
+
+        with mock.patch.object(hooks.os.path, "getmtime", side_effect=vanishing) as gm:
+            hooks._prune_prior_stashes(sdir, keep=keep)
+        self.assertTrue(gm.called)
+        self.assertEqual(len(raised), 1)
+        priors = sorted(n for n in os.listdir(sdir) if n.endswith(".prior"))
+        self.assertEqual(priors, ["p3.prior", "p4.prior"])
+
+    def test_put_survives_stash_vanishing_during_prune(self):
+        self._recall("最初の依頼です", "base")
+        sdir = hooks._sessions_dir(self.tmpdir)
+        for i in range(hooks.SESSIONS_MAX_KEEP + 2):
+            self.assertTrue(hooks._put_prior_stash(self.tmpdir, "p%02d" % i, "本文%d" % i))
+            os.utime(os.path.join(sdir, "p%02d.prior" % i), (1000 + i, 1000 + i))
+        real = os.path.getmtime
+        raised = []
+
+        def vanishing(p):
+            if os.path.basename(p) == "p10.prior":
+                raised.append(p)
+                raise FileNotFoundError(p)
+            return real(p)
+
+        with mock.patch.object(hooks.os.path, "getmtime", side_effect=vanishing):
+            self.assertTrue(hooks._put_prior_stash(self.tmpdir, "pnew", "新しい"))
+        self.assertEqual(len(raised), 1)
+        priors = [n for n in os.listdir(sdir) if n.endswith(".prior")]
+        self.assertLessEqual(len(priors), hooks.SESSIONS_MAX_KEEP)
+        self.assertIn("pnew.prior", priors)
+
+    def test_subagent_stop_does_not_touch_stash(self):
+        self._notif("A1")
+        self.assertEqual(self._stop("SUB", agent_id="agent-1"), "skip:subagent")
+        self.assertTrue(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertEqual(self._rows()[0]["prior_assistant_text"], "A1")
+
+    def test_stop_hook_active_does_not_touch_stash(self):
+        self._notif("A1")
+        self.assertEqual(self._stop("再帰", stop_hook_active=True), "skip:stop_hook_active")
+        self.assertTrue(os.path.exists(self._stash()))
+        self._round("次の依頼です", "A2")
+        self.assertEqual(self._rows()[0]["prior_assistant_text"], "A1")
+
+    def test_private_is_stripped_before_disk(self):
+        self._notif("前置き <private>秘</private> 後ろ")
+        with open(self._stash(), encoding="utf-8") as f:
+            self.assertNotIn("秘", f.read())
+        self._round("次の依頼です", "A2")
+        row = self._rows()[0]
+        self.assertNotIn("秘", row["prior_assistant_text"])
+        self.assertIn("前置き", row["prior_assistant_text"])
+
+    def test_prior_is_truncated(self):
+        self._notif("あ" * 9000)
+        with open(self._stash(), encoding="utf-8") as f:
+            self.assertIn("<elided 1000 chars>", json.load(f)["text"])
+        self._round("次の依頼です", "A2")
+        self.assertIn("<elided 1000 chars>", self._rows()[0]["prior_assistant_text"])
+
+    def test_broken_stash_is_ignored_and_removed(self):
+        for body in ("これは JSON でない", '{"text": 5, "ts": 1}', '[1, 2]', '{"ts": 1}'):
+            self._recall("最初の依頼です")  # sessions/ を作る
+            with open(self._stash(), "w", encoding="utf-8") as f:
+                f.write(body)
+            self.assertEqual(hooks._take_prior_stash(self.tmpdir, "s1"), "", body)
+            self.assertFalse(os.path.exists(self._stash()), body)
+        self._round("壊れた置き場の後の依頼", "A2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+        # stop 越しでも同じ
+        self._recall("もう一つの依頼です")
+        with open(self._stash(), "w", encoding="utf-8") as f:
+            f.write('{"text": 5}')
+        self.assertEqual(hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "A3"}, self.tmpdir), "ok")
+        self.assertNotIn("prior_assistant_text", self._rows()[-1])
+        self.assertFalse(os.path.exists(self._stash()))
+
+    def test_other_session_stash_is_not_used(self):
+        self._notif("A1", sid="s1")
+        self._round("別セッションの依頼です", "A2", sid="s2")
+        self.assertNotIn("prior_assistant_text", self._rows()[0])
+        self.assertTrue(os.path.exists(self._stash("s1")))
+
+    def test_prune_keeps_newest(self):
+        self._recall("最初の依頼です", "base")  # sessions/ を作る (キャッシュ 1 個)
+        sdir = hooks._sessions_dir(self.tmpdir)
+        for i in range(55):
+            self.assertTrue(hooks._put_prior_stash(self.tmpdir, "p%02d" % i, "本文%d" % i))
+            os.utime(os.path.join(sdir, "p%02d.prior" % i), (1000 + i, 1000 + i))
+        # utime は最後の書き込みの後に付けるので、最新の 1 つを足して刈らせる
+        self.assertTrue(hooks._put_prior_stash(self.tmpdir, "pnew", "新しい"))
+        priors = sorted(n for n in os.listdir(sdir) if n.endswith(".prior"))
+        self.assertEqual(len(priors), hooks.SESSIONS_MAX_KEEP)
+        self.assertIn("pnew.prior", priors)
+        self.assertNotIn("p00.prior", priors)
+        self.assertEqual([n for n in os.listdir(sdir) if n.endswith(".json")], ["base.json"])
+
+    def test_recall_ignores_stash(self):
+        self._notif("A1")
+        out_with = io.StringIO()
+        with contextlib.redirect_stdout(out_with):
+            hooks.cmd_recall({"prompt": "次の依頼です", "session_id": "s1"}, self.tmpdir)
+        self.assertTrue(os.path.exists(self._stash()))
+        os.remove(self._stash())
+        out_without = io.StringIO()
+        with contextlib.redirect_stdout(out_without):
+            hooks.cmd_recall({"prompt": "次の依頼です", "session_id": "s1"}, self.tmpdir)
+        self.assertEqual(out_with.getvalue(), out_without.getvalue())
+
+    def test_failed_stop_after_take_drops_stash(self):
+        from raiya.storage import StateUnreadable
+
+        self._notif("A1")
+        self._recall("利用者の依頼です")
+
+        def boom(*a, **k):
+            raise StateUnreadable("locked")
+
+        with mock.patch.object(hooks, "MemoryEngine", boom):
+            with self.assertRaises(StateUnreadable):
+                hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "A2"}, self.tmpdir)
+        self.assertFalse(os.path.exists(self._stash()))
+        self.assertEqual(self._rows(), [])
+
+    def test_invalid_session_id_stashes_nothing(self):
+        self.assertIsNone(hooks._prior_stash_path(self.tmpdir, "a/b"))
+        self.assertFalse(hooks._put_prior_stash(self.tmpdir, "a/b", "x"))
+        self.assertEqual(hooks._take_prior_stash(self.tmpdir, "a/b"), "")
+        self.assertEqual(self._notif("A1", sid="a/b"), "skip:skippable_user")
+        self.assertFalse(os.path.exists(hooks._sessions_dir(self.tmpdir)))
+
+    def test_put_does_not_create_sessions_dir_and_ignores_empty(self):
+        self.assertFalse(hooks._put_prior_stash(self.tmpdir, "s1", "本文"))
+        self.assertFalse(os.path.exists(hooks._sessions_dir(self.tmpdir)))
+        os.makedirs(hooks._sessions_dir(self.tmpdir))
+        self.assertFalse(hooks._put_prior_stash(self.tmpdir, "s1", ""))
+        self.assertFalse(os.path.exists(self._stash()))
+        self.assertTrue(hooks._put_prior_stash(self.tmpdir, "s1", "本文"))
+        with open(self._stash(), encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["text"], "本文")
+        self.assertIsInstance(data["ts"], float)
+        self.assertEqual(hooks._take_prior_stash(self.tmpdir, "s1"), "本文")
+
+    def test_put_unwritable_returns_false(self):
+        os.makedirs(hooks._sessions_dir(self.tmpdir))
+        with mock.patch("builtins.open", _selective_open_failure(hooks._sessions_dir(self.tmpdir))):
+            self.assertFalse(hooks._put_prior_stash(self.tmpdir, "s1", "本文"))
+
+    def test_debug_log_has_lengths_and_text_only_at_level_2(self):
+        from raiya import debuglog
+
+        self._notif("A1 の報告")
+        with open(os.path.join(self.tmpdir, "debug"), "w", encoding="utf-8") as f:
+            f.write("1")
+        self._recall("次の依頼です")
+        hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "A2"}, self.tmpdir, debug_level=1)
+        ev = [e for e in debuglog.read_events(self.tmpdir) if e.get("event") == "stop"][-1]
+        self.assertEqual(ev["prior_len"], len("A1 の報告"))
+        self.assertEqual(ev["stashed_len"], 0)
+        self.assertNotIn("prior_assistant_text", ev)
+        # 置いた stop
+        self._recall("/foo")
+        hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "スラッシュ返答"}, self.tmpdir, debug_level=1)
+        ev = [e for e in debuglog.read_events(self.tmpdir) if e.get("event") == "stop"][-1]
+        self.assertEqual((ev["prior_len"], ev["stashed_len"]), (0, len("スラッシュ返答")))
+        # level 2 だけ本文
+        self._recall("次の依頼です 2")
+        hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "A3"}, self.tmpdir, debug_level=2)
+        ev = [e for e in debuglog.read_events(self.tmpdir) if e.get("event") == "stop"][-1]
+        self.assertEqual(ev["prior_assistant_text"], "スラッシュ返答")
+
+
+class TestPreparePrior(unittest.TestCase):
+    def test_prepare_prior(self):
+        from raiya.hooks.core import TRUNCATE_LIMIT, prepare_prior
+
+        for bad in (None, 5, ["x"], b"x"):
+            self.assertEqual(prepare_prior(bad), ("", False))
+        self.assertEqual(prepare_prior("  \n本文 \n"), ("本文", False))
+        self.assertEqual(prepare_prior("<private>秘</private>"), ("", False))
+        self.assertEqual(prepare_prior(" 前<private>秘</private>後 "), ("前後", False))
+        text, truncated = prepare_prior("あ" * (TRUNCATE_LIMIT + 1))
+        self.assertTrue(truncated)
+        self.assertIn("<elided 1 chars>", text)
+
+
 if __name__ == "__main__":
     unittest.main()
