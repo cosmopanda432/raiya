@@ -68,7 +68,7 @@ PRIOR_ASSISTANT_RULE = (
     "ユーザー発言として引用しないでください。\n"
 )
 # 統合プロンプトに載せる既存記録の上限 (層化 B5): 台帳の語に触れた種子の行数 / 群の見出しの行数。
-CONSOLIDATE_RELATED_MAX = 30
+CONSOLIDATE_RELATED_MAX = 50
 CONSOLIDATE_GROUPS_MAX = 20
 # 統合の応答に許す上限トークン数。propose (一往復・種子 0〜2 件) より大きく取る: 統合は
 # 窓 (最大 CONSOLIDATE_WINDOW_MAX 往復) から最大 CONSOLIDATE_MAX 件の性向を逐語 span 付きで

@@ -32,7 +32,7 @@ def _view(alaya, texts, projects=(P,), **kw):
 
 class TestConsolidationView(_StateCase):
     def test_constants(self):
-        self.assertEqual((CONSOLIDATE_RELATED_MAX, CONSOLIDATE_GROUPS_MAX), (30, 20))
+        self.assertEqual((CONSOLIDATE_RELATED_MAX, CONSOLIDATE_GROUPS_MAX), (50, 20))
 
     def test_related_uses_matched_condition_rule(self):
         eng = self.write([
@@ -70,6 +70,7 @@ class TestConsolidationView(_StateCase):
         self.assertEqual(sorted(s["id"] for s in v["related"]), [4, 5])
 
     def test_related_sorted_by_index_sort_key_stable_and_capped(self):
+        # 当たった縁の数が同じときの並び (違うときは下の test_r0_*)
         seeds = [_seed(i, ["alpha"], strength=1) for i in range(1, 8)]
         seeds.append(_seed(8, ["alpha"], strength=9))
         eng = self.write(seeds)
@@ -79,6 +80,90 @@ class TestConsolidationView(_StateCase):
         expected = sorted(seeds, key=alaya_mod._index_sort_key)[:3]
         self.assertEqual([s["id"] for s in v["related"]], [s["id"] for s in expected])
         self.assertEqual(v["related"][0]["id"], 8)
+
+    # --- R0: related の並び = (種類, -当たった縁の異なり語の数, クラス, -強度)、同点は倉庫の順 ---
+
+    def _related_ids(self, seeds, texts, **kw):
+        eng = self.write(seeds)
+        return [s["id"] for s in _view(eng.alaya, texts, **kw)["related"]]
+
+    def test_r0_more_matched_conditions_come_first_within_kind(self):
+        # 1 は 1 語、2 は 2 語で当たる。倉庫の順・強度では 1 が先でも 2 が先に来る。
+        ids = self._related_ids(
+            [_seed(1, ["alpha"], strength=9), _seed(2, ["alpha", "beta"], strength=1)], ["alpha beta"])
+        self.assertEqual(ids, [2, 1])
+
+    def test_r0_kind_order_beats_condition_count(self):
+        kinds = ["決定", "所在"]
+        first = sorted(kinds, key=alaya_mod._kind_rank)[0]
+        last = sorted(kinds, key=alaya_mod._kind_rank)[1]
+        ids = self._related_ids(
+            [_seed(1, ["alpha"], kind=last), _seed(2, ["alpha", "beta"], kind=last),
+             _seed(3, ["alpha"], kind=first)], ["alpha beta"])
+        self.assertEqual(ids, [3, 2, 1])
+
+    def test_r0_spelling_and_case_variants_count_once(self):
+        # 「Alpha」「ＡＬＰＨＡ」「alpha」は正規化すると同じ 1 語。2 は本当に 2 語。
+        ids = self._related_ids(
+            [_seed(1, ["Alpha", "ＡＬＰＨＡ", "alpha"]), _seed(2, ["alpha", "beta"])], ["alpha beta"])
+        self.assertEqual(ids, [2, 1])
+
+    def test_r0_unmatched_conditions_are_not_counted(self):
+        ids = self._related_ids(
+            [_seed(1, ["alpha", "zzz1", "zzz2"]), _seed(2, ["alpha", "beta"])], ["alpha beta"])
+        self.assertEqual(ids, [2, 1])
+
+    def test_r0_class_then_strength_then_store_order_when_count_ties(self):
+        ids = self._related_ids([
+            _seed(1, ["alpha"], sansho="依他起", strength=9),
+            _seed(2, ["alpha"], sansho="圓成實", strength=1),
+            _seed(3, ["alpha"], sansho="圓成實", strength=5),
+            _seed(4, ["alpha"], sansho="圓成實", strength=5),
+        ], ["alpha"])
+        self.assertEqual(ids, [3, 4, 2, 1])
+
+    def test_r0_class_sits_below_condition_count(self):
+        ids = self._related_ids([
+            _seed(1, ["alpha"], sansho="圓成實"),
+            _seed(2, ["alpha", "beta"], sansho="依他起"),
+        ], ["alpha beta"])
+        self.assertEqual(ids, [2, 1])
+
+    def test_r0_matches_each_seed_once(self):
+        calls = []
+        real = alaya_mod._matched_conditions
+
+        def spy(seed, texts_n, memo=None):
+            calls.append(seed["id"])
+            return real(seed, texts_n, memo)
+
+        eng = self.write([_seed(1, ["alpha"]), _seed(2, ["alpha", "beta"]), _seed(3, ["zzz"])])
+        with mock.patch.object(alaya_mod, "_matched_conditions", spy):
+            _view(eng.alaya, ["alpha beta"])
+        self.assertEqual(sorted(calls), [1, 2, 3])
+
+    def test_r0_default_related_max_is_50_and_reaches_prompt(self):
+        seeds = [_seed(i, ["alpha"]) for i in range(1, 56)]
+        eng = self.write(seeds)
+        v = _view(eng.alaya, ["alpha"])
+        self.assertEqual((len(v["related"]), v["related_total"]), (50, 55))
+        prompt = engine_mod._build_consolidate_prompt([], v)
+        self.assertEqual(prompt.count("| 縁: alpha"), 50)
+        self.assertIn("(他に 5 件)", prompt)
+
+    def test_r0_two_condition_seed_beyond_old_cap_is_shown(self):
+        seeds = [_seed(i, ["alpha"]) for i in range(1, 41)] + [_seed(41, ["alpha", "beta"])]
+        ids = self._related_ids(seeds, ["alpha beta"])
+        self.assertEqual(ids[0], 41)
+        self.assertEqual(len(ids), 41)
+
+    def test_r0_groups_cap_stays_20(self):
+        seeds = []
+        for g in range(25):
+            seeds += [_seed(2 * g + 1, ["g%d" % g, "h%d" % g]), _seed(2 * g + 2, ["g%d" % g, "h%d" % g])]
+        eng = self.write(seeds)
+        v = _view(eng.alaya, ["なし"])
+        self.assertEqual((len(v["groups"]), v["groups_total"]), (20, 25))
 
     def test_groups_cap_total_and_representative(self):
         seeds = []
@@ -265,7 +350,7 @@ class TestConsolidationReview(_StateCase):
             seeds += [_seed(1000 + 2 * g, ["g%d" % g, "h%d" % g]), _seed(1001 + 2 * g, ["g%d" % g, "h%d" % g])]
         eng = self.write(seeds)
         v = _view(eng.alaya, ["alpha"])
-        self.assertEqual((v["related_total"], v["groups_total"]), (30, 20))
+        self.assertEqual((v["related_total"], v["groups_total"]), (CONSOLIDATE_RELATED_MAX, CONSOLIDATE_GROUPS_MAX))
         prompt = engine_mod._build_consolidate_prompt([], v)
         self.assertNotIn("(他に", prompt)
 

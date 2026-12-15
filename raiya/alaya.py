@@ -2873,13 +2873,14 @@ class AlayaStore:
             if included
         ]
 
-    def consolidation_view(self, projects, texts, related_max=30, groups_max=20):
+    def consolidation_view(self, projects, texts, related_max=50, groups_max=20):
         """統合プロンプトの既存記録の入力 (層化 B5・読むだけ・何も書かない)。
 
         `projects`: 窓の project 集合 (None 含む)。`texts`: プロンプトに載る本文そのもの (呼び手が
         切り詰め済みで渡す)。`related`: 生きた (superseded でも取り下げ中でもない) ∧ project が合う ∧
         一致した縁が `_needed_conditions(kind)` 以上の種子 (発芽と同じ照合。強度・GERMINATION_MAX・
-        kind/クラスの門・双子・休眠は使わない)。`_index_sort_key` の安定ソートで先頭 `related_max` 件。
+        kind/クラスの門・双子・休眠は使わない)。並びは (kind → 当たった縁の異なり語の数の降順 → クラス → 強度降順)、同点は倉庫の順 (安定ソート)
+        で、先頭 `related_max` 件 (既定 50)。異なり語の数え方は `germination_sort_key` と同じ。
         `groups`: 生きた ∧ project が合う種子への `seed_groups` の先頭 `groups_max` 群 (群の並びのまま)。
         各群は群の dict の深いコピーに `rep` (構造上の代表の種子・stat はしない) を足したもの。
         戻り値: {"related", "related_total", "groups", "groups_total"}。深いコピーは返す分だけ。
@@ -2890,10 +2891,14 @@ class AlayaStore:
             if is_live(s) and _project_matches(s, projects) and kind_spec(_seed_kind(s)) is not None
         ]
         match_memo = {}
-        related = [
-            s for s in live if len(_matched_conditions(s, texts_n, match_memo)) >= _needed_conditions(_seed_kind(s))
-        ]
-        related.sort(key=_index_sort_key)
+        related = []
+        for s in live:
+            matched = _matched_conditions(s, texts_n, match_memo)
+            if len(matched) >= _needed_conditions(_seed_kind(s)):
+                n = len({sansho._n(c).lower() for c in matched})
+                related.append(((_kind_rank(_seed_kind(s)), -n) + sansho.sansho_sort_key(s), s))
+        related.sort(key=lambda pair: pair[0])
+        related = [s for _, s in related]
         groups, by_seed = _seed_groups_by_seed(live)
         shown_groups = []
         for gi, g in enumerate(groups[:groups_max]):

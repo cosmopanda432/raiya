@@ -82,7 +82,7 @@ report = engine.audit()
 # 呼び出し時に遅延 import される)
 proposals = engine.propose(turn)
 
-# 統合: 台帳の未統合の窓 + 窓の語に触れる既存の記録 (最大 30 件) + 群の見出し (最大 20 群)
+# 統合: 台帳の未統合の窓 + 窓の語に触れる既存の記録 (最大 50 件) + 群の見出し (最大 20 群)
 #       -> 5 kind の提案 -> 三性ゲート -> 保存 (target_id は種子の # id だけ。群は target にならない)
 # (LLM を使う2つ目の動詞。窓が空なら backend を import すらしない)
 result = engine.consolidate()  # {"window": [1, 2, ...], "proposals": [...], "decisions": [...], "skipped": None}

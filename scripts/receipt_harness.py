@@ -1095,7 +1095,8 @@ def run_layered_harness():
            "other_project_in_text": ("他所" in r14["narrative"]) or (Q in r14["narrative"]),
            "none_project_global": r14n["circles"]["global"]})
 
-    # 15. 統合: 窓に触れた 31 件目の種子 (上位 30 の外) が related_total に入り、プロンプトに「(他に 1 件)」が出る
+    # 15. 統合 (上限の仕組みの確かめ。上限は引数で 30 を渡す = 本番の値 `CONSOLIDATE_RELATED_MAX` ではない):
+    #     窓に触れた 31 件目の種子 (上位 30 の外) が related_total に入り、プロンプトに「(他に 1 件)」が出る
     seeds15 = [s(i, ["語{:02d}".format(i)], kind="決定", sansho_class="圓成實") for i in range(1, 31)]
     seeds15.append(s(31, ["語31"], kind="決定", sansho_class="依他起", strength=1))   # 発芽しない強さでも関連には入る
     tmp15 = tempfile.mkdtemp(prefix="receipt_harness_ly_")
