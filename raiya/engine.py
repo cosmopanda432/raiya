@@ -36,6 +36,7 @@ from .alaya import (
     withdrawal_basis_problem,
 )
 from .ledger import (
+    GATE_CUT,
     GATE_CUT_CHAR,
     LedgerTurn,
     _is_int,
@@ -58,6 +59,14 @@ CONSOLIDATE_MAX = 5           # 1 回の統合で採用する提案の上限
 # プロンプトが際限なく膨らんで二度と成功しなくなる。
 CONSOLIDATE_WINDOW_MAX = 10
 CONSOLIDATE_TURN_CHARS = 2000  # 統合プロンプトに載せる各往復の片側あたりの文字数上限
+# 台帳の欄 `prior_assistant_text` (Issue #23): 往復の利用者の発話のすぐ前に出て、台帳に書かれなかった assistant の言。
+# 統合プロンプトの往復の見出しに足す行の名と、その行が在るときだけ「規則:」の先頭に足す 1 項。
+PRIOR_ASSISTANT_LABEL = "直前のアシスタント"
+PRIOR_ASSISTANT_RULE = (
+    "- 「直前のアシスタント」は、その往復のユーザー発言の前にアシスタントが出した発言です"
+    " (ユーザーはそれに答えています)。引用するときの source は assistant です。"
+    "ユーザー発言として引用しないでください。\n"
+)
 # 統合プロンプトに載せる既存記録の上限 (層化 B5): 台帳の語に触れた種子の行数 / 群の見出しの行数。
 CONSOLIDATE_RELATED_MAX = 30
 CONSOLIDATE_GROUPS_MAX = 20
@@ -1004,6 +1013,8 @@ class MemoryEngine:
             texts = [gate_text(_truncate_for_prompt(_grounding(t))) for t in window] + [
                 gate_text(_truncate_for_prompt(t.assistant_text)) for t in window
             ]
+            # 欄 (直前のアシスタント) もプロンプトに載るので、関わる既存の記録を選ぶ本文に足す (欄の在る往復だけ)。
+            texts += [gate_text(_truncate_for_prompt(_prior_of(t))) for t in window if _prior_of(t)]
             view = self.alaya.consolidation_view(
                 projects, texts, related_max=CONSOLIDATE_RELATED_MAX, groups_max=CONSOLIDATE_GROUPS_MAX
             )
@@ -1168,7 +1179,9 @@ def _provenance_evidence(evidence, rows):
     """`seed_provenance` の根拠 1 件: 台帳の行 (または台帳外の往復のスナップショット) の本文で span を探す。
 
     本文は三性ゲートが読んだ欄: user は根拠欄 `grounding_text` (行に欄が無い=None なら `user_text`。
-    `""` は「根拠なし」のまま。`or` で user_text へ戻さない)、assistant は `assistant_text`。
+    `""` は「根拠なし」のまま。`or` で user_text へ戻さない)、assistant は `assistant_text` を先に見る。
+    span が `assistant_text` に無く、行の `prior_assistant_text` (str のとき) に在れば、その欄を読み、
+    `body_field` は `prior_assistant_text` になる。どちらにも無ければ `assistant_text` のまま。
     探すのは `sansho._n` 正規化後の文字列同士の完全一致 (ゲートと同じ。曖昧一致はしない)。
     """
     source = evidence.get("source")
@@ -1200,6 +1213,17 @@ def _provenance_evidence(evidence, rows):
         else:
             out["body_field"] = "assistant_text"
             body = row.get("assistant_text")
+            # span が assistant_text に無く、行の欄 (直前のアシスタント) に在るなら、出所はその欄。
+            prior = row.get("prior_assistant_text")
+            span_n = sansho._n(span)
+            if (
+                span_n
+                and isinstance(prior, str)
+                and span_n not in sansho._n(body if isinstance(body, str) else "")
+                and span_n in sansho._n(prior)
+            ):
+                out["body_field"] = "prior_assistant_text"
+                body = prior
     else:
         turn = evidence.get("turn") if isinstance(evidence.get("turn"), dict) else None
         if turn is None:
@@ -1387,11 +1411,33 @@ def _gate_window(window):
 
     長さ・順序・id は元の窓と同じ (= alaya.imprint の turn_index / ledger_id はそのまま
     台帳の行を指す。evidence が保存するのは ledger_id だけで、この差し替えた本文は残らない)。
+    欄 `prior_assistant_text` の在る往復では、欄を `GATE_CUT` を挟んで assistant の側の前に継ぐ
+    (境を跨ぐ span は接地しない)。
     """
-    return [
-        dataclasses.replace(t, user_text=gate_text(_grounding(t)), assistant_text=gate_text(t.assistant_text))
-        for t in window
-    ]
+    return [_gate_turn(t) for t in window]
+
+
+def _prior_of(turn):
+    """往復の台帳の欄 `prior_assistant_text` (空でない str ならそれ、ほかは "")。plain `Turn` は属性が無いので ""。"""
+    prior = getattr(turn, "prior_assistant_text", None)
+    return prior if isinstance(prior, str) and prior.strip() else ""
+
+
+def _with_prior(assistant_text, prior):
+    """ゲートの写しの assistant の本文: 欄が在れば `欄 + GATE_CUT + 本文` (境を跨ぐ span を接地させない)。"""
+    return prior + GATE_CUT + assistant_text if prior else assistant_text
+
+
+def _gate_turn(t):
+    """ゲートの窓の往復 1 件の写し: user (根拠本文) と assistant に `gate_text` を掛け、
+    欄 `prior_assistant_text` が在れば欄にも掛けて assistant の側の前に継ぎ、写しの欄にも入れる。
+    """
+    changes = {"user_text": gate_text(_grounding(t)), "assistant_text": gate_text(t.assistant_text)}
+    prior = gate_text(_prior_of(t))
+    if prior:
+        changes["assistant_text"] = _with_prior(changes["assistant_text"], prior)
+        changes["prior_assistant_text"] = prior
+    return dataclasses.replace(t, **changes)
 
 
 def _imprint_gate_turn(t):
@@ -1413,6 +1459,13 @@ def _imprint_gate_turn(t):
     changes = {"user_text": user, "assistant_text": assistant}
     if hasattr(t, "grounding_text"):
         changes["grounding_text"] = user
+    if _prior_of(t):  # 欄にも `<private>` 除去を掛け、同じ継ぎ方 (private だけの欄は空 = 付けない)
+        prior = gate_text(strip_private(_prior_of(t)))
+        if prior.strip():
+            changes["assistant_text"] = _with_prior(assistant, prior)
+            changes["prior_assistant_text"] = prior
+        else:
+            changes["prior_assistant_text"] = None
     return dataclasses.replace(t, **changes)
 
 
@@ -1438,7 +1491,13 @@ def _quotes_gate_cut(proposal):
 def _blank_window(window):
     """本文を全て空にした窓 (長さ・順序・id は元のまま)。どの span も接地しないので、
     この窓で判定した提案は必ず遍計所執 (縁も接地しない)。"""
-    return [dataclasses.replace(t, user_text="", assistant_text="") for t in window]
+    blank = []
+    for t in window:
+        changes = {"user_text": "", "assistant_text": ""}
+        if hasattr(t, "prior_assistant_text"):  # 欄も空にする (写しの継ぎ目だけでなく属性も読ませない)
+            changes["prior_assistant_text"] = None
+        blank.append(dataclasses.replace(t, **changes))
+    return blank
 
 
 def _truncate_for_prompt(text, limit=CONSOLIDATE_TURN_CHARS):
@@ -1485,9 +1544,11 @@ def _build_consolidate_prompt(window, view):
     turn_blocks = []
     for t in window:
         project = getattr(t, "project", None)
+        prior = _prior_of(t)
+        prior_line = "{}: {}\n".format(PRIOR_ASSISTANT_LABEL, _truncate_for_prompt(prior)) if prior else ""
         turn_blocks.append(
-            "--- 往復 {} (project: {}) ---\nユーザー: {}\nアシスタント: {}".format(
-                t.id, project if isinstance(project, str) else "(無し)",
+            "--- 往復 {} (project: {}) ---\n{}ユーザー: {}\nアシスタント: {}".format(
+                t.id, project if isinstance(project, str) else "(無し)", prior_line,
                 _truncate_for_prompt(t.user_text), _truncate_for_prompt(t.assistant_text),
             )
         )
@@ -1506,6 +1567,7 @@ def _build_consolidate_prompt(window, view):
         '"polarity": "善または不善または無記", '
         '"evidence": [{{"source": "user または assistant", "span": "台帳からの逐語引用"}}]}}]\n'
         "規則:\n"
+        "{prior_rule}"
         "- evidence.span は台帳のユーザー発言・アシスタント発言から一言一句そのまま引用してください"
         "(要約や言い換えは不可)。裏付けが無い記録は出力しないでください。ユーザー発言からの引用を優先してください。\n"
         "- ユーザー発言だけで記録の内容が裏付けられるときは、アシスタントの言い直し(同じ内容の復唱・要約)を evidence に加えないでください。"
@@ -1522,6 +1584,7 @@ def _build_consolidate_prompt(window, view):
     ).format(
         max=CONSOLIDATE_MAX, kind_guide=KIND_GUIDE, scope_guide=SCOPE_GUIDE, kind_field=KIND_JSON_FIELD,
         index="\n".join(related_lines), groups="\n".join(group_lines), turns="\n\n".join(turn_blocks),
+        prior_rule=PRIOR_ASSISTANT_RULE if any(_prior_of(t) for t in window) else "",
     )
 
 
