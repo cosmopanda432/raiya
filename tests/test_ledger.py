@@ -270,6 +270,56 @@ class TestLedgerProjectField(unittest.TestCase):
         self.assertIsNone(LedgerTurn(user_text="u", assistant_text="a").project)
 
 
+class TestPriorAssistantText(unittest.TestCase):
+    """Issue #23 T1: 台帳の行と LedgerTurn の任意の欄 `prior_assistant_text`。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.jsonl = os.path.join(self.tmpdir, "ledger.jsonl")
+        self.meta = os.path.join(self.tmpdir, "ledger_meta.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_append_writes_key_only_when_nonblank(self):
+        store = ledger_store_at(self.jsonl, self.meta)
+        store.append("u", "a", life=1, prior_assistant_text="P")
+        self.assertEqual(store.tail(1)[0]["prior_assistant_text"], "P")
+        for bad in (None, "", "  ", 123):
+            store.append("u", "a", life=1, prior_assistant_text=bad)
+            self.assertNotIn("prior_assistant_text", store.tail(1)[0], repr(bad))
+
+    def test_row_without_key_reads_none(self):
+        ledger_store_at(self.jsonl, self.meta)
+        add_ledger_body(self.tmpdir, json.dumps({"id": 1, "life": 1, "user_text": "旧", "assistant_text": "a"}), row_id=1)
+        add_ledger_body(self.tmpdir, json.dumps({"id": 2, "life": 1, "user_text": "型違い", "assistant_text": "a",
+                                                 "prior_assistant_text": ["x"]}), row_id=2)
+        store = ledger_store_at(self.jsonl, self.meta)
+        turns = store.unconsolidated()
+        self.assertEqual(store.count(), 2)  # 行は読み飛ばさない
+        self.assertEqual([t.prior_assistant_text for t in turns], [None, None])
+        self.assertIsNone(store.warning)
+
+    def test_row_with_blank_value_reads_none(self):
+        ledger_store_at(self.jsonl, self.meta)
+        add_ledger_body(self.tmpdir, json.dumps({"id": 1, "life": 1, "user_text": "u", "assistant_text": "a",
+                                                 "prior_assistant_text": "  \n"}), row_id=1)
+        store = ledger_store_at(self.jsonl, self.meta)
+        turns = store.unconsolidated()
+        self.assertEqual(store.count(), 1)
+        self.assertIsNone(turns[0].prior_assistant_text)
+        self.assertIsNone(store.warning)
+
+    def test_turn_carries_prior(self):
+        store = ledger_store_at(self.jsonl, self.meta)
+        store.append("利用者", "応答", life=1, grounding_text="根拠", prior_assistant_text="P")
+        store.commit()
+        t = store.unconsolidated()[0]
+        self.assertEqual(t.prior_assistant_text, "P")
+        self.assertEqual((t.user_text, t.assistant_text, t.grounding_text), ("利用者", "応答", "根拠"))
+        self.assertIsNone(LedgerTurn(user_text="u", assistant_text="a").prior_assistant_text)
+
+
 class TestGroundingTextHelpers(unittest.TestCase):
     """設計書 §10.6 処方 5/6/8: 記録/根拠の本文を作る純関数 (決定論)。"""
 

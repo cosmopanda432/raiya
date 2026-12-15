@@ -60,6 +60,9 @@ class LedgerTurn(sansho.Turn):
     # 往復が属する project (改修 5 §4.2: hook の cwd を git の最上位に正規化したもの)。
     # None = 欄が無い行・cwd が来なかった行・MCP/CLI の往復 (全域)。
     project: Optional[str] = None
+    # 利用者の発話のすぐ前の stop で、台帳に書かれなかった assistant の言 (Issue #23)。
+    # None = 欄が無い行・空白だけの行・str でない行。
+    prior_assistant_text: Optional[str] = None
 
 
 # --- 記録/根拠の本文を作る純関数 (設計書 §10.6 処方 5/6/8。決定論・標準ライブラリのみ) ---
@@ -301,11 +304,13 @@ class LedgerStore:
 
     # --- 追記 (KUN-1 剎那滅) ---
     def append(self, user_text, assistant_text, life, session_id=None, ts=None, grounding_text=None, project=None,
-               tool_refs=None):
+               tool_refs=None, prior_assistant_text=None):
         """1 往復を追記する。`grounding_text` は根拠本文 (None = 欄を書かない = user_text が根拠)。
         `project` は往復の属する project (str のときだけ欄を書く。改修 5 §4.2)。
         `tool_refs` (任意・list のときだけ欄を書く): tool が触れた所在 (file / command 名) だけ。
         公開 API 凍結 spec §3。形の検査は呼び出し側 (raiya-hook) が済ませ、台帳は渡された list を残すだけ。
+        `prior_assistant_text` (任意・str で strip() が空でないときだけ欄を書く): この往復の利用者の発話の
+        すぐ前に出た、台帳に書かれなかった assistant の言 (Issue #23)。
         剥がしの規則は呼び出し側 (engine.record_turn) が適用する: 台帳は渡された値を残すだけ。"""
         row = {
             "id": self.meta["next_id"],
@@ -325,6 +330,8 @@ class LedgerStore:
             row["project"] = project
         if isinstance(tool_refs, list):
             row["tool_refs"] = tool_refs
+        if isinstance(prior_assistant_text, str) and prior_assistant_text.strip():
+            row["prior_assistant_text"] = prior_assistant_text
         # 行は commit まで書かない (バッファ)。保存時に 1 往復 = 1 行で追記する (storage の flush)。
         self._pending_rows.append(row)
         self.meta["next_id"] += 1
@@ -385,6 +392,11 @@ class LedgerStore:
             life=r.get("life") or 0,
             grounding_text=r.get("grounding_text"),
             project=r.get("project"),
+            prior_assistant_text=(
+                r["prior_assistant_text"]
+                if isinstance(r.get("prior_assistant_text"), str) and r["prior_assistant_text"].strip()
+                else None
+            ),
         )
 
     @staticmethod

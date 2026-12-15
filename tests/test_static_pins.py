@@ -1552,7 +1552,7 @@ class TestPublicSurfaceIsPinned(unittest.TestCase):
     SIGNATURES = {
         "recall": "(self, text, context=None, project=None, session_start=False, session_id=None)",
         "imprint": "(self, turns, proposals, project=None)",
-        "record_turn": "(self, user_text, assistant_text, session_id=None, grounding_text=None, project=None, tool_refs=None)",
+        "record_turn": "(self, user_text, assistant_text, session_id=None, grounding_text=None, project=None, tool_refs=None, prior_assistant_text=None)",
         "consolidate": "(self, notes=None, debug=None)",
         "propose": "(self, turn, notes=None)",
         "introspect_material": "(self)",
@@ -4300,7 +4300,8 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
         "ledger.py": [
             ("LedgerStore", "_default_meta", "staticmethod(_default_meta)"), ("LedgerStore", "_normalize_row", "staticmethod(_normalize_row)"),
             ("LedgerTurn", "grounding_text", ": Optional[str] = None"), ("LedgerTurn", "id", ": int = 0"),
-            ("LedgerTurn", "life", ": int = 0"), ("LedgerTurn", "project", ": Optional[str] = None"),
+            ("LedgerTurn", "life", ": int = 0"), ("LedgerTurn", "prior_assistant_text", ": Optional[str] = None"),
+            ("LedgerTurn", "project", ": Optional[str] = None"),
         ],
         "manas.py": [("ManasStore", "_default_state", "staticmethod(_default_state)")],
         # Turn: frozen dataclass の欄 (注釈だけ)。

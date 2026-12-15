@@ -354,7 +354,7 @@ class MemoryEngine:
         return self._locked(_op, grant="imprint")
 
     def record_turn(self, user_text, assistant_text, session_id=None, grounding_text=None, project=None,
-                    tool_refs=None):
+                    tool_refs=None, prior_assistant_text=None):
         """往復を台帳に追記する (改修4 §3)。決定論。LLM は呼ばない。
 
         記録と根拠を分ける (設計書 §10.6 処方 5/6): `<private>…</private>` は user/assistant の
@@ -379,10 +379,14 @@ class MemoryEngine:
         本文ではないので `strip_private` はかけない (秘密の path を送らないのはホストの責任)。形の検査は
         呼び出し側 (raiya-hook record) が済ませる。
 
+        `prior_assistant_text`: この往復の利用者の発話のすぐ前の、台帳に書かれなかった assistant の言
+        (Issue #23。None・非 str・空白だけ = 欄を書かない)。str には `strip_private` をかける。
+
         戻り値: {"ledger_id": 払い出した行の id, "pending": 未統合の往復数}。
         """
         user_text = strip_private(user_text)
         assistant_text = strip_private(assistant_text)
+        prior = strip_private(prior_assistant_text) if isinstance(prior_assistant_text, str) else None
         if grounding_text is None:
             grounding = strip_pasted(user_text)
         else:
@@ -392,6 +396,7 @@ class MemoryEngine:
             ledger_id = self.ledger.append(
                 user_text, assistant_text, self.alaya.current_life, session_id, grounding_text=grounding,
                 project=project if isinstance(project, str) else None, tool_refs=tool_refs,
+                prior_assistant_text=prior,
             )
             return {"ledger_id": ledger_id, "pending": self.ledger.pending_count()}
 

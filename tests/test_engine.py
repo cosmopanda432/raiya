@@ -615,6 +615,24 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertIsNone(rows[1]["project"])
         self.assertEqual([t.project for t in eng.ledger.unconsolidated()], ["/home/dev/raiya", None])
 
+    def test_record_turn_strips_private_from_prior(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("u 本文", "a", "s", prior_assistant_text="前<private>秘</private>後")
+        self.assertEqual(eng.ledger.tail(1)[0]["prior_assistant_text"], "前後")
+        self.assertEqual(eng.ledger.unconsolidated()[0].prior_assistant_text, "前後")
+
+    def test_record_turn_without_prior_row_has_no_key(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("u 本文", "a", "s")
+        eng.record_turn("u 本文", "a", "s", prior_assistant_text=123)  # 非 str は欄を書かない
+        for row in eng.ledger.tail(2):
+            self.assertNotIn("prior_assistant_text", row)
+
+    def test_record_turn_private_only_prior_writes_no_key(self):
+        eng = MemoryEngine(state_dir=self.tmpdir)
+        eng.record_turn("u 本文", "a", "s", prior_assistant_text="<private>x</private>")
+        self.assertNotIn("prior_assistant_text", eng.ledger.tail(1)[0])
+
     def test_audit_reports_ledger_warning(self):
         """壊れた台帳の行を engine から観測する窓口が audit であること (CLI の起動時の警告も audit を呼ぶ、#17)。
 
