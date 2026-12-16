@@ -4,7 +4,7 @@ import しない (葉のモジュール。AST pin)。"""
 
 LANGUAGES = ("ja", "en")            # 和集合の順序。dict の反復順に頼らない
 ROLES = ("decision_reject", "workaround_cause", "preference_suffix", "user_correction", "decision_assert", "hearsay", "workaround_avoid", "self_stated_cause", "conjecture",
-         "decision_assert_in_sentence", "conjecture_in_sentence", "approval", "approval_negation", "approval_companion")
+         "decision_assert_in_sentence", "conjecture_in_sentence", "approval", "approval_negation", "approval_companion", "approval_condition")
 
 MARKERS = {
     "ja": {
@@ -61,6 +61,9 @@ MARKERS = {
         "approval_negation": ("ない", "ません", "まだ", "待って", "待て", "保留", "やめ", "止め", "だめ", "ダメ"),
         # 承認の相伴語 (Issue #22 R7・spec 2026-12-15-statement-unit-design §9): ja は ASCII の字を持てないので ()。語は en 表。
         "approval_companion": (),
+        # 承認の句の条件・限定の字 (Issue #25・spec 2026-12-16-listed-approval-design §2): 「、」で句に切った承認の判定 (`_approval_text_with_rest` の 2 段目) で、
+        # どの句にも無いことを求める。「コミットだけ」「push以外」のように承認が一部にしか掛からない句を、並べた承認と読まない。典拠なしの運用規則 (設計書 §3)。
+        "approval_condition": ("なら", "れば", "だけ", "のみ", "以外", "除"),
     },
     "en": {
         # 2026-11-26 測定 (spec 2026-11-26-en-marker-table-design §1.3・§5.6・裁定 9): rejected を外した (LongMemEval の user の 12 本から見た 4 本が受け身 = 決定でなかった。
@@ -112,6 +115,8 @@ MARKERS = {
         # 一緒に在るときだけ、_is_approval_text の ASCII の英字の残りの検査から ASCII の語の境つきで除く (「推奨でOK」)。
         # 単独の「ok」を入れない理由: 「どっちでもok…」(誤り) や「ok」だけの往復まで承認にしてしまうため。
         "approval_companion": ("ok",),
+        # 承認の句の条件・限定の字 (Issue #25): 英語の文の扱いは変えないので en は ()。
+        "approval_condition": (),
     },
 }
 

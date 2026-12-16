@@ -189,6 +189,7 @@ DECISION_ASSERT_IN_SENTENCE_MARKERS = markers.union("decision_assert_in_sentence
 APPROVAL_MARKERS = markers.union("approval")   # 承認の対: user の短い承認の語 (T1・spec 2026-11-27-ratified-decision-design §3.3)
 APPROVAL_NEGATION_MARKERS = markers.union("approval_negation")   # 承認の語の後ろにあれば承認にしない否定の語 (T5・spec §7.2 N3)
 APPROVAL_COMPANION_MARKERS = markers.union("approval_companion")   # ASCII でない承認の語と一緒のときだけ承認の文に添えられる語 (「推奨でOK」・Issue #22 R7)
+APPROVAL_CONDITION_MARKERS = markers.union("approval_condition")   # 「、」で切った承認の句に在れば並べた承認と読まない条件・限定の字 (Issue #25)
 APPROVAL_TURN_MAX_CHARS = 25   # 短い承認の往復の字数の上限 (工学の定数・測定書 §2.2。原典は決めない)
 CONJECTURE_IN_SENTENCE_MARKERS = markers.union("conjecture_in_sentence")   # 推量の印の文中一致の対の役 (R3b・描画のみ)
 # 注入索引の kind 別上限 (spec §6.3)。合計 30 = INDEX_MAX。再開点は索引に入れずセッション先頭で
@@ -1200,21 +1201,9 @@ def _non_question_remainder(text):
     return "\n".join(n[lo:hi] for lo, hi, question in pieces if not question)
 
 
-def _approval_row(text, conds):
-    """往復の user の本文 `text` が承認の往復か (Issue #22 T1・spec 2026-12-15-policy-change-design §4.1)。`conds` = 正規化・casefold 済みの
-    提案の縁。本文を文に切り、疑の文を除く。次のどちらかで真。(1) 残りの全体が `_is_approval_text` (先に見る)。(2) 残りの文のうち 1 つ以上が
-    単独で `_is_approval_text` で、それ以外の文をつないだもの (残余) が、g1 縁のどれも含まず、g2 訂正・却下・好みの印のどれも含まず、
-    g3 承認の否定の語のどれも含まず、g4 承認の語のどれも含まない。承認の文は残余に入れない。純関数。"""
-    if not isinstance(text, str):
-        return False
-    n, pieces = _sentence_pieces(text)
-    kept = [n[lo:hi] for lo, hi, question in pieces if not question]
-    if _is_approval_text("\n".join(kept)):
-        return True
-    approvals = [_is_approval_text(s) for s in kept]
-    if not any(approvals):
-        return False
-    rest = "\n".join(s for s, ok in zip(kept, approvals) if not ok)
+def _approval_rest_ok(rest, conds):
+    """承認の文・句を除いた残り `rest` (承認でない文・句をつないだもの) が、承認の語に並べて読める形か。g1 縁 (`conds` は正規化・casefold 済み)・
+    g2 訂正・却下・好みの印・g3 承認の否定の語・g4 承認の語 のどれも含まないとき真。純関数。"""
     folded = rest.casefold()
     if any(c in folded for c in conds):
         return False
@@ -1224,6 +1213,40 @@ def _approval_row(text, conds):
     if _has_marker(rest, APPROVAL_NEGATION_MARKERS):
         return False
     return not _has_marker(rest, APPROVAL_MARKERS)   # g4: 承認の文の外で承認の語に再び触れる (「no go」「go back」) は倒す
+
+
+def _approval_text_with_rest(text, conds):
+    """往復の user の本文・引用の `text` が承認か (Issue #22 T1・spec 2026-12-15-policy-change-design §4.1、Issue #25・spec 2026-12-16-listed-approval-design §2)。
+    `conds` = 正規化・casefold 済みの縁 (往復では提案の縁、`approval_only` では種子の縁)。往復の判定 (`_approval_row`)・対の利用者の span の検査・
+    `approval_only` が同じものを使う。本文を文に切り、疑の文を除く。次のどちらかで真。
+    1 段目 (先に見る): (1) 残りの全体が `_is_approval_text`。(2) 残りの文のうち 1 つ以上が単独で `_is_approval_text` で、承認でない文をつないだもの (残余) が
+    `_approval_rest_ok` (g1 縁・g2 訂正/却下/好み・g3 否定・g4 承認の語のどれにも当たらない)。
+    2 段目 (「、」を含む文があるときだけ): 残りの文をさらに「、」で句に切り、(a) 1 つ以上の句が単独で `_is_approval_text`、(b) どの句にも条件・限定の字
+    (`APPROVAL_CONDITION_MARKERS`) が無く、(c) 承認でない句をつないだ残余が `_approval_rest_ok` のとき真。上限 `APPROVAL_TURN_MAX_CHARS` は句ごとに効く。
+    1 段目が真なら必ず真 (今の判定が真のものは偽にならない)。計算量は本文の長さに線形 (文・句ごとに 1 回ずつ)。純関数。"""
+    if not isinstance(text, str):
+        return False
+    n, pieces = _sentence_pieces(text)
+    kept = [n[lo:hi] for lo, hi, question in pieces if not question]
+    if _is_approval_text("\n".join(kept)):
+        return True
+    approvals = [_is_approval_text(s) for s in kept]
+    if any(approvals) and _approval_rest_ok("\n".join(s for s, ok in zip(kept, approvals) if not ok), conds):
+        return True
+    if not any("、" in s for s in kept):
+        return False
+    clauses = [c.strip() for s in kept for c in s.split("、") if c.strip()]
+    clause_ok = [_is_approval_text(c) for c in clauses]
+    if not any(clause_ok):
+        return False
+    if any(_has_marker(c, APPROVAL_CONDITION_MARKERS) for c in clauses):
+        return False
+    return _approval_rest_ok("\n".join(c for c, ok in zip(clauses, clause_ok) if not ok), conds)
+
+
+def _approval_row(text, conds):
+    """往復の user の本文 `text` が承認の往復か (`_approval_text_with_rest` と同じ判定。往復の側の名)。純関数。"""
+    return _approval_text_with_rest(text, conds)
 
 
 def _assistant_parts(turn):
@@ -1243,8 +1266,8 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
     """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
     ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が縁を (疑の文を除いた残りに) 含み、それに続く同じ座の最初の往復
     (前の往復の推奨の形。先に見る)、または同じ往復 (前の同じ座の往復の assistant の本文に縁がある言い直しの形) の user の本文が
-    承認 (`_approval_row`: 短い承認の往復全体、または承認の文 + 縁・訂正・却下・好み・否定の印・承認の語を持たない別の文) で、その往復で接地する
-    user の span が承認の語であり、2 つの往復の project が同じとき当たる。
+    承認 (`_approval_row`: 短い承認の往復全体、または承認の文 + 縁・訂正・却下・好み・否定の印・承認の語を持たない別の文、または「、」で切った句 (Issue #25)) で、その往復で接地する
+    user の span が承認 (`_is_approval_text`、または縁つきの `_approval_text_with_rest`。Issue #25) であり、2 つの往復の project が同じとき当たる。
     座は `session_by_turn` (str 以外は None の 1 つの座。None なら全往復が 1 つの座)。純関数・何も書かない。"""
     turns = window if isinstance(window, (list, tuple)) else ()
     size = len(turns)
@@ -1301,7 +1324,7 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
                 if not isinstance(u, dict) or u.get("sansho") != "圓成實":
                     continue
                 u_span = _span_text(u) or ""
-                if _is_approval_text(u_span) and sansho.classify_sansho(
+                if (_is_approval_text(u_span) or _approval_text_with_rest(u_span, conds)) and sansho.classify_sansho(
                     u_span, turns[j].user_text, turns[j].assistant_text
                 ) == "圓成實":
                     return pos, j
@@ -1872,18 +1895,20 @@ def _approval_span_restates(span, conditions):
 def approval_only(seed):
     """承認の対の 決定 の種子か (spec 2026-11-27-ratified-decision-design §3.5・T3/T4 が共有)。読み時の派生・純関数 (evidences だけを読み、何も書かない)。
     kind が 決定 で、sansho が 依他起 で (圓成實 は対象外 = 受領書の fixture #36 の形)、source == "assistant" で span が空でない str の evidence があり、
-    種子の全 user span (`_is_user_span_evidence`) が 1 本以上あって、どれも `_is_approval_text` を満たし、かつ種子の縁を言い直していない (`_approval_span_restates`・T5 (a)) とき真。
+    種子の全 user span (`_is_user_span_evidence`) が 1 本以上あって、どれも承認で (`_is_approval_text` か `_approval_text_with_rest` (縁 = 種子の縁)・Issue #25)、かつ種子の縁を言い直していない (`_approval_span_restates`・T5 (a)) とき真。
     承認の対は言い直しの無い許可だけを受けるので、中身のある user の span を 1 本でも持つ種子は偽。"""
     if not isinstance(seed, dict) or seed_kind(seed) != "決定" or seed.get("sansho") != "依他起":
         return False
     evidences = seed.get("evidences")
     if not isinstance(evidences, (list, tuple)):
         return False
+    conds = [sansho._n(c).casefold() for c in (seed.get("conditions") if isinstance(seed.get("conditions"), (list, tuple)) else []) if isinstance(c, str)]
+    conds = [c for c in conds if c.strip()]   # `_approval_pair` と同じ形 (正規化・casefold・空白だけは除く)
     assistant = False
     users = False
     for e in evidences:
         if _is_user_span_evidence(e):
-            if not _is_approval_text(e["span"]) or _approval_span_restates(e["span"], seed.get("conditions")):
+            if not (_is_approval_text(e["span"]) or _approval_text_with_rest(e["span"], conds)) or _approval_span_restates(e["span"], seed.get("conditions")):
                 return False
             users = True
         elif isinstance(e, dict) and e.get("source") == "assistant" and isinstance(e.get("span"), str) and e["span"]:

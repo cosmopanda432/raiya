@@ -652,11 +652,26 @@ class TestApprovalSentenceUnit(_Base):
         self.assertEqual(self._imprint(text)["kind"], "性向")
 
     def test_single_long_approval_sentence_is_not_approval(self):
-        text = "推奨でGOです、あとで章立ての件も含めて詳しく検討して結果を共有してください"
+        text = "推奨でGOですあとで章立ての件も含めて詳しく検討して結果を共有してください"
         self.assertGreater(len(text), alaya.APPROVAL_TURN_MAX_CHARS)
         self.assertEqual(len(alaya._sentence_pieces(text)[1]), 1)
+        self.assertNotIn("、", text)
         self.assertIsNone(self._pair(text))
         self.assertEqual(self._imprint(text)["kind"], "性向")
+
+    def test_comma_joined_approval_clause_pairs_like_period_joined(self):
+        # Issue #25 乙: 「、」でも句に切るので、「、」で続けた形は「。」で切った形と同じ扱い (#22 T1 の時点では承認でなかった)
+        comma = "推奨でGOです、あとで章立ての件も含めて詳しく検討して結果を共有してください"
+        period = comma.replace("、", "。")
+        self.assertGreater(len(comma), alaya.APPROVAL_TURN_MAX_CHARS)
+        self.assertEqual(len(alaya._sentence_pieces(comma)[1]), 1)
+        self.assertEqual(len(alaya._sentence_pieces(period)[1]), 2)
+        self.assertEqual(self._pair(comma), (1, 1))
+        self.assertEqual(self._pair(comma), self._pair(period))
+        r = self._imprint(comma)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+        self.assertEqual(self._imprint(period)["kind"], "決定")
 
     def test_whole_turn_approval_still_pairs_even_if_sentence_rule_would_not(self):
         # P1: 残りの全体が承認なら今までどおり真。残余が縁を含む (g1 で倒れる形) でも全体の枝が先に立つ
@@ -952,6 +967,138 @@ class TestApprovalCompanion(_Base):
     def test_restates_still_true_for_real_condition(self):
         self.assertTrue(alaya._approval_span_restates("推奨でOK SQLite", ["SQLite"]))
         self.assertFalse(alaya._approval_span_restates("推奨でOK", ["OK"]))
+
+
+class TestListedApproval(_Base):
+    """Issue #25 (spec 2026-12-16-listed-approval-design §2・§7): 並べて承認した往復。往復の判定と利用者の引用の検査が同じ
+    `_approval_text_with_rest` を使い (甲)、承認の文を「、」でも句に切る (乙)。会話の本文は入れず、作例だけ。"""
+
+    LIST_GO = "AとBを並べる、両方GO"   # 英字の句 + 承認の句
+    FIVE_GO = "設計・実装・テスト・文書・検収の5つを並べ、5つともGO"   # 25 字を超える。句ごとの上限
+    ISSUE_GO = "推奨でGO、raiya-pi #15も閉じて"
+    TRUE_TURNS = (LIST_GO, FIVE_GO, ISSUE_GO)
+    FALSE_TEXTS = (
+        "no go", "go back", "shipper GO", "push以外、全部GO", "3つとも推奨でよければ、まとめてxで直す",
+        "設計とpush、保留", "xはやらない、BはGO",
+    )
+
+    def _pair_for(self, user_text, span=None):
+        window = [_turn("どうしますか", RECOMMEND, 1), _turn(user_text, "了解です", 2)]
+        return self.store.imprint(
+            window, _proposal([("assistant", RECOMMEND), ("user", span if span is not None else user_text)]))
+
+    def test_row_true_for_listed_forms(self):
+        self.assertGreater(len(self.FIVE_GO), alaya.APPROVAL_TURN_MAX_CHARS)
+        for t in self.TRUE_TURNS:
+            with self.subTest(t=t):
+                self.assertTrue(alaya._approval_row(t, []))
+                self.assertTrue(alaya._approval_text_with_rest(t, []))
+
+    def test_row_false_forms_stay_false(self):
+        for t in self.FALSE_TEXTS:
+            with self.subTest(t=t):
+                self.assertFalse(alaya._approval_row(t, []))
+
+    def test_condition_character_in_any_clause_blocks(self):
+        for w in alaya.APPROVAL_CONDITION_MARKERS:
+            with self.subTest(w=w):
+                self.assertFalse(alaya._approval_row("AとBを並べる%s、両方GO" % w, []))
+        self.assertEqual(alaya.APPROVAL_CONDITION_MARKERS, ("なら", "れば", "だけ", "のみ", "以外", "除"))
+        self.assertEqual(markers.MARKERS["en"]["approval_condition"], ())
+
+    def test_condition_in_question_sentence_is_not_counted(self):
+        self.assertTrue(alaya._approval_row("AとBを並べる、両方GO。進めるなら？", []))
+
+    def test_condition_found_in_remainder_blocks_row_and_quote(self):
+        # g1: 縁が承認でない句に在れば、往復も引用も偽 (縁なしなら真)
+        text = "AとBを並べる、docsを直して、両方GO"
+        self.assertTrue(alaya._approval_row(text, []))
+        self.assertTrue(alaya._approval_text_with_rest(text, []))
+        self.assertFalse(alaya._approval_row(text, ["docs"]))
+        self.assertFalse(alaya._approval_text_with_rest(text, ["docs"]))
+        r = self._pair_for(text)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+        store = self._store()
+        window = [_turn("どうしますか", RECOMMEND, 1), _turn(text, "了解です", 2)]
+        r = store.imprint(window, _proposal([("assistant", RECOMMEND), ("user", text)], conds=["SQLite", "docs"]))
+        self.assertNotIn(APPROVAL_PAIR_NOTE, r["reason"])   # 縁 docs が残りの句に在るので対は立たない
+
+    def test_existing_true_stays_true(self):
+        for t in ("GO", "推奨でGO", "推奨でOK", "A\nGO", "推奨でGO。別件で、READMEの章立てを見直してください。"):
+            with self.subTest(t=t):
+                self.assertTrue(alaya._approval_row(t, []))
+
+    def test_quote_of_listed_form_pairs_with_newline(self):
+        # 甲: 往復は承認でも、引用の「A 改行 GO」は今まで `_is_approval_text` で偽だった
+        self.assertFalse(alaya._is_approval_text("A\nGO"))
+        r = self._pair_for("A\nGO")
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_quote_of_comma_listed_form_pairs(self):
+        # 乙: 「、」で並べた形の引用も
+        r = self._pair_for(self.LIST_GO)
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_false_quotes_do_not_pair(self):
+        for t in self.FALSE_TEXTS:
+            with self.subTest(t=t):
+                store = self._store()
+                window = [_turn("どうしますか", RECOMMEND, 1), _turn(t, "了解です", 2)]
+                r = store.imprint(window, _proposal([("assistant", RECOMMEND), ("user", t)]))
+                self.assertEqual(r["kind"], "性向")
+
+    def test_approval_only_with_listed_quote(self):
+        seed = copy.deepcopy(PAIR)
+        seed["evidences"][1]["span"] = "A\nGO"
+        self.assertTrue(alaya.approval_only(seed))
+        seed["evidences"][1]["span"] = self.LIST_GO
+        self.assertTrue(alaya.approval_only(seed))
+
+    def test_approval_only_false_when_listed_quote_restates_condition(self):
+        seed = copy.deepcopy(PAIR)
+        seed["evidences"][1]["span"] = "A\n案3 GO"
+        self.assertFalse(alaya.approval_only(seed))   # 縁「案3」を言い直している
+        seed["evidences"][1]["span"] = "A\nGO"
+        seed["conditions"] = ["データベース", "案3", "A"]
+        self.assertFalse(alaya.approval_only(seed))   # 残りの文が縁「A」を含む (g1・縁は種子の conditions)
+
+    def test_quote_go_question_still_pairs(self):
+        # Q2: 引用の検査は `_is_approval_text(span)` を先に残す。「GO?」だけの span は疑の文として `_approval_text_with_rest` では偽だが、0fbb069 と同じく対が立つ
+        self.assertTrue(alaya._is_approval_text("GO?"))
+        self.assertFalse(alaya._approval_text_with_rest("GO?", []))
+        self.assertTrue(alaya._approval_row("GO?\nGO", []))
+        r = self._pair_for("GO?\nGO", span="GO?")
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_approval_only_true_for_go_question_span(self):
+        seed = copy.deepcopy(PAIR)
+        seed["evidences"][1]["span"] = "GO?"
+        self.assertTrue(alaya.approval_only(seed))
+
+    def test_later_listed_approval_row_repoints_pair(self):
+        # 今の挙動の固定 (最後の扱いは利用者の裁定)。後ろの往復「Aはやらず、GO」が新しく承認の往復になり、「前の往復の推奨の形」として先に当たるので、
+        # 言い直しの形 (2 往復目・強度 1) ではなく 3 往復目の承認と対になる (強度 2・user の ledger_id 3)。「。」で書いた形は 0fbb069 でも同じ結果。
+        restate = "案3 の SQLite で実装しました"
+        for third in ("Aはやらず、GO", "Aはやらず。GO"):
+            with self.subTest(third=third):
+                store = self._store()
+                window = [_turn("どうしますか", RECOMMEND, 1), _turn("GO", restate, 2), _turn(third, "", 3)]
+                r = store.imprint(window, _proposal([("assistant", restate), ("user", "GO")]))
+                self.assertEqual(r["kind"], "決定")
+                self.assertEqual(r["seed"]["strength"], 2)
+                self.assertEqual([e["ledger_id"] for e in r["seed"]["evidences"] if e["source"] == "user"], [3])
+
+    def test_long_body_is_linear(self):
+        # 往復ごとに呼ばれる。長い本文 (句 2 万) でも 2 乗にならない
+        import time
+        text = "、".join(["設計とpush"] * 20000) + "、両方GO"
+        t0 = time.perf_counter()
+        alaya._approval_row(text, [])
+        self.assertLess(time.perf_counter() - t0, 5.0)
 
 
 if __name__ == "__main__":
