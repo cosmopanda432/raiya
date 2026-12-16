@@ -351,19 +351,56 @@ def _int_round(evidence):
     return (life, lid)
 
 
+def _previous_generation(seed):
+    """前の世代の evidences (先頭 n 件) と、その世代の history の項。取れなければ None (`_previous_saying` は今の規則 (life) に倒す)。
+    最後の `reason == "superseded"` の項の `evidences_before` = n が整数 (bool 除く) で 0 < n <= evidences の件数のとき `(evidences[:n], 項)`。
+    `alaya.current_generation_evidences` と同じ境 (n 件目まで = 前の世代) を、前の側から読む。最後の superseded の項に欄が無ければ、
+    それより前の項は探さない (欄の無い旧い置き換えは今の規則のまま)。純関数・何も書かない。"""
+    history = seed.get("history")
+    evidences = seed.get("evidences")
+    if not isinstance(history, (list, tuple)) or not isinstance(evidences, (list, tuple)):
+        return None
+    last = None
+    for item in history:
+        if isinstance(item, dict) and item.get("reason") == "superseded":
+            last = item
+    if last is None:
+        return None
+    n = last.get("evidences_before")
+    if not isinstance(n, int) or isinstance(n, bool) or not 0 < n <= len(evidences):
+        return None
+    return list(evidences[:n]), last
+
+
 def _previous_saying(seed):
-    """札「前の言」(#151 P1, spec 2026-11-10-supersede-addition-design §7 規則 b)。`・前の言 (往復 M): <逐語>` または ""。
-    history に `reason == "superseded"` の項があるとき、最後のその項の `life` を L として、user 接地 evidence のうち
-    `life` が L より小さく、`life`・`ledger_id` とも整数 (bool 除く) のものの最も後の往復 (life, ledger_id) を取る。
+    """札「前の言」(#151 P1, spec 2026-11-10-supersede-addition-design §7 規則 b、Issue #26・spec 2026-12-16-previous-decision-design §5)。
+    `・前の言 (往復 M): <逐語>` または ""。
+    境 (乙): 最後の `reason == "superseded"` の項に整数 (bool 除く) の `evidences_before` = n が在り 0 < n <= evidences の件数なら、
+    前の世代 = evidences の先頭 n 件 (同じ life の中の置き換えでも取れる)。その中の user 接地 evidence のうち、`life`・`ledger_id` とも整数
+    (bool 除く) のものの最も後の往復 (life, ledger_id) を「前の往復」にする。取れなければ (欄が無い・壊れた・前の世代に該当なし) 今の規則:
+    最後の superseded の項の `life` を L として、`life` が L より小さい user 接地 evidence の最も後の往復 (欄の無い旧い置き換えだけ。
+    同じ life の中の旧い置き換えは札なし (既知の限界 (g)))。
     「最も後の往復」= evidence 順で最後に現れる該当 evidence の往復 (`_latest_user_evidences` と同じ読み。タプルの最大ではない)。
     同じ往復の user span を evidence 順に `SPAN_JOIN` で連結する (各 span は `_one_line`、同一は 1 回、連結側も同じ整数条件)。M = その `ledger_id`。
-    該当なし・L が整数でない・壊れた形は "" (例外を出さない)。同じ life の中の supersede は札なし (既知の限界 (g))。
+    甲: 境が取れ、前の世代だけを種子と見たとき (kind = 今の kind、sansho・conditions = その項) `approval_only` が真で、項の `content` が空でない str なら、
+    札の後ろに ` (承認した案の要約: <content を `_one_line` で畳んだもの>)` を添える (承認の語だけの逐語では何を採ったか読めないため)。
+    該当なし・L が整数でない・壊れた形は "" (例外を出さない)。
     選んだ往復が今描いている逐語の往復 (`_latest_user_evidences(seed)` の先頭) と等しいときも "" (前の言が今の逐語と同じ文になるのを防ぐ)。
     描画のみ: 台帳は読まず、種子は変更しない。`_latest_user_evidences` (一部問い・推量・見出しの判定) には混ぜない。"""
     history = seed.get("history")
     evidences = seed.get("evidences")
     if not isinstance(history, (list, tuple)) or not isinstance(evidences, (list, tuple)):
         return ""
+    generation = _previous_generation(seed)
+    if generation is not None:
+        scope, entry = generation
+        key = None
+        for evidence in scope:
+            rnd = _int_round(evidence)
+            if rnd is not None:
+                key = rnd
+        if key is not None:
+            return _previous_saying_text(seed, scope, key, entry)
     limit = None
     for item in history:
         if isinstance(item, dict) and item.get("reason") == "superseded":
@@ -377,17 +414,30 @@ def _previous_saying(seed):
             key = rnd
     if key is None:
         return ""
+    return _previous_saying_text(seed, evidences, key, None)
+
+
+def _previous_saying_text(seed, scope, key, entry):
+    """`_previous_saying` の文字列を組む。`scope` = 読む evidences、`key` = 前の往復 (life, ledger_id)、`entry` = 境が取れたときの history の項 (無ければ None)。"""
     shown = _latest_user_evidences(seed)
     if shown and (shown[0].get("life"), shown[0].get("ledger_id")) == key:
         return ""
     spans = []
-    for evidence in evidences:
+    for evidence in scope:
         if _int_round(evidence) != key:
             continue
         collapsed = _one_line(evidence["span"])
         if collapsed not in spans:
             spans.append(collapsed)
-    return "・前の言 (往復 {}): {}".format(key[1], SPAN_JOIN.join(spans))
+    saying = "・前の言 (往復 {}): {}".format(key[1], SPAN_JOIN.join(spans))
+    if entry is not None:
+        summary = entry.get("content")
+        previous = dict(seed, evidences=scope)   # 前の世代だけを種子と見る: kind = 今の kind、身分・縁 = その項 (`sansho` 欄は写すだけで、ゲートの出力でない値は書かない)
+        for field in ("sansho", "conditions"):
+            previous[field] = entry.get(field)
+        if isinstance(summary, str) and _one_line(summary) and approval_only(previous):
+            saying += " (承認した案の要約: {})".format(_one_line(summary))
+    return saying
 
 
 def _with_recency(line, seed):
