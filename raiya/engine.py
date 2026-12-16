@@ -26,6 +26,7 @@ from .alaya import (
     VALID_POLARITIES,
     WithdrawalRefused,  # noqa: F401 (再 export: raiya-correct が engine から取る)
     _absent_local_paths,
+    _approval_row,
     is_superseded,
     is_withdrawn,
     kind_spec,
@@ -66,6 +67,14 @@ PRIOR_ASSISTANT_RULE = (
     "- 「直前のアシスタント」は、その往復のユーザー発言の前にアシスタントが出した発言です"
     " (ユーザーはそれに答えています)。引用するときの source は assistant です。"
     "ユーザー発言として引用しないでください。\n"
+)
+# Issue #22 R8 (spec 2026-12-15-statement-unit-design「R8 の設計」): 1 つの承認 (「推奨どおり」) が複数の問いを裁いた窓で、記す役が 1〜2 本しか
+# 拾わず、方針が替わった裁定を落とす。窓に承認の往復 (`alaya._approval_row(user_text, [])` が真) が在るときだけ、「規則:」の欄の規則の次に足す 1 項。
+# 値を替える裁定を先に選ばせるのは、原典で確かめていない工学の選び (上限 CONSOLIDATE_MAX の中で何を落とすか)。承認の無い窓の指示文は変えない。
+APPROVAL_SPLIT_RULE = (
+    "- ユーザーの 1 つの承認が複数の裁定をまとめて採ったときは、裁定を 1 つずつ別々の 決定 として書いてください。"
+    "上の既存の記録の値を替える裁定があれば、それを最優先で選び、action を supersede にし target_id を付けてください。"
+    "「N 問とも推奨どおり」のように、採った中身を書かない 決定 は出力しないでください。\n"
 )
 # 統合プロンプトに載せる既存記録の上限 (層化 B5): 台帳の語に触れた種子の行数 / 群の見出しの行数。
 CONSOLIDATE_RELATED_MAX = 50
@@ -1568,6 +1577,7 @@ def _build_consolidate_prompt(window, view):
         '"evidence": [{{"source": "user または assistant", "span": "台帳からの逐語引用"}}]}}]\n'
         "規則:\n"
         "{prior_rule}"
+        "{split_rule}"
         "- evidence.span は台帳のユーザー発言・アシスタント発言から一言一句そのまま引用してください"
         "(要約や言い換えは不可)。裏付けが無い記録は出力しないでください。ユーザー発言からの引用を優先してください。\n"
         "- ユーザー発言だけで記録の内容が裏付けられるときは、アシスタントの言い直し(同じ内容の復唱・要約)を evidence に加えないでください。"
@@ -1585,6 +1595,7 @@ def _build_consolidate_prompt(window, view):
         max=CONSOLIDATE_MAX, kind_guide=KIND_GUIDE, scope_guide=SCOPE_GUIDE, kind_field=KIND_JSON_FIELD,
         index="\n".join(related_lines), groups="\n".join(group_lines), turns="\n\n".join(turn_blocks),
         prior_rule=PRIOR_ASSISTANT_RULE if any(_prior_of(t) for t in window) else "",
+        split_rule=APPROVAL_SPLIT_RULE if any(_approval_row(t.user_text, []) for t in window) else "",
     )
 
 

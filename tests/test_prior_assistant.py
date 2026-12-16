@@ -390,5 +390,101 @@ class TestGateCopyBodyElidedWithPrior(unittest.TestCase):
         self._check(engine._imprint_gate_turn(_turn(PRIOR, assistant=self.BODY)))
 
 
+class TestApprovalSplitRule(unittest.TestCase):
+    """Issue #22 R8 (spec 2026-12-15-statement-unit-design §「R8 の設計」): 窓に承認の往復 (`alaya._approval_row(user_text, [])` が真) が
+    1 つ以上在るときだけ、統合の指示文の「規則:」に `APPROVAL_SPLIT_RULE` を 1 項足す。欄の規則 (`PRIOR_ASSISTANT_RULE`) の次。
+    承認の無い窓の指示文は 1 字も変わらない (上の `test_prompt_without_prior_is_byte_identical` が固定)。"""
+
+    SPLIT = (
+        "- ユーザーの 1 つの承認が複数の裁定をまとめて採ったときは、裁定を 1 つずつ別々の 決定 として書いてください。"
+        "上の既存の記録の値を替える裁定があれば、それを最優先で選び、action を supersede にし target_id を付けてください。"
+        "「N 問とも推奨どおり」のように、採った中身を書かない 決定 は出力しないでください。\n"
+    )
+
+    @staticmethod
+    def _expected_without_rule(second_user):
+        """772805c の出力の写し (_BEFORE_TEMPLATE) の 2 往復目のユーザー発言だけ替えたもの。"""
+        return (
+            _BEFORE_TEMPLATE.replace("ユーザー: 次は docs を直して", "ユーザー: " + second_user)
+            .replace("@@KIND_GUIDE@@", engine.KIND_GUIDE)
+            .replace("@@SCOPE_GUIDE@@", engine.SCOPE_GUIDE)
+            .replace("@@KIND_JSON_FIELD@@", engine.KIND_JSON_FIELD)
+        )
+
+    def _window(self, second_user):
+        return [
+            LedgerTurn(user_text="検索は方式 B にします", assistant_text="了解です。実装します", id=1, project="/p/a"),
+            LedgerTurn(user_text=second_user, assistant_text="直しました", id=2, prior_assistant_text=None),
+        ]
+
+    def test_constant(self):
+        self.assertEqual(engine.APPROVAL_SPLIT_RULE, self.SPLIT)
+
+    def test_rule_shown_once_when_window_has_approval(self):
+        prompt = engine._build_consolidate_prompt(self._window("推奨でGO"), _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+        self.assertIn("規則:\n" + engine.APPROVAL_SPLIT_RULE + "- evidence.span は", prompt)
+
+    def test_rule_is_the_only_difference(self):
+        for user in ("推奨でGO", "推奨でOK", "GO"):
+            with self.subTest(user=user):
+                expected = self._expected_without_rule(user).replace(
+                    "規則:\n", "規則:\n" + self.SPLIT, 1)
+                self.assertEqual(engine._build_consolidate_prompt(self._window(user), _prompt_view()), expected)
+                self.assertEqual(
+                    engine._build_consolidate_prompt(self._window(user), _prompt_view()).replace(self.SPLIT, "", 1),
+                    self._expected_without_rule(user))
+
+    def test_rule_absent_when_no_approval(self):
+        for user in ("次は docs を直して", "ok", "どっちでもok", "推奨でgook"):
+            with self.subTest(user=user):
+                prompt = engine._build_consolidate_prompt(self._window(user), _prompt_view())
+                self.assertNotIn(engine.APPROVAL_SPLIT_RULE, prompt)
+                self.assertEqual(prompt, self._expected_without_rule(user))
+
+    def test_rule_after_prior_rule(self):
+        window = self._window("推奨でOK")
+        window[0] = dataclasses.replace(window[0], prior_assistant_text=PRIOR)
+        prompt = engine._build_consolidate_prompt(window, _prompt_view())
+        self.assertEqual(prompt.count(engine.PRIOR_ASSISTANT_RULE), 1)
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+        self.assertIn(
+            "規則:\n" + engine.PRIOR_ASSISTANT_RULE + engine.APPROVAL_SPLIT_RULE + "- evidence.span は", prompt)
+
+    def test_approval_in_later_turn_of_window_counts(self):
+        window = self._window("次は docs を直して") + [
+            LedgerTurn(user_text="推奨どおりok", assistant_text="a", id=3, prior_assistant_text=None)]
+        prompt = engine._build_consolidate_prompt(window, _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+
+    def test_rule_shown_for_approval_with_other_sentence(self):
+        # 承認の文 + 別の文の往復: `_approval_row` は真、`_is_approval_text` (往復全体) は偽
+        prompt = engine._build_consolidate_prompt(self._window("推奨どおり。次は docs を直して"), _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+
+    def test_rule_shown_when_residual_has_ascii(self):
+        # 縁を渡すと偽になる形 (残りの文「xを直して」が縁 x を含む)。縁は渡さない
+        prompt = engine._build_consolidate_prompt(self._window("推奨でGO。xを直して"), _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+
+    def test_approval_in_first_turn_only(self):
+        window = [
+            LedgerTurn(user_text="推奨でGO", assistant_text="a", id=1),
+            LedgerTurn(user_text="次は docs を直して", assistant_text="b", id=2),
+            LedgerTurn(user_text="検索は方式 B にします", assistant_text="c", id=3),
+        ]
+        prompt = engine._build_consolidate_prompt(window, _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+
+    def test_non_str_user_text_does_not_raise(self):
+        window = self._window("次は docs を直して")
+        window[1] = dataclasses.replace(window[1], user_text=None)
+        prompt = engine._build_consolidate_prompt(window, _prompt_view())
+        self.assertNotIn(engine.APPROVAL_SPLIT_RULE, prompt)
+        window.append(LedgerTurn(user_text="推奨でGO", assistant_text="a", id=3))
+        prompt = engine._build_consolidate_prompt(window, _prompt_view())
+        self.assertEqual(prompt.count(engine.APPROVAL_SPLIT_RULE), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
