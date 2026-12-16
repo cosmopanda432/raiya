@@ -188,6 +188,7 @@ APPROVAL_MARKERS = markers.union("approval")   # 承認の対: user の短い承
 APPROVAL_NEGATION_MARKERS = markers.union("approval_negation")   # 承認の語の後ろにあれば承認にしない否定の語 (T5・spec §7.2 N3)
 APPROVAL_COMPANION_MARKERS = markers.union("approval_companion")   # ASCII でない承認の語と一緒のときだけ承認の文に添えられる語 (「推奨でOK」・Issue #22 R7)
 APPROVAL_CONDITION_MARKERS = markers.union("approval_condition")   # 「、」で切った承認の句に在れば並べた承認と読まない条件・限定の字 (Issue #25)
+HOLD_MARKERS = markers.union("hold")   # 引用に在れば題を前の本文から借りない保留の語 (題の規則・spec 2026-12-16-topic-rule-design §7.5 の 1)
 APPROVAL_TURN_MAX_CHARS = 25   # 短い承認の往復の字数の上限 (工学の定数・測定書 §2.2。原典は決めない)
 CONJECTURE_IN_SENTENCE_MARKERS = markers.union("conjecture_in_sentence")   # 推量の印の文中一致の対の役 (R3b・描画のみ)
 # 注入索引の kind 別上限 (spec §6.3)。合計 30 = INDEX_MAX。再開点は索引に入れずセッション先頭で
@@ -337,12 +338,29 @@ def current_generation_evidences(seed):
     return list(evidences)
 
 
+def topic_outside_quotes(seed):
+    """札「話題は前の文から」(spec 2026-12-16-topic-rule-design §7.5 の 5) を付ける種子か。純関数・何も書かない (読み時の派生)。
+    種類が 決定 で、今の世代の引用 (`current_generation_evidences` の span。source は問わない) のどれにも、種子の縁が 1 語も無い (`sansho._n` + casefold の部分一致・
+    引用は問いの部分も含む) とき真。縁が無い (空白だけを含む) 種子・今の世代に引用が 1 本も無い種子は偽 (材料が無いのを「縁が無い」と数えない)。種子の欄だけを読み、提案の自称は読まない。"""
+    if not isinstance(seed, dict) or seed_kind(seed) != "決定":
+        return False
+    conds = _folded_conds(seed_conditions(seed))
+    quotes = [
+        sansho._n(e["span"]).casefold() for e in current_generation_evidences(seed)
+        if isinstance(e, dict) and isinstance(e.get("span"), str) and e["span"].strip()
+    ]
+    if not conds or not quotes:
+        return False
+    return not any(c in q for q in quotes for c in conds)
+
+
 # 所在 の形に使う URL (manas._place_text と共有する唯一の正規表現)。
 URL_RE = re.compile(r"https?://[^\s<>\"'「」()（）、。,\]}…]+")
 
 RESUME_HEARSAY_RECORD_ONLY = "再開点: 伝聞の言だけの提案は 再開点 を置き換えない"
 RESUME_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 再開点 は user の逐語に問いでない文と縁が要る"
 APPROVAL_PAIR_NOTE = "決定 の形: 承認の対 (assistant の推奨 + user の短い承認)"
+TOPIC_BORROWED_NOTE = "決定 の形: 題を前の本文から借りた (user の言に縁が無く、引用の問いの部分かその言が答えている本文に縁が在る)"
 PROMOTION_NOTE = "性向 の申告に断定の印: 決定 として受理"
 SELF_STATED_WORKAROUND_NOTE = "性向 の申告に 原因 → 回避 の形 (user の逐語): 回避策 として受理"
 PLACE_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 所在 は user の逐語に path か URL が要る"
@@ -499,6 +517,7 @@ def plant_precheck(window, proposal, seeds=None, exclude_id=None):
     -> (`seeds` が渡されたとき) 再開点 の新規は 圓成實 のみ (#101 B)。
     `seeds` = 現在の種子の列 (読むだけ)。`exclude_id` = この呼び出しの直後に取り下げる種子 id
     (取り下げ後の状態で判定するため生きた種子から除く)。`seeds` が None なら B は検査しない (状態を見ない)。
+    題の借用 (`TOPIC_BORROWED_NOTE`) も `_resolve_kind` が見る (人の置き換えの窓には `session_by_turn` が無く、`imprint` も渡さないので、両者の判定は同じ)。
     RP2b (#115) は写さない: この関数は人の置き換え (`replacement_for`) からしか呼ばれず、imprint 側が人の置き換えを除外するため
     (写すと「precheck が None ⇔ imprint が植える」が崩れる)。L も写さない。`_resolve_kind` は `allow_promotion=False` (imprint も置き換えでは昇格しない)。
     植わるなら None、植わらないなら理由の日本語文。窓は呼び出し側がゲート用に整えたもの。"""
@@ -1099,39 +1118,159 @@ def _remainder_from_offset(n_span, n, pieces, offset):
     return "\n".join(kept) if dropped else n_span
 
 
-def _decision_form_in_grounded_spans(grounded_spans, conditions, window=None):
-    """決定 の形 (spec 2026-10-30-decision-without-rejection §7 U と「疑の文の除外」)。純関数。圓成實 と判定された
-    span だけを見る (判定の無い str・圓成實 でない dict は数えない)。(i) その span の 1 本以上の疑の文を除いた残り
-    (下の (ii) と同じ残り) に却下側の印がある (H8 2026-11-27: 疑の文の中の却下の印は数えない)、または (ii) 1 本以上が 提案の縁 `conditions` の 1 語以上を含み、
-    かつ同じ span に好みの印が無い (断定の形)。(ii) は span から **疑の文** (窓の user の本文を文に分けたとき、
-    文末の記号列に ？/? を含む文) を除いた残りに当てる: 縁も好みの印も残りだけを見る。残りが空なら (ii) は
-    成り立たない。語の途中の **半角** 「?」(`https://x.io/a?b=1`・`foo?.bar`) は文末でなく、全角の「？」は常に文末。
-    `window` = ゲートが判定した窓 (`sansho.as_window` 済み。本文は `user_text` だけを読む = assistant の本文に現れ
-    ても数えない)。読む往復は span が接地した往復 (span dict の `turn_index`) と **同じ project** のもの
+def _folded_conds(conditions):
+    """縁を `sansho._n` + casefold に畳んだ list (str 以外・空白だけの縁は落とす。list/tuple でなければ [])。"""
+    conds = [sansho._n(c).casefold() for c in (conditions if isinstance(conditions, (list, tuple)) else []) if isinstance(c, str)]
+    return [c for c in conds if c.strip()]
+
+
+def _seats_of(window, session_by_turn=None):
+    """窓と同じ順の座の列 (`_approval_pair` の座・題の本文の座が共有する)。`session_by_turn` が無い・長さが窓と合わないときは
+    全往復が 1 つの座 (None)。str 以外の座は None の 1 つの座。純関数。"""
+    size = len(window) if isinstance(window, (list, tuple)) else 0
+    if session_by_turn is not None and len(session_by_turn) == size:
+        return [st if isinstance(st, str) else None for st in session_by_turn]
+    return [None] * size
+
+
+def _turn_project(turn):
+    """往復の project (str でなければ None。`_approval_pair`・`_window_project` と同じ比べ方)。"""
+    project = getattr(turn, "project", None)
+    return project if isinstance(project, str) else None
+
+
+def _answered_body(sp, window, seats):
+    """span `sp` (`evaluate_proposal` の span dict) が答えている本文 (正規化前の str。無ければ "")。純関数。
+    assistant の span (圓成實 でない) は、その引用が在る同じ本文: 欄 `prior_assistant_text` (`_assistant_parts` の 1 つめ) に在ればそれ、でなければ往復の自分の本文。
+    user の span (圓成實) は、その往復の前の本文 (`_assistant_parts` の 1 つめ)、無ければ同じ座 (`seats`) の直前の往復の自分の本文
+    (それより前の往復・別の座の往復・別 project の往復は読まない。直前の往復が別 project なら、さらに前へは探さず "")。
+    `turn_index` が使えない (無い・bool・範囲外) ときは ""。"""
+    turns = window if isinstance(window, (list, tuple)) else ()
+    i = sp.get("turn_index") if isinstance(sp, dict) else None
+    if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(turns):
+        return ""
+    prior, own = _assistant_parts(turns[i])
+    if sp.get("sansho") == "圓成實":
+        if prior:
+            return prior
+        earlier = next((p for p in range(i - 1, -1, -1) if seats[p] == seats[i]), None)
+        if earlier is None or _turn_project(turns[earlier]) != _turn_project(turns[i]):
+            return ""   # 同じ座の直前の往復が別 project なら、さらに前へは探さず借りない (承認の対と同じ project の比べ方)
+        return _assistant_parts(turns[earlier])[1]
+    if prior and sansho._n(_span_text(sp) or "") in sansho._n(prior):
+        return prior
+    return own
+
+
+def _topic_in_quote_or_body(sp, conds, window, seats):
+    """題の規則 (spec 2026-12-16-topic-rule-design §2): 縁 `conds` (`_folded_conds` 済み) の 1 語以上が、span `sp` の引用した文 (問いの部分も含む)、
+    またはその言が答えている本文 (`_answered_body`) に在れば真。照合は `sansho._n` + casefold の部分一致。縁が空なら偽。
+    決定の形の 2 つの判定 (利用者の断定の形 `_decision_form_how`・承認の対 `_approval_pair`) が、題を見るのにこの 1 つを使う。純関数。"""
+    if not conds:
+        return False
+    quote = sansho._n(_span_text(sp) or "").casefold()
+    if any(c in quote for c in conds):
+        return True
+    body = sansho._n(_answered_body(sp, window, seats)).casefold()
+    return any(c in body for c in conds)
+
+
+def _cannot_borrow_topic(sp, window):
+    """span `sp` の利用者の言が題を前の本文から借りられない言か (spec §7.5 の 1・§7.6 の 1)。純関数。
+    引用に承認の語 (`APPROVAL_MARKERS`)・「ok」(`APPROVAL_COMPANION_MARKERS`)・保留 (`HOLD_MARKERS`) のどれかを含めば真。
+    加えて、その引用が接地した往復 (`turn_index`) の user の本文の全体に、保留が在るか、承認の語を含むのに承認と読めない文 (`_is_approval_text` が偽) が 1 つでも在れば真
+    (往復の後半だけを引いた「もう少し考える」が、前半の「まだGOしない」を飛ばして題を借りるのを止める)。往復の「ok」だけでは止めない。
+    これらは承認の判定だけで見る (「no go」「go back」「push以外、全部GO」を題の借用から決定にしない)。`turn_index` が使えなければ引用だけを見る。"""
+    n = sansho._n(_span_text(sp) or "")
+    if _has_marker(n, APPROVAL_MARKERS) or _has_marker(n, APPROVAL_COMPANION_MARKERS) or _has_marker(n, HOLD_MARKERS):
+        return True
+    turns = window if isinstance(window, (list, tuple)) else ()
+    i = sp.get("turn_index") if isinstance(sp, dict) else None
+    if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(turns):
+        return False
+    text = getattr(turns[i], "user_text", None)
+    if not isinstance(text, str):
+        return False
+    whole, pieces = _sentence_pieces(text)
+    if _has_marker(whole, HOLD_MARKERS):
+        return True
+    return any(
+        _has_marker(whole[lo:hi], APPROVAL_MARKERS) and not _is_approval_text(whole[lo:hi]) for lo, hi, _q in pieces
+    )
+
+
+def _decision_form_how(grounded_spans, conditions, window=None, session_by_turn=None):
+    """決定 の形 (spec 2026-10-30-decision-without-rejection §7 U と「疑の文の除外」、題の規則 2026-12-16-topic-rule-design §2・§7.5)。純関数。
+    戻り値 "direct" (利用者の言に直に在る形) / "borrowed" (題を前の本文から借りた形) / None (どちらでもない)。
+    圓成實 と判定された span だけを見る (判定の無い str・圓成實 でない dict は数えない)。
+    "direct": (i) その span の 1 本以上の疑の文を除いた残り (下の (ii) と同じ残り) に却下側の印がある (H8 2026-11-27: 疑の文の中の却下の印は数えない)、または
+    (ii) 1 本以上が 提案の縁 `conditions` の 1 語以上を **疑の文を除いた残り** に含み、かつ同じ残りに好みの印が無い (断定の形)。残りが空なら (ii) は成り立たない。
+    語の途中の **半角** 「?」(`https://x.io/a?b=1`・`foo?.bar`) は文末でなく、全角の「？」は常に文末。
+    "borrowed" ("direct" が無いときだけ): 証は今のまま (残りが空でなく、残りに好みの印が無い) で、題だけを `_topic_in_quote_or_body` に求める
+    (縁が引用した文の問いの部分、またはその言が答えている本文に在る)。承認の語・「ok」・保留を引用に含む言、または引用が接地した往復の user の本文に保留・
+    承認と読めない承認の語の文が在る言は題を借りない (`_cannot_borrow_topic`・§7.6 の 1。その言は引用そのものの問いでない部分に縁が在れば "direct" のまま)。
+    言が答えている本文は、同じ project の往復に限る (`_answered_body`・§7.6 の 3)。
+    `window` = ゲートが判定した窓 (`sansho.as_window` 済み。本文は `user_text` だけを残りの判定に読む = assistant の本文に現れても残りには数えない。
+    題の本文だけは assistant の本文を読む)。残りを読む往復は span が接地した往復 (span dict の `turn_index`) と **同じ project** のもの
     (`_window_project` と同じ比べ方: str でなければ None。別 project の発話では救わない = 同依)。`turn_index` が
     使えない (無い・bool・範囲外) ときは窓の全往復。その往復の中で span 全体が疑の文の外に出ていれば、span 全体で
     判定する (問いの後で確定した「SQLite で行く？」→「やはり SQLite で行く」を落とさない)。無ければ往復ごとに
     最初の出現で残りを取り、どれかで (ii) が立てばよい。往復ごとに本文を 1 回だけ切る (線形)。`window` が窓でない・
     読める往復のどの user の本文にも span が見つからないときは、span 自身 (改行を残した生の span) を文に分ける。
-    照合は `sansho._n` で正規化した span に当て、縁は `sansho._n` + casefold (`form_in_user_spans_for_kind` と同じ)。"""
-    conditions = conditions if isinstance(conditions, (list, tuple)) else []
-    conds = [sansho._n(c).casefold() for c in conditions if isinstance(c, str)]
-    conds = [c for c in conds if c.strip()]   # 空白だけの縁はどの span にも一致させない
+    照合は `sansho._n` で正規化した span に当て、縁は `sansho._n` + casefold (`form_in_user_spans_for_kind` と同じ)。
+    `session_by_turn` = 窓と同じ順の座 (題の本文の座。無い・長さが合わないときは全往復が 1 つの座)。"""
+    conds = _folded_conds(conditions)
 
     def holds(remainder):
         folded = remainder.casefold()
         return any(c in folded for c in conds) and not _has_marker(remainder, PREFERENCE_SUFFIXES)
 
     remainders_of = _span_remainders_fn(window)
+    candidates = []
     for sp in grounded_spans:
         if not (isinstance(sp, dict) and sp.get("sansho") == "圓成實"):
             continue
         remainders = remainders_of(sp)   # span ごとに 1 回だけ (往復ごとの本文の切りはキャッシュ済み)
         if any(_has_marker(r, DECISION_REJECT_MARKERS) for r in remainders):
-            return True
+            return "direct"
         if any(holds(r) for r in remainders):
-            return True
-    return False
+            return "direct"
+        candidates.append((sp, remainders))
+    turns = window if isinstance(window, (list, tuple)) else ()
+    seats = None
+    for sp, remainders in candidates:
+        if _cannot_borrow_topic(sp, turns):
+            continue
+        if not any(r.strip() and not _has_marker(r, PREFERENCE_SUFFIXES) for r in remainders):
+            continue
+        if seats is None:
+            seats = _seats_of(turns, session_by_turn)
+        if _topic_in_quote_or_body(sp, conds, turns, seats):
+            return "borrowed"
+    return None
+
+
+def _decision_form_in_grounded_spans(grounded_spans, conditions, window=None, session_by_turn=None):
+    """決定 の形が (直に言った形か、題を前の本文から借りた形で) 在るか。`_decision_form_how` が None でないとき真。純関数。規則は `_decision_form_how` の docstring のとおり。"""
+    return _decision_form_how(grounded_spans, conditions, window, session_by_turn) is not None
+
+
+def _topic_bodies(spans, window, session_by_turn=None, user_side=True):
+    """値の食い違い (VD) の「言った」側に足す、題を見た本文の list (`_answered_body`・重複は 1 つ)。`user_side` が真 (題を借りた決定) なら
+    圓成實 の span のうち題を借りられるもの (`_cannot_borrow_topic` が偽) の本文、偽 (承認の対) なら assistant の span (圓成實 でない) の本文。純関数。
+    呼び手 (`imprint._vd_of`) は、旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときはこの本文を読まない (§7.6 の 2)。"""
+    turns = window if isinstance(window, (list, tuple)) else ()
+    seats = _seats_of(turns, session_by_turn)
+    bodies = []
+    for sp in spans or ():
+        if not isinstance(sp, dict) or (sp.get("sansho") == "圓成實") != user_side:
+            continue
+        if user_side and _cannot_borrow_topic(sp, turns):
+            continue
+        body = _answered_body(sp, turns, seats)
+        if body.strip() and body not in bodies:
+            bodies.append(body)
+    return bodies
 
 
 def _is_approval_text(text):
@@ -1262,7 +1401,8 @@ def _assistant_parts(turn):
 
 def _approval_pair(spans, conditions, window, session_by_turn=None):
     """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
-    ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が縁を (疑の文を除いた残りに) 含み、それに続く同じ座の最初の往復
+    ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が題を持ち (縁が、引用した文 (問いの部分も含む) か、その引用が在る同じ本文に在る。
+    `_topic_in_quote_or_body`・spec 2026-12-16-topic-rule-design §2)、それに続く同じ座の最初の往復
     (前の往復の推奨の形。先に見る)、または同じ往復 (前の同じ座の往復の assistant の本文に縁がある言い直しの形) の user の本文が
     承認 (`_approval_row`: 短い承認の往復全体、または承認の文 + 縁・訂正・却下・好み・否定の印・承認の語を持たない別の文、または「、」で切った句 (Issue #25)) で、その往復で接地する
     user の span が承認 (`_is_approval_text`、または縁つきの `_approval_text_with_rest`。Issue #25) であり、2 つの往復の project が同じとき当たる。
@@ -1271,14 +1411,10 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
     size = len(turns)
     if not size or not isinstance(spans, (list, tuple)):
         return None
-    conds = [sansho._n(c).casefold() for c in (conditions if isinstance(conditions, (list, tuple)) else []) if isinstance(c, str)]
-    conds = [c for c in conds if c.strip()]
+    conds = _folded_conds(conditions)
     if not conds:
         return None
-    if session_by_turn is not None and len(session_by_turn) == size:
-        seats = [st if isinstance(st, str) else None for st in session_by_turn]
-    else:
-        seats = [None] * size
+    seats = _seats_of(turns, session_by_turn)
 
     def project_of(index):
         project = getattr(turns[index], "project", None)
@@ -1298,7 +1434,7 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
         if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < size:
             continue
         raw = _span_text(sp) or ""
-        if not any(c in _non_question_remainder(raw).casefold() for c in conds):
+        if not _topic_in_quote_or_body(sp, conds, turns, seats):   # 題: 引用 (問いの部分も含む) か同じ本文に縁が在る (spec 2026-12-16-topic-rule-design §2)
             continue
         prior_i, own_i = _assistant_parts(turns[i])
         norm = sansho._n(raw)
@@ -2053,10 +2189,14 @@ def _resolve_kind(proposal, grounded_spans=(), conditions=(), window=None, allow
     **疑の文** (窓の user の本文を文に分けたとき文末の記号列に ？/? を含む文) を除いた残りで判定する (spec 同 §7「疑の文の
     除外」。(i) も同じ残りに当てる = H8 spec 2026-11-27-reject-marker-outside-doubt)。content の却下側の印は要らない (旧「両側必須」§11.6 / twin-seed-index spec §3.2 / 2026-10-30 spec §7 H は
     2026-10-30-decision-without-rejection §7 U で改訂)。どちらも無ければ 性向。content の好みの印の検査は残る。
+    どちらも無くても、承認の対 (`_approval_pair`・note = `APPROVAL_PAIR_NOTE`) か、題を前の本文から借りた形 (`_decision_form_how` の "borrowed"・note = `TOPIC_BORROWED_NOTE`) が
+    在れば 決定 のまま (題の規則・spec 2026-12-16-topic-rule-design: 縁が引用の問いの部分、またはその言が答えている本文に在り、残りは空でなく好みの印が無い。
+    承認の語・「ok」・保留を引用に含む言は借りない。引用が接地した往復の user の本文全体も見る = §7.6 の 1。前の本文は同じ project の往復に限る = §7.6 の 3。詳細は `_decision_form_how`)。
+判定の順は 直 → 承認の対 → 借りた形で、`session_by_turn` は題の本文と承認の対の座。
     既定 `grounded_spans=()` は「圓成實 の引用なし」= 決定 は 性向 に落ちる。判定の無い str 項目は 圓成實 と見なさない。
     `conditions` の既定 `()` は (ii) が成り立たない (= 却下側の印だけが頼り)。呼び出し側は
     `decision["grounded_conditions"]` を渡す。`window` = ゲートが判定した窓 (呼び出し側は評価に使った窓をそのまま
-    渡す)。span が接地した往復と同じ project の user の本文のどれかで疑の文の外に出る span は (ii) を満たしうる (別 project の本文は読まない。詳細は `_decision_form_in_grounded_spans`)。既定 None は span 自身を文に分ける。
+    渡す)。span が接地した往復と同じ project の user の本文のどれかで疑の文の外に出る span は (ii) を満たしうる (別 project の本文は読まない。詳細は `_decision_form_how`)。既定 None は span 自身を文に分ける。
     `grounded_spans` の要素は str か `evaluate_proposal` の span dict (`span`/`sansho`/`turn_index`)。
     回避策 の形の検査 (`_workaround_form_note`) は dict の 判定 を要するので、str だけだと 性向 に落ちる。
     #117: 申告が 性向 (欄の字面。欄なし・落とした 決定/回避策 は対象外) で `allow_promotion` なら `_promote_disposition`
@@ -2067,11 +2207,17 @@ def _resolve_kind(proposal, grounded_spans=(), conditions=(), window=None, allow
     if kind_spec(raw) is None:
         return None, "kind {!r} は VALID_KINDS に無いため却下".format(raw)
     content = proposal.get("content") or ""
-    pair_note = None
-    if raw == "決定" and not _decision_form_in_grounded_spans(grounded_spans, conditions, window):
-        if _approval_pair(grounded_spans, conditions, window, session_by_turn) is None:
-            return DEFAULT_KIND, "決定 に 圓成實 の引用の却下側の印も断定の形も無いため 性向 として受理"
-        pair_note = APPROVAL_PAIR_NOTE
+    form_note = None
+    if raw == "決定":
+        # 順は 直に言った形 → 承認の対 → 題を前の本文から借りた形 (直・対の注記は変えない)
+        how = _decision_form_how(grounded_spans, conditions, window, session_by_turn)
+        if how != "direct":
+            if _approval_pair(grounded_spans, conditions, window, session_by_turn) is not None:
+                form_note = APPROVAL_PAIR_NOTE
+            elif how == "borrowed":
+                form_note = TOPIC_BORROWED_NOTE
+            else:
+                return DEFAULT_KIND, "決定 に 圓成實 の引用の却下側の印も断定の形も無いため 性向 として受理"
     if raw == "回避策" and not _has_marker(content, WORKAROUND_CAUSE_MARKERS):
         return DEFAULT_KIND, "回避策 に原因の印が無いため 性向 として受理"
     if raw == "回避策":
@@ -2087,7 +2233,7 @@ def _resolve_kind(proposal, grounded_spans=(), conditions=(), window=None, allow
         return DEFAULT_KIND, "{} の文末が好みの形のため 性向 として受理".format(raw)
     if raw == DEFAULT_KIND and allow_promotion:
         return _promote_disposition(content, grounded_spans, conditions, window)
-    return raw, pair_note
+    return raw, form_note
 
 
 def _promote_disposition(content, grounded_spans, conditions, window):
@@ -3214,6 +3360,7 @@ class AlayaStore:
         # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
         # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
         approval_pair_only = kind_note == APPROVAL_PAIR_NOTE
+        topic_borrowed = kind_note == TOPIC_BORROWED_NOTE   # 題を前の本文から借りた 決定 (VD・EC2' が承認の対と同じ扱いにする)
         if approval_pair_only:
             pair = _approval_pair(decision["spans"], decision["grounded_conditions"], window, session_by_turn)
             if pair is not None:   # `_resolve_kind` が同じ引数で当てたので None にはならない
@@ -3442,7 +3589,9 @@ class AlayaStore:
 
         def _vd_of(seed):
             """VD (#3, spec 2026-11-28-value-conflict-merge-design §3.3): 決定 の提案 (人の置き換えを除く) の値の縁が旧い種子 `seed` の値の縁と食い違うか。
-            食い違う新の縁の列 (空 = 食い違わない)。ゲートの span・grounded・種子の縁だけを読み、提案の自称は読まない。1 回の imprint で種子ごとに 1 度だけ計算する。"""
+            食い違う新の縁の列 (空 = 食い違わない)。ゲートの span・grounded・種子の縁だけを読み、提案の自称は読まない。1 回の imprint で種子ごとに 1 度だけ計算する。
+            題を借りた決定・承認の対の提案は、題を見た本文 (`_topic_bodies`) も「言った」側に数える (題の規則・spec 2026-12-16-topic-rule-design §7.5 の 2)。
+            ただし旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときは本文を読まない (§7.6 の 2)。直に言った決定は今のまま。"""
             if kind != "決定" or replacement_for is not None:
                 return []
             sid = seed.get("id")
@@ -3454,9 +3603,17 @@ class AlayaStore:
                         if sp.get("sansho") == "圓成實":
                             said.extend(remainders_of(sp))
                             user.append(_span_text(sp) or "")
-                    sp_cache["vd"] = (_vd_conds(grounded), _vd_texts(said, user))
-                new_c, texts = sp_cache["vd"]
+                    bodies = (
+                        _topic_bodies(decision["spans"], window, session_by_turn, user_side=topic_borrowed)
+                        if topic_borrowed or approval_pair_only else []
+                    )
+                    sp_cache["vd"] = (_vd_conds(grounded), _vd_texts(said, user), _vd_texts(said + bodies, user) if bodies else None)
+                new_c, plain_texts, body_texts = sp_cache["vd"]
                 old_c = _vd_conds(seed_conditions(seed))
+                # 題を借りた決定・承認の対: 題を見た本文も「言った」側に数える (spec 2026-12-16-topic-rule-design §7.5 の 2)。user の逐語 (`user`) には足さない。
+                # ただし §7.6 の 2: 古い種子の値の縁 (数字を含む縁) の鍵がすべて新しい縁の鍵に在るなら読まない (同じ値の再承認に数字つきの縁が足されただけの併合を妨げない)。
+                reads_body = body_texts is not None and any(key not in new_c[0] for _s, key, _f in old_c[1])
+                texts = body_texts if reads_body else plain_texts
                 found = _vd_core(old_c, new_c, texts)
                 vd_cache[sid] = found
                 if found:
@@ -3703,7 +3860,8 @@ class AlayaStore:
             if sc_best is not None:
                 return _record_only(sc_best, _SC_NOTE.format(sc_best["id"]), "settled_match")
 
-        # EC2' (#119, spec 2026-10-31-resume-point-and-kind-name-design §7, EC6 = §9; EC9 #124): 新規の直前。user の span が無い、または user の span がどれも 所在・性向 の
+        # EC2' (#119, spec 2026-10-31-resume-point-and-kind-name-design §7, EC6 = §9; EC9 #124): 新規の直前。題を借りた 決定 (`topic_borrowed`) にも承認の対と同じに当てる
+        # (spec 2026-12-16-topic-rule-design §7.5 の 3。助ける側の span が無い提案は、下の indexes が空なので働かない)。user の span が無い、または user の span がどれも 所在・性向 の
         # 形を担わず (疑の文を除いた残りで判定。依頼文・問いだけ)、assistant の span が接地した往復に注入済みの種子と縁を共有する (復唱) なら植えず記録のみ。
         # 順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。人の置き換え・injected_by_turn なしでは効かない。user の span 0 本 (assistant だけ) の提案も
         # EC9 (#124, spec 2026-11-05-assistant-only-echo-new-design §8) で対象 (ec_user_spans が空 = (i) は成り立つ)。縁共有は min(2, 小さい側) のまま (例外 #148 (a): target_id が指す注入済みの種子 (action reinforce / supersede) だけ 1 語)。
@@ -3711,7 +3869,7 @@ class AlayaStore:
         if (
             injected_by_turn is not None
             and replacement_for is None
-            and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and approval_pair_only))
+            and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and (approval_pair_only or topic_borrowed)))
         ):
             # (i) は疑の文を除いた残りで判定する (EC6, spec §9): 圓成實 の span ごとに窓の user の本文で切った残りを文ごとに渡す
             # (文ごと = `sansho._n` が CJK 隣接の空白を消すので、連結すると縁が文境を跨いで一致しうる)。
@@ -3724,8 +3882,8 @@ class AlayaStore:
                 for piece in r.split("\n")
                 if piece.strip()
             ]
-            # T1: 承認の対の 決定 は、承認の span が形を担わないので (i) は真とみなす。
-            if approval_pair_only or not form_in_user_spans_for_kind(kind, ec_user_spans, grounded):
+            # T1: 承認の対の 決定 は、承認の span が形を担わないので (i) は真とみなす。題を借りた 決定 も、縁が user の逐語に無いので同じ (§7.5 の 3)。
+            if approval_pair_only or topic_borrowed or not form_in_user_spans_for_kind(kind, ec_user_spans, grounded):
                 # 接地した往復 = assistant の span (圓成實 でない span) の往復だけ (spec §5.3/§7「その span が接地した往復」)
                 indexes = [sp.get("turn_index") for sp in decision["spans"] if sp.get("sansho") != "圓成實"]
                 if indexes and all(i in injected_by_turn for i in indexes):

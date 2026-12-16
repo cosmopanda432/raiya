@@ -1126,7 +1126,7 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertEqual(recalled["seeds"], [])
         self.assertEqual(len(recalled["index"]), 1)
         self.assertIn("- 決定: A ではなく B にする (強度", recalled["narrative"])
-        self.assertIn("・要約: A ではなく B を採用・一部推定)", recalled["narrative"])
+        self.assertIn("・要約: A ではなく B を採用・一部推定・話題は前の文から)", recalled["narrative"])
         self.assertNotIn("(推定)", recalled["narrative"])
         self.assertEqual(eng.explain_recall("全く別の話題です")["narrative"], recalled["narrative"])
 

@@ -133,7 +133,7 @@ class TestKindShiftAndLabels(unittest.TestCase):
         self.assertEqual(lm2.label_counts(data, "P0"), {"decision": 1, "doubt_only": 0, "doubt_keep": 0, "conjecture": 0})
         only_question = [_q("l2", CIVIC_Q, "Civic", [[
             _t("user", "Should I sell the Civic? It is old.", True), _t("assistant", "ok", False)]])]
-        self.assertEqual(lm2.label_counts(only_question, "P0")["decision"], 0)
+        self.assertEqual(lm2.label_counts(only_question, "P0")["decision"], 1)   # 題の規則 (2026-12-16): 題が問いの文に在り、問いでない文 "It is old." が残る (旧: 0)
 
     def test_label_counts_doubt_only_and_conjecture(self):
         # 縁が問いの文にしか無い 決定 は残らないので、縁が答えの文に在り、別の縁が問いにしか無い形で doubt_only を立てる

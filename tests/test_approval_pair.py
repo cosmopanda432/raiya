@@ -170,10 +170,11 @@ class TestApprovalPair(_Base):
         self.assertEqual(r["kind"], "性向")
         self.assertNotIn(APPROVAL_PAIR_NOTE, r["reason"])
 
-    def test_assistant_span_without_condition_is_not_pair(self):
+    def test_assistant_span_with_condition_only_in_question_is_pair(self):
+        # 題の規則 (spec 2026-12-16-topic-rule-design §2): 縁が引用の問いの文にだけ在っても、引用した文に在る題として数える (旧: 性向)
         window = [_turn("どうしますか", "案3でよいですか？", 1), _turn("GO", "", 2)]
         r = self.store.imprint(window, _proposal([("assistant", "案3でよいですか？"), ("user", "GO")], conds=["案3"]))
-        self.assertEqual(r["kind"], "性向")
+        self.assertEqual(r["kind"], "決定")
 
     def test_declared_disposition_not_promoted_by_pair(self):
         r = self.store.imprint(self.prev_window(), _proposal(self.prev_evidence(), kind="性向"))
@@ -769,7 +770,7 @@ class TestPriorAssistantPair(_Base):
     def test_question_form_recommendation_in_prior(self):
         prior = "案3 で SQLite を使う方式でよいですか？"
         evidence = [("assistant", prior), ("user", "推奨でGO")]
-        self.assertIsNone(self._pair([self._row("推奨でGO", prior=prior)], evidence))
+        self.assertEqual(self._pair([self._row("推奨でGO", prior=prior)], evidence), (1, 0))   # 題の規則 (2026-12-16): 問いの文の題も数える (旧: None)
         statement = "案3 で SQLite を使う方式を推奨します。"
         self.assertEqual(self._pair([self._row("推奨でGO", prior=statement)], [("assistant", statement), ("user", "推奨でGO")]), (1, 0))
 

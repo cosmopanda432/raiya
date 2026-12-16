@@ -55,6 +55,7 @@ ROLE_CONSTANTS = {
     "approval_negation": "APPROVAL_NEGATION_MARKERS",
     "approval_companion": "APPROVAL_COMPANION_MARKERS",
     "approval_condition": "APPROVAL_CONDITION_MARKERS",
+    "hold": "HOLD_MARKERS",
 }
 
 # --- 候補の語 (§1.3・§5。casefold 形) ----------------------------------------------------------------

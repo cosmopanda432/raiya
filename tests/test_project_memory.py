@@ -704,8 +704,8 @@ class TestDecisionQuestionSentenceExcluded(_StoreCase):
     def test_multi_sentence_span_keeps_assertion_sentences(self):
         self.assertEqual(self._kind(self.THREE, self.THREE, ["PostgreSQL", "FastAPI", "Celery"]), "決定")
         self.assertEqual(self._resolve([self.THREE], ["PostgreSQL", "FastAPI", "Celery"])[0], "決定")
-        # 縁が疑の文にしか無ければ 性向
-        self.assertEqual(self._kind(self.THREE, self.THREE, ["Celery"]), "性向")
+        # 縁が疑の文にしか無くても、問いでない文が残り (証)、題が引用した文の問いの部分に在るので 決定 (題の規則 2026-12-16。旧: 性向)
+        self.assertEqual(self._kind(self.THREE, self.THREE, ["Celery"]), "決定")
         # 縁が文を跨いで一致しない (残りの文は区切って判定する)
         text = "We use foo\nMaybe q?\nbar ok"
         self.assertEqual(self._kind(text, text, ["foo"], assistant_text="foo bar"), "決定")
@@ -1644,7 +1644,7 @@ class TestInjectionFrame(unittest.TestCase):
         self._plant("統合は claude-cli で封じ込める", ["封じ込め"], "所在", project=RAIYA, source="assistant")
         r = self.eng.recall("decision 封じ込め", project=RAIYA)
         self.assertIn(GERMINATED_HEADER, r["narrative"])
-        self.assertIn("- 決定: A を採用し B は却下(強度1・要約: A を採用し B は却下)", r["narrative"])
+        self.assertIn("- 決定: A を採用し B は却下(強度1・要約: A を採用し B は却下・話題は前の文から)", r["narrative"])
         self.assertIn("- 所在(推定): 統合は claude-cli で封じ込める (強度1)", r["narrative"])  # 索引側 (発芽は閾値 2)
 
 

@@ -425,6 +425,7 @@ _KIND_LITERAL_SITE_ROWS = (
     # --- 決定 (§5.5 決定: 値の食い違い・部分交代・承認の対・疑・推量) ---
     ("alaya.py", "form_in_user_evidence", "決定", 1, "§5.5 決定: 印の表 (form_in_user_evidence)"),
     ("alaya.py", "form_in_user_evidence.holds", "決定", 1, "§5.5 決定: 疑の文 (form_in_user_evidence の内側)"),
+    ("alaya.py", "topic_outside_quotes", "決定", 1, "§5.5 決定: 札 話題は前の文から"),
     ("alaya.py", "_value_carriers", "決定", 1, "§5.5 決定: 値の食い違い (_value_carriers)"),
     ("alaya.py", "_twin_shadows", "決定", 1, "§5.5 決定: 双子の影 (_twin_shadows)"),
     ("alaya.py", "_ratified_components", "決定", 1, "§5.5 決定: 承認の対 (SPA)"),
