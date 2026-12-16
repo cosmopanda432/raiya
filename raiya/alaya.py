@@ -2,7 +2,7 @@
 
 LLM に一切依存しない純粋ロジック。種子の発芽・熏習を管理する。
 種子は削除も減衰もされない (KUN-3 恒隨轉。枯死は改修4 で撤去)。miss_streak は観測用。
-永続化は JSON ファイル (呼び出し側が state/alaya.json 等のパスを渡す)。
+永続化は sqlite (`storage.py` の backend が持つ。`AlayaStore()` は引数なしで作り、読み書きの区間は backend の `section()` が決める)。
 
 種子スキーマ (記憶機能設計書 §3.1):
     id           連番
@@ -53,10 +53,8 @@ imprint_log (熏習の決定を1提案=1行で記帳する追記専用ログ。�
     turn 欄は熏習した窓の形で 3 通り (plain Turn 1 件=従来のスナップショット / 全て台帳の
     往復={"ledger_ids": [...]} / それ以外={"turns": [スナップショット...]})
 
-波3 (raiya 独立リポ化) での変更: 記憶機能設計書§4.3「状態は RAIYA_STATE_DIR の JSON 2+1
-ファイル (alaya/manas/imprint_log)」に合わせ、imprint_log を alaya.json から**別ファイルへ
-分離**した (cosmicanalysis/Eight_Consciousness 版の波1〜2は同居していた。新規リポにつき
-移行ロジックは持たない)。`AlayaStore(path, imprint_log_path)` は両方必須。
+imprint_log は seeds・quarantine と同じ sqlite の `imprint_log` 表に追記する (`storage.py` の backend が持つ。JSON ファイルへの別ファイル分離は
+sqlite への移行 (#38) で無くなった)。`AlayaStore()` は引数なしで作る (パスは取らない)。
 """
 import bisect
 import collections
@@ -1428,6 +1426,22 @@ def _has_decision_assert_final(remainder):
     return False
 
 
+def _clause_spans(n, lo, hi, seps):
+    """文 `n[lo:hi]` を句に切った `[(始め, 終わり)]` (純関数)。区切りは `seps` の字 (「、,」か「、,・」)。数字に挟まれた `,` (桁区切り) は切らない。
+    区切りの後の空白は句の先頭から飛ばす。空の句は作らない。核による句の戻し・「と」での切り方は呼び手が行う。"""
+    parts, start = [], lo
+    for i in range(lo, hi):
+        if n[i] in seps and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
+            if i > start:
+                parts.append((start, i))
+            start = i + 1
+            while start < hi and n[start].isspace():
+                start += 1
+    if hi > start:
+        parts.append((start, hi))
+    return parts
+
+
 def _untouched_user_sentence(seed, new_conds, touched_text):
     """部分交代の門 SP1'' (#122, spec 2026-11-02-partial-supersede-design §5/§7)。旧い種子 `seed` の記のうち、新しい言が
     触れていないものの最初の 1 文 (`sansho._n` 済みの原文の綴り) を返す。無ければ None。純関数・何も書かない。
@@ -1461,16 +1475,7 @@ def _untouched_user_sentence(seed, new_conds, touched_text):
                     continue
                 parts = [[lo, hi]]
                 if core is not None:
-                    parts, start = [], lo
-                    for i in range(lo, hi):
-                        if n[i] in "、," and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
-                            if i > start:
-                                parts.append([start, i])
-                            start = i + 1
-                            while start < hi and n[start].isspace():
-                                start += 1
-                    if hi > start:
-                        parts.append([start, hi])
+                    parts = [list(part) for part in _clause_spans(n, lo, hi, "、,")]
                     merged = []
                     for part in parts:
                         if merged and not any(w in n[part[0]:part[1]].casefold() for w in core):
@@ -1567,17 +1572,7 @@ def _ratified_components(seed):
         for lo, hi, question in pieces:
             if question:
                 continue
-            parts, start = [], lo
-            for i in range(lo, hi):
-                if n[i] in "、," and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
-                    if i > start:
-                        parts.append((start, i))
-                    start = i + 1
-                    while start < hi and n[start].isspace():
-                        start += 1
-            if hi > start:
-                parts.append((start, hi))
-            for a, b in parts:
+            for a, b in _clause_spans(n, lo, hi, "、,"):
                 clause = n[a:b].casefold()
                 key = {v for v in values if v in clause}
                 if not key:
@@ -1627,17 +1622,7 @@ def _ratified_components_by_span(seed):
         for lo, hi, question in pieces:
             if question:
                 continue
-            parts, start = [], lo
-            for i in range(lo, hi):
-                if n[i] in "、,・" and not (n[i] == "," and i > lo and i + 1 < hi and n[i - 1].isdigit() and n[i + 1].isdigit()):
-                    if i > start:
-                        parts.append((start, i))
-                    start = i + 1
-                    while start < hi and n[start].isspace():
-                        start += 1
-            if hi > start:
-                parts.append((start, hi))
-            for a, b in parts:
+            for a, b in _clause_spans(n, lo, hi, "、,・"):
                 clause = n[a:b].casefold()
                 # 値の候補の位置は句ごとに 1 度だけ取る。「と」ごとの判定は位置の比較 (bisect) だけ (§3.2、費用は句の長さに比例)。
                 hits = [(m.start(), m.group()) for m in _SPA_VALUE.finditer(clause) if m.group() in allowed]
@@ -3420,6 +3405,19 @@ class AlayaStore:
             result[key] = seed["id"]
             return result
 
+        def _record_only_d_r_rreq(seed):
+            """D → R → R' の「記録のみ」の並び (明示 reinforce の腕と類似併合の腕が使う。順は 取り下げ照合 → 双子照合 → D → R → R')。
+            当たれば `_record_only` の結果、どれも当たらなければ None。D: user span 0 本の提案は user の逐語を持つ種子を強められない
+            (人の置き換えは除く。類似度・縁の共有は見ない)。R (#105): 同 session で注入済みの種子の復唱。R' (Issue #1): 依頼文の復唱。"""
+            if replacement_for is None and not proposal_has_user_span and _holds_user_span(seed):
+                return _record_only(seed, _D_NOTE.format(seed["id"]), "user_span_match")
+            if _echoes_injection(seed):
+                return _record_only(seed, _R_NOTE.format(seed["id"]), "echo_match")
+            v = _request_echo(seed)
+            if v:
+                return _record_only(seed, _R_REQ_NOTE.format(seed["id"], "・".join(v)), "echo_match")
+            return None
+
         def sp_touched_text():
             """SP1'' の「新しい言の本文」: 圓成實 の span ごとの疑の文を除いた残りの連結 (EC2'/RP2b/KP と同じ切り方)。"""
             if "v" not in sp_cache:
@@ -3611,14 +3609,10 @@ class AlayaStore:
                 if twin is not None:
                     return twin
                 # D: 同クラスでも越境腕と同じく記録のみ (利用者裁定 2026-10-30)。類似度・縁の共有は見ない。
-                if replacement_for is None and not proposal_has_user_span and _holds_user_span(target):
-                    return _record_only(target, _D_NOTE.format(target["id"]), "user_span_match")
-                if _echoes_injection(target):
-                    return _record_only(target, _R_NOTE.format(target["id"]), "echo_match")
-                # R' (Issue #1): 縁の共有より前に置く (値を言わない依頼文は共有 1 語で new に倒れうる)。
-                v = _request_echo(target)
-                if v:
-                    return _record_only(target, _R_REQ_NOTE.format(target["id"], "・".join(v)), "echo_match")
+                # R' (Issue #1) は縁の共有より前に置く (値を言わない依頼文は共有 1 語で new に倒れうる)。
+                recorded = _record_only_d_r_rreq(target)
+                if recorded is not None:
+                    return recorded
                 if not _shares_condition(target, grounded):
                     # D / R の後に置く: user の逐語を持つ種子・注入済みの種子への誤 target は記録のみが安全側 (人の裁定)。
                     _note("reinforce 不可: target と縁を必要語数共有しないため new として扱う")
@@ -3676,14 +3670,10 @@ class AlayaStore:
                 return twin
             # D (併合経路): user span 0 本の提案は user の逐語を持つ種子を強められない。#78 の双子照合と同じ扱い =
             # 植えず・強度を変えず記録だけ残す。人の置き換え (replacement_for) は必ず種子を植えるので対象外。
-            if replacement_for is None and not proposal_has_user_span and _holds_user_span(best_seed):
-                return _record_only(best_seed, _D_NOTE.format(best_seed["id"]), "user_span_match")
-            # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。
-            if _echoes_injection(best_seed):
-                return _record_only(best_seed, _R_NOTE.format(best_seed["id"]), "echo_match")
-            v = _request_echo(best_seed)   # R' (Issue #1)
-            if v:
-                return _record_only(best_seed, _R_REQ_NOTE.format(best_seed["id"], "・".join(v)), "echo_match")
+            # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。R' (Issue #1)。
+            recorded = _record_only_d_r_rreq(best_seed)
+            if recorded is not None:
+                return recorded
             return _reinforce(best_seed)
 
         # SC' (#152, spec 2026-11-10-request-span-crossing-design §7 / §7.1 / §7.2): 新規植え付けの直前。依他起 の提案 (kind は 決定・回避策・性向 のみ = 再開点・所在 を除く。所在 は値が span に在る §7.2。人の置き換えも除く) が、

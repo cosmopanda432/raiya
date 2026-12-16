@@ -186,6 +186,34 @@ def _place_only(seed):
     return _place_text(seed.get("content", ""))
 
 
+def _g_branch_parts(seed):
+    """G の枝 (`_g_branch_applies`) の種子の行の部品 `(見出しの語, 見出しの後の本文, 強度の後ろの括弧の続き, 要約なしの続き か None, 名だけの部品)`。
+    ① (`_seed_line_parts`) と ③ (`_render_index_line_base`) が同じ判定を共有する (混在の見出し・承認だけ・推量・一部問い・既定の枝)。
+    行は ① が `- {見出しの語}: {本文}(強度{n}{続き})`、③ が `- {見出しの語}: {本文} (強度{n}{続き})` (③ は括弧の前に空白 1 つ)。
+    札 `_doubt_tag` の判定は種子ごとに 1 回だけ呼ぶ。名だけの部品は `(label, 単位, 字数, 一部問いの札 か "", 一部推定 か "")`。"""
+    label = _kind_label(seed)
+    content = _one_line(seed.get("content", ""))
+    span = _user_span_text(seed)
+    partial = "・一部推定" if _has_assistant_evidence(seed) else ""
+    heading = _mixed_heading(seed)
+    if heading is not None:
+        return label, heading, "・逐語: {}{}".format(span, partial), None, (label, "逐語", len(span), "", partial)
+    if approval_only(seed):   # 承認の対 (T3): 見出しは提案者の言 (content)、user の側は「承認: <逐語>」だけ。要約なしの形は作らない
+        return "決定(承認)", content, "・承認: {}{}".format(span, partial), None, ("決定(承認)", "内容", len(content), "", partial)
+    shown = _latest_user_evidences(seed)
+    doubt, keep = _doubt_tag(seed, shown)
+    if conjecture_only(seed, shown):   # #121 A': 推量だけの 決定 は見出しを「決定(推量)」・要約なし (keep のときだけ #120 と揃えて残す)
+        if doubt is None:
+            tail = partial
+        else:
+            tail = "・{}{}{}".format("要約: {}・".format(content) if keep else "", doubt, partial)
+        return "決定(推量)", span, tail, None, ("決定(推量)", "逐語", len(span), doubt or "", partial)
+    if doubt is not None:   # 要約を外して札、断定が行から消えるときは要約を残して札 (spec 2026-10-30-doubt-in-decision-summary §7)
+        tail = "・{}{}{}".format("要約: {}・".format(content) if keep else "", doubt, partial)
+        return label, span, tail, None, (label, "逐語", len(span), doubt, partial)
+    return label, span, "・要約: {}{}".format(content, partial), partial, (label, "逐語", len(span), "", partial)
+
+
 def _seed_line_parts(seed):
     """発芽した種子1件の行の部品 `(本体, 要約なしの本体 か None, 名だけの部品)` (時の札の前。札の判定は種子ごとに 1 回)。
     本体 = 注入テキストの1行 (`_render_seed_line_base`)。描画する (記憶機能設計書§3.4・改修5 §7.2)。
@@ -204,29 +232,10 @@ def _seed_line_parts(seed):
     # 名だけの部品 = (label, 単位, 字数, 一部問いの札 か "", 一部推定 か "")。字数は (1) が本文に描く文字列の字数 (T3 6b)
     # 再開点 には G の枝を使わない (従来の class 別の描画のまま)。sansho 欄の無い旧形式は content のみ。
     if _g_branch_applies(seed):
-        span = _user_span_text(seed)
-        partial = "・一部推定" if _has_assistant_evidence(seed) else ""
-        heading = _mixed_heading(seed)
-        if heading is not None:
-            return ("- {}: {}(強度{}・逐語: {}{})".format(label, heading, strength, span, partial), None,
-                    (label, "逐語", len(span), "", partial))
-        if approval_only(seed):   # 承認の対 (T3): 見出しは提案者の言 (content)、user の側は「承認: <逐語>」だけ。要約なしの形は作らない
-            return ("- 決定(承認): {}(強度{}・承認: {}{})".format(content, strength, span, partial), None,
-                    ("決定(承認)", "内容", len(content), "", partial))
-        shown = _latest_user_evidences(seed)
-        doubt, keep = _doubt_tag(seed, shown)
-        if conjecture_only(seed, shown):   # #121 A': 推量だけの 決定 は見出しを「決定(推量)」・要約なし (keep のときだけ #120 と揃えて残す)
-            summary = "要約: {}・".format(content) if doubt is not None and keep else ""
-            base = "- 決定(推量): {}(強度{}・{}{}{})".format(span, strength, summary, doubt, partial) if doubt is not None else \
-                "- 決定(推量): {}(強度{}{})".format(span, strength, partial)
-            return base, None, ("決定(推量)", "逐語", len(span), doubt or "", partial)
-        if doubt is not None:   # 要約を外して札、断定が行から消えるときは要約を残して札 (spec 2026-10-30-doubt-in-decision-summary §7)
-            summary = "要約: {}・".format(content) if keep else ""
-            return ("- {}: {}(強度{}・{}{}{})".format(label, span, strength, summary, doubt, partial), None,
-                    (label, "逐語", len(span), doubt, partial))
-        return ("- {}: {}(強度{}・要約: {}{})".format(label, span, strength, content, partial),
-                "- {}: {}(強度{}{})".format(label, span, strength, partial),
-                (label, "逐語", len(span), "", partial))
+        head, text, tail, nosum_tail, name_parts = _g_branch_parts(seed)
+        base = "- {}: {}(強度{}{})".format(head, text, strength, tail)
+        nosum = None if nosum_tail is None else "- {}: {}(強度{}{})".format(head, text, strength, nosum_tail)
+        return base, nosum, name_parts
     if sansho_class == "圓成實":
         span = _latest_span(seed)
         if span:
@@ -266,23 +275,8 @@ def _render_index_line_base(seed):
     strength = seed.get("strength")
     content = _one_line(seed.get("content", ""))
     if _g_branch_applies(seed):
-        partial = "・一部推定" if _has_assistant_evidence(seed) else ""
-        heading = _mixed_heading(seed)
-        if heading is not None:
-            return "- {}: {} (強度{}・逐語: {}{})".format(label, heading, strength, _user_span_text(seed), partial)
-        if approval_only(seed):   # 承認の対 (T3)
-            return "- 決定(承認): {} (強度{}・承認: {}{})".format(content, strength, _user_span_text(seed), partial)
-        shown = _latest_user_evidences(seed)
-        doubt, keep = _doubt_tag(seed, shown)
-        if conjecture_only(seed, shown):   # #121 A' (keep のときだけ要約を残す)
-            if doubt is None:
-                return "- 決定(推量): {} (強度{}{})".format(_user_span_text(seed), strength, partial)
-            summary = "要約: {}・".format(content) if keep else ""
-            return "- 決定(推量): {} (強度{}・{}{}{})".format(_user_span_text(seed), strength, summary, doubt, partial)
-        if doubt is not None:
-            summary = "要約: {}・".format(content) if keep else ""
-            return "- {}: {} (強度{}・{}{}{})".format(label, _user_span_text(seed), strength, summary, doubt, partial)
-        return "- {}: {} (強度{}・要約: {}{})".format(label, _user_span_text(seed), strength, content, partial)
+        head, text, tail, _nosum_tail, _name_parts = _g_branch_parts(seed)
+        return "- {}: {} (強度{}{})".format(head, text, strength, tail)
     if seed.get("sansho") == "依他起":
         label += "(推定)"
         place = _place_only(seed)
