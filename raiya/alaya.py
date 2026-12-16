@@ -188,6 +188,7 @@ DECISION_ASSERT_MARKERS = markers.union("decision_assert")   # 性向 の申告�
 DECISION_ASSERT_IN_SENTENCE_MARKERS = markers.union("decision_assert_in_sentence")   # 同・問いでない文の中のどこかに在れば立つ対の役 (R3b・2026-11-26)
 APPROVAL_MARKERS = markers.union("approval")   # 承認の対: user の短い承認の語 (T1・spec 2026-11-27-ratified-decision-design §3.3)
 APPROVAL_NEGATION_MARKERS = markers.union("approval_negation")   # 承認の語の後ろにあれば承認にしない否定の語 (T5・spec §7.2 N3)
+APPROVAL_COMPANION_MARKERS = markers.union("approval_companion")   # ASCII でない承認の語と一緒のときだけ承認の文に添えられる語 (「推奨でOK」・Issue #22 R7)
 APPROVAL_TURN_MAX_CHARS = 25   # 短い承認の往復の字数の上限 (工学の定数・測定書 §2.2。原典は決めない)
 CONJECTURE_IN_SENTENCE_MARKERS = markers.union("conjecture_in_sentence")   # 推量の印の文中一致の対の役 (R3b・描画のみ)
 # 注入索引の kind 別上限 (spec §6.3)。合計 30 = INDEX_MAX。再開点は索引に入れずセッション先頭で
@@ -1137,7 +1138,8 @@ def _decision_form_in_grounded_spans(grounded_spans, conditions, window=None):
 def _is_approval_text(text):
     """承認の語の短い往復か (spec 2026-11-27-ratified-decision-design §3.3・T1/T3/T4 が共有)。`n = sansho._n(text).strip()` が、
     空でなく・`APPROVAL_TURN_MAX_CHARS` 字以下で・承認の語を含み・訂正の印も好みの印も含まず、承認の語を取り除いた残りに
-    ASCII の英字が無いとき真 (`go back`・`no go`・「shipper GO」を外す)。純関数。"""
+    ASCII の英字が無いとき真 (`go back`・`no go`・「shipper GO」を外す)。本文に ASCII でない承認の語が在るときだけ、相伴語 (「ok」・
+    `APPROVAL_COMPANION_MARKERS`) を残りの検査から除く (「推奨でOK」は真、単独の「ok」「推奨でgook」「推奨でOK build」は偽。Issue #22 R7・`_strip_approval_words`)。純関数。"""
     n = sansho._n(text if isinstance(text, str) else "").strip()
     if not n or len(n) > APPROVAL_TURN_MAX_CHARS:
         return False
@@ -1149,10 +1151,33 @@ def _is_approval_text(text):
         return False
     if _has_marker(_approval_tail(n), APPROVAL_NEGATION_MARKERS):   # N3: 最後の承認の語より後ろの否定
         return False
-    rest = _marker_fold(n)
-    for m in APPROVAL_MARKERS:
-        rest = rest.replace(_marker_fold(m), "")
+    rest = _strip_approval_words(n)
     return not any("a" <= c <= "z" for c in rest)
+
+
+def _strip_approval_words(n):
+    """正規化済みの本文 `n` を `_marker_fold` し、承認の語を取り除いた残りを返す (`_is_approval_text` と `_approval_span_restates` が共有)。
+    本文に ASCII でない承認の語 (「推奨で」「推奨どおり」) が在るときだけ、先に **元の本文の上で** 相伴語 (`APPROVAL_COMPANION_MARKERS`・「ok」) を
+    ASCII の語の境つきで取り除く (Issue #22 R7)。承認の語を先に取り除くと「推奨でgook」の「ok」が境を得てしまうので、この順にする。"""
+    rest = _marker_fold(n)
+    approvals = [_marker_fold(m) for m in APPROVAL_MARKERS]
+    if any(not m.isascii() for m in approvals if m and m in rest):
+        cut = []
+        for c in APPROVAL_COMPANION_MARKERS:
+            fc = _marker_fold(c)
+            i = rest.find(fc) if fc else -1
+            while i >= 0:
+                j = i + len(fc)
+                if _marker_left_ok(rest, fc, i) and not (
+                    j < len(rest) and fc[-1] in _ASCII_WORD_CHARS and rest[j] in _ASCII_WORD_CHARS
+                ):
+                    cut.append((i, j))
+                i = rest.find(fc, i + 1)
+        for i, j in sorted(cut, reverse=True):
+            rest = rest[:i] + rest[j:]
+    for m in approvals:
+        rest = rest.replace(m, "")
+    return rest
 
 
 def _approval_tail(n):
@@ -1834,14 +1859,13 @@ def conjecture_only(seed, shown=()):
 
 def _approval_span_restates(span, conditions):
     """承認の span が種子の縁を言い直しているか (T5 (a)・spec §7.1)。span の疑の文を除いた残りから承認の語を取り除いた後に、縁
-    (`sansho._n` + casefold・空白だけは除く) が部分一致すれば真。承認の語を先に取り除くのは、縁が承認の語の一部 (縁「推奨」と span「推奨でGO」) の場合のため。"""
+    (`sansho._n` + casefold・空白だけは除く) が部分一致すれば真。承認の語を先に取り除くのは、縁が承認の語の一部 (縁「推奨」と span「推奨でGO」) の場合のため。
+    取り除き方は `_is_approval_text` と同じ (`_strip_approval_words`。相伴語「ok」も一緒に除くので、縁「OK」の種子で「推奨でOK」を言い直しと読まない・R7)。"""
     conds = [sansho._n(c).casefold() for c in (conditions if isinstance(conditions, (list, tuple)) else []) if isinstance(c, str)]
     conds = [c for c in conds if c.strip()]
     if not conds:
         return False
-    rest = _marker_fold(_non_question_remainder(span if isinstance(span, str) else ""))
-    for m in APPROVAL_MARKERS:
-        rest = rest.replace(_marker_fold(m), "")
+    rest = _strip_approval_words(_non_question_remainder(span if isinstance(span, str) else ""))
     return any(c in rest for c in conds)
 
 

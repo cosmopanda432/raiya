@@ -865,5 +865,67 @@ class TestPriorAssistantPair(_Base):
         self.assertEqual(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, None), (1, 0))
 
 
+class TestApprovalCompanion(_Base):
+    """Issue #22 R7 (spec 2026-12-15-statement-unit-design §9「R7 の仕様」): 「推奨でOK」「推奨どおりok」を承認の文と見なす。
+    単独の「ok」は承認にしない。役 approval_companion の語は、ASCII でない承認の語と一緒のときだけ ASCII の英字の残りの検査から除く。"""
+
+    TRUE_TEXTS = ("推奨でOK", "推奨でok", "推奨でＯＫ", "推奨どおりok", "推奨でOK。", "問 1〜6 は推奨どおりok", "他は推奨でok", "推奨でok ok", "推奨でok、ok")
+    FALSE_TEXTS = ("OK", "ok", "どっちでもok", "GO ok", "推奨でbook", "推奨でgook", "推奨でokay", "推奨でok1", "推奨で1ok", "推奨でOKではない", "推奨でOK build")
+
+    def test_role_and_tables(self):
+        self.assertIn("approval_companion", markers.ROLES)
+        self.assertEqual(markers.MARKERS["en"]["approval_companion"], ("ok",))
+        self.assertEqual(markers.MARKERS["ja"]["approval_companion"], ())
+        self.assertEqual(alaya.APPROVAL_COMPANION_MARKERS, ("ok",))
+        self.assertEqual(alaya.APPROVAL_MARKERS, ("推奨で", "推奨どおり", "go"))   # 承認の語の表は変えない
+
+    def test_is_approval_text_true(self):
+        for t in self.TRUE_TEXTS:
+            with self.subTest(t=t):
+                self.assertTrue(alaya._is_approval_text(t))
+
+    def test_is_approval_text_false(self):
+        for t in self.FALSE_TEXTS:
+            with self.subTest(t=t):
+                self.assertFalse(alaya._is_approval_text(t))
+
+    def test_existing_true_stays_true(self):
+        for t in ("GO", "go", "推奨でGO", "推奨どおり", "推奨で", "推奨でGO。"):
+            with self.subTest(t=t):
+                self.assertTrue(alaya._is_approval_text(t))
+
+    def test_approval_row_with_go_sentence(self):
+        self.assertTrue(alaya._approval_row("推奨でok\nGO", ["sqlite", "案3"]))
+        self.assertFalse(alaya._approval_row("ok", ["sqlite", "案3"]))
+
+    def test_pair_decision_with_ok(self):
+        for go in ("推奨でOK", "推奨どおりok"):
+            with self.subTest(go=go):
+                store = self._store()
+                r = store.imprint(self.prev_window(go=go), _proposal(self.prev_evidence(go=go)))
+                self.assertEqual(r["kind"], "決定")
+                self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_bare_ok_stays_disposition(self):
+        r = self.store.imprint(self.prev_window(go="ok"), _proposal(self.prev_evidence(go="ok")))
+        self.assertEqual(r["kind"], "性向")
+        self.assertNotIn(APPROVAL_PAIR_NOTE, r["reason"])
+
+    def test_approval_only_with_ok_span(self):
+        seed = copy.deepcopy(PAIR)
+        seed["evidences"][1]["span"] = "推奨でOK"
+        self.assertTrue(alaya.approval_only(seed))
+
+    def test_approval_only_condition_ok_not_restated(self):
+        seed = copy.deepcopy(PAIR)
+        seed["evidences"][1]["span"] = "推奨でOK"
+        seed["conditions"] = ["OK"]
+        self.assertTrue(alaya.approval_only(seed))
+
+    def test_restates_still_true_for_real_condition(self):
+        self.assertTrue(alaya._approval_span_restates("推奨でOK SQLite", ["SQLite"]))
+        self.assertFalse(alaya._approval_span_restates("推奨でOK", ["OK"]))
+
+
 if __name__ == "__main__":
     unittest.main()

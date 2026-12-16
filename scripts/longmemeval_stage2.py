@@ -53,6 +53,7 @@ ROLE_CONSTANTS = {
     "conjecture_in_sentence": "CONJECTURE_IN_SENTENCE_MARKERS",
     "approval": "APPROVAL_MARKERS",
     "approval_negation": "APPROVAL_NEGATION_MARKERS",
+    "approval_companion": "APPROVAL_COMPANION_MARKERS",
 }
 
 # --- 候補の語 (§1.3・§5。casefold 形) ----------------------------------------------------------------

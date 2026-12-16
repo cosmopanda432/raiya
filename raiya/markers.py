@@ -4,7 +4,7 @@ import しない (葉のモジュール。AST pin)。"""
 
 LANGUAGES = ("ja", "en")            # 和集合の順序。dict の反復順に頼らない
 ROLES = ("decision_reject", "workaround_cause", "preference_suffix", "user_correction", "decision_assert", "hearsay", "workaround_avoid", "self_stated_cause", "conjecture",
-         "decision_assert_in_sentence", "conjecture_in_sentence", "approval", "approval_negation")
+         "decision_assert_in_sentence", "conjecture_in_sentence", "approval", "approval_negation", "approval_companion")
 
 MARKERS = {
     "ja": {
@@ -59,6 +59,8 @@ MARKERS = {
         # 承認の語の後ろにあれば承認にしない否定の語 (T5・spec 2026-11-27-ratified-decision-design §7.2 N3)。表だけ直せば語を足し引きできる。
         # 入れない: 「ず」「待」の 1 字 (「まずは」「期待どおり」を外す)。語表に無い否定 (「見送り」「厳しい」) は当たる (既知の限界)。
         "approval_negation": ("ない", "ません", "まだ", "待って", "待て", "保留", "やめ", "止め", "だめ", "ダメ"),
+        # 承認の相伴語 (Issue #22 R7・spec 2026-12-15-statement-unit-design §9): ja は ASCII の字を持てないので ()。語は en 表。
+        "approval_companion": (),
     },
     "en": {
         # 2026-11-26 測定 (spec 2026-11-26-en-marker-table-design §1.3・§5.6・裁定 9): rejected を外した (LongMemEval の user の 12 本から見た 4 本が受け身 = 決定でなかった。
@@ -106,6 +108,10 @@ MARKERS = {
         "approval": ("go",),
         # 英語の否定 (`no go`・`don't go`) は _is_approval_text の ASCII の英字の残りの検査で外れるので en は ()。
         "approval_negation": (),
+        # 承認の相伴語 (Issue #22 R7): それだけでは承認にならない (APPROVAL_MARKERS に入れない)。ASCII でない承認の語 (「推奨で」「推奨どおり」) と
+        # 一緒に在るときだけ、_is_approval_text の ASCII の英字の残りの検査から ASCII の語の境つきで除く (「推奨でOK」)。
+        # 単独の「ok」を入れない理由: 「どっちでもok…」(誤り) や「ok」だけの往復まで承認にしてしまうため。
+        "approval_companion": ("ok",),
     },
 }
 
