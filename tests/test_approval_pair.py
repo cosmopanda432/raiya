@@ -143,6 +143,33 @@ class TestApprovalPair(_Base):
             window, _proposal(self.prev_evidence(go="GO")), session_by_turn=["s", "t", "s", "s"])
         self.assertNotEqual(r.get("kind"), "決定")
 
+    # 2b (同じ往復の assistant の言い直し + すぐ前の往復に縁) の「前の往復」は、同じ座の往復から取る (座が交互に並ぶ窓)。
+    RESTATE = "案3 の SQLite で実装しました"
+
+    def _restate_window(self, same_seat_assistant, other_seat_assistant):
+        return [
+            _turn("どうしますか", same_seat_assistant, 1),
+            _turn("別件です", other_seat_assistant, 2),
+            _turn("GO", self.RESTATE, 3),
+        ]
+
+    def test_restatement_pair_takes_previous_turn_from_same_seat(self):
+        # 同じ座 s の前の往復に縁が在り、間の座 t の行に縁が無い → 対が立つ
+        window = self._restate_window(RECOMMEND, "別件の話です")
+        r = self.store.imprint(
+            window, _proposal([("assistant", self.RESTATE), ("user", "GO")]), session_by_turn=["s", "t", "s"])
+        self.assertEqual(r["kind"], "決定")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+        self.assertEqual(r["seed"]["strength"], 1)
+
+    def test_restatement_pair_ignores_other_seat_previous_row(self):
+        # 同じ座 s の前の往復に縁が無く、間の座 t の行に縁が在る → 対は立たない
+        window = self._restate_window("別件の話です", RECOMMEND)
+        r = self.store.imprint(
+            window, _proposal([("assistant", self.RESTATE), ("user", "GO")]), session_by_turn=["s", "t", "s"])
+        self.assertEqual(r["kind"], "性向")
+        self.assertNotIn(APPROVAL_PAIR_NOTE, r["reason"])
+
     def test_assistant_span_without_condition_is_not_pair(self):
         window = [_turn("どうしますか", "案3でよいですか？", 1), _turn("GO", "", 2)]
         r = self.store.imprint(window, _proposal([("assistant", "案3でよいですか？"), ("user", "GO")], conds=["案3"]))
