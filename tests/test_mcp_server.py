@@ -664,12 +664,14 @@ class TestMcpServerHttp(unittest.TestCase):
 @requires_mcp
 class TestMcpServerCommandLine(unittest.TestCase):
     def test_help_documents_http_transport_options(self):
+        state_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
         result = subprocess.run(
             [sys.executable, "-m", "raiya.mcp_server", "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            env=make_env(tempfile.mkdtemp()),
+            env=make_env(state_dir),
             cwd=REPO_ROOT,
             timeout=30,
         )
@@ -1208,7 +1210,9 @@ class TestMcpServerDoesNotImportBackend(unittest.TestCase):
         # AST だけでなく実行時の sys.modules でも確認する (「読み込まれていない」の
         # より強い保証)。サブプロセスで独立に検証する (同一プロセス内の import 順序に
         # 依存しない)。
-        env = make_env(tempfile.mkdtemp())
+        state_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
+        env = make_env(state_dir)
         code = "import sys; from raiya import mcp_server; print('raiya.backend' in sys.modules)"
         result = subprocess.run(
             [sys.executable, "-c", code],

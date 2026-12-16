@@ -26,6 +26,10 @@ class TestRunSmokeLong(unittest.TestCase):
         self._saved_receipts_dir = manual_smoke_long_run._receipts_dir
         self._saved_subprocess_run = manual_smoke_long_run.subprocess.run
         manual_smoke_long_run._receipts_dir = lambda: self.tmpdir
+        # runner が意図して残す state (`raiya_smoke_*`) もこのテストの tmpdir の下へ作らせ、tearDown で一緒に消す (Issue #24)。消すのは自作の tmpdir だけ。
+        real_mkdtemp = manual_smoke_long_run.tempfile.mkdtemp
+        manual_smoke_long_run.tempfile.mkdtemp = lambda *a, **kw: real_mkdtemp(*a, **dict(kw, dir=self.tmpdir))
+        self.addCleanup(setattr, manual_smoke_long_run.tempfile, "mkdtemp", real_mkdtemp)
 
     def tearDown(self):
         manual_smoke_long_run._receipts_dir = self._saved_receipts_dir
@@ -267,6 +271,10 @@ class TestLongJudgmentFileIndependence(unittest.TestCase):
         self._saved_receipts_dir = manual_smoke_long_run._receipts_dir
         self._saved_subprocess_run = manual_smoke_long_run.subprocess.run
         manual_smoke_long_run._receipts_dir = lambda: self.tmpdir
+        # runner が意図して残す state (`raiya_smoke_*`) もこのテストの tmpdir の下へ作らせ、tearDown で一緒に消す (Issue #24)。消すのは自作の tmpdir だけ。
+        real_mkdtemp = manual_smoke_long_run.tempfile.mkdtemp
+        manual_smoke_long_run.tempfile.mkdtemp = lambda *a, **kw: real_mkdtemp(*a, **dict(kw, dir=self.tmpdir))
+        self.addCleanup(setattr, manual_smoke_long_run.tempfile, "mkdtemp", real_mkdtemp)
 
     def tearDown(self):
         manual_smoke_long_run._receipts_dir = self._saved_receipts_dir

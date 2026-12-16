@@ -240,15 +240,17 @@ class TestEngineConsolidateDebug(_TmpCase):
             self.engine.consolidate(debug=bad)
 
     def test_empty_window_sets_only_window_fields_and_skips_backend_import(self):
+        state_dir = tempfile.mkdtemp()   # 親が作って子へ渡し、親が消す (子の中で mkdtemp しない)
+        self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
         code = (
-            "import sys, tempfile\n"
+            "import sys\n"
             "from raiya.engine import MemoryEngine\n"
-            "e = MemoryEngine(state_dir=tempfile.mkdtemp(), new_life=False)\n"
+            "e = MemoryEngine(state_dir=sys.argv[1], new_life=False)\n"
             "d = {}\n"
             "r = e.consolidate(debug=d)\n"
             "print(r['skipped'], sorted(d), 'raiya.backend' in sys.modules)\n"
         )
-        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO_ROOT,
+        result = subprocess.run([sys.executable, "-c", code, state_dir], capture_output=True, text=True, cwd=REPO_ROOT,
                                 env=dict(os.environ, PYTHONPATH=REPO_ROOT), timeout=30)
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(result.stdout.strip(), "empty ['window_ids', 'window_n', 'window_sessions'] False")
