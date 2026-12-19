@@ -610,7 +610,7 @@ class TestLifeSurvivesMarkLoss(_HookTestCase):
             "from raiya import storage\n"
             "from raiya.engine import MemoryEngine\n"
             "if os.environ.get('T_FAIL'):\n"
-            "    def f(self, sid):\n"
+            "    def f(self, sid, project=None):\n"
             "        raise storage.StateUnreadable('busy', 'SENTINEL_BODY_本文')\n"
             "    MemoryEngine.begin_life_for_session = f\n"
             "from raiya.hooks import raiya_hook\n"

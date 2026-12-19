@@ -2561,11 +2561,11 @@ class AlayaStore:
         # 追記バッファ (保存時に直列化する。保存済みの行はここに無い)。
         self._imprint_log_pending = []
         self._quarantine_pending = []
-        self._session_lives_pending = []  # begin_life_for_session が積む {"session_id", "life", "ts"} (#13)
+        self._session_lives_pending = []  # begin_life_for_session が積む {"session_id", "life", "ts", "project"} (#13・#27)
         # backend が bind する (storage.py)。
         self._backend = None
         self._imprint_log_reader = None   # callable(n=None, seed_id=None) -> list[dict]。区間の間だけ有効
-        self._session_began_reader = None  # callable(session_id) -> bool。区間の間だけ有効
+        self._session_began_reader = None  # callable(session_id, body=False) -> bool (body=True なら行の body の dict か None)。区間の間だけ有効
         self._snap = None
 
     # --- 永続化 (実体は storage.py) ---
@@ -2660,12 +2660,33 @@ class AlayaStore:
             return False
         return bool(self._session_began_reader(session_id))
 
-    def begin_life_for_session(self, session_id, ts):
-        """記帳が無ければ生を進めて記帳を積む (True)。在れば何も変えない (False)。同じ区間の COMMIT で両方が書かれる。"""
+    def session_project(self, session_id, cwd_project):
+        """この session の生を始めたときに記帳された project (未保存のバッファを先に、次に DB)。
+
+        記帳が無い・body が読めない・`project` の欄が無い・値が str でないときは `cwd_project` をそのまま返す
+        (None を全域として固定しない。#27)。
+        """
+        for e in self._session_lives_pending:
+            if e["session_id"] == session_id:
+                recorded = e.get("project")
+                return recorded if isinstance(recorded, str) else cwd_project
+        if self._session_began_reader is None:
+            return cwd_project
+        row = self._session_began_reader(session_id, body=True)
+        if row is None:
+            return cwd_project
+        recorded = row.get("project")
+        return recorded if isinstance(recorded, str) else cwd_project
+
+    def begin_life_for_session(self, session_id, ts, project=None):
+        """記帳が無ければ生を進めて記帳を積む (True)。在れば何も変えない (False)。同じ区間の COMMIT で両方が書かれる。
+
+        `project`: 生を始めたときの project (str か None)。記帳の body に残る (#27)。
+        """
         if self.session_began(session_id):
             return False
         life = self.begin_new_life()
-        self._session_lives_pending.append({"session_id": session_id, "life": life, "ts": ts})
+        self._session_lives_pending.append({"session_id": session_id, "life": life, "ts": ts, "project": project})
         return True
 
     # --- 発芽 (種子生現行) ---

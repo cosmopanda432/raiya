@@ -433,12 +433,13 @@ class TestLevel0NeverTouchesDebugPath(_TmpCase):
         boom.assert_not_called()
         self.assertFalse(os.path.exists(self.log))
 
-    def test_skippable_recall_resolves_project_zero_times(self):
+    def test_skippable_recall_resolves_project_once_for_the_life_begin(self):
+        # #27: project は生を始めるときに決める (skip の判定より前)。debug 用の 2 度目の解決は無い (1 回だけ)。
         from unittest import mock
-        with mock.patch.object(hooks, "resolve_project", side_effect=AssertionError("resolve_project at level 0")) as rp:
+        with mock.patch.object(hooks, "resolve_project", wraps=hooks.resolve_project) as rp:
             out = hooks.cmd_recall({"session_id": "s1", "prompt": "/slash", "cwd": self.root}, self.state)
         self.assertEqual(out, "skip:skippable_prompt")
-        rp.assert_not_called()
+        rp.assert_called_once_with(self.root)
 
 
 if __name__ == "__main__":

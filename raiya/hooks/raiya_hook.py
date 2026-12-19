@@ -263,7 +263,9 @@ def _do_recall(args, state_dir, dbg=None):
         dbg.update(prompt_raw=_clean(raw_prompt), prompt=prompt, context=context, context_n=len(context),
                    cwd_given=bool(args["cwd"]))
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
-    begun = engine.begin_life_for_session(safe_session_id) if want_start else False
+    # project は生の始まりに 1 度だけ決めて記帳する (#27)。以後の口は `project_for_session` を通す。
+    cwd_project = resolve_project(args["cwd"])
+    begun = engine.begin_life_for_session(safe_session_id, cwd_project) if want_start else False
     if begun:
         write_session_mark(state_dir, safe_session_id)  # 観測用。書けなくても生の数には効かない
     if dbg is not None:
@@ -271,10 +273,12 @@ def _do_recall(args, state_dir, dbg=None):
 
     if prompt_skippable:
         if dbg is not None:
-            dbg.update(skippable=True, project=resolve_project(args["cwd"]))
+            # debug のためだけ (レベル 0 では読まない)
+            dbg.update(skippable=True, project=engine.project_for_session(safe_session_id, cwd_project),
+                       cwd_project=cwd_project)
         return _bare("skip:skippable_prompt")
 
-    project = resolve_project(args["cwd"])
+    project = engine.project_for_session(safe_session_id, cwd_project)
     recall_started = time.monotonic()
     recalled = engine.recall(
         prompt, context=context, project=project, session_start=begun, session_id=safe_session_id,
@@ -282,7 +286,7 @@ def _do_recall(args, state_dir, dbg=None):
     if dbg is not None:
         resume_ = recalled.get("resume")
         dbg.update(
-            recall_ms=_ms(recall_started), skippable=False, project=project,
+            recall_ms=_ms(recall_started), skippable=False, project=project, cwd_project=cwd_project,
             seed_ids=[x.get("id") for x in recalled.get("seeds") or []],
             index_ids=[x.get("id") for x in recalled.get("index") or []],
             resume_id=resume_.get("id") if isinstance(resume_, dict) else None,
@@ -327,7 +331,8 @@ def _do_record(args, state_dir, dbg=None):
     if prep.user_truncated or prep.assistant_truncated:
         _log(state_dir, "session={} 本文を{}字で切り詰めました".format(session_id, TRUNCATE_LIMIT))
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
-    project = resolve_project(args["cwd"])
+    cwd_project = resolve_project(args["cwd"])
+    project = engine.project_for_session(_safe_session_id(args["session_id"]), cwd_project)
     kwargs = {"tool_refs": args["tool_refs"]} if "tool_refs" in args else {}
     recorded = engine.record_turn(
         prep.user_text, prep.assistant_text, args["session_id"], grounding_text=prep.grounding_text, project=project,
@@ -337,7 +342,7 @@ def _do_record(args, state_dir, dbg=None):
     triggered = recorded["pending"] >= CONSOLIDATE_EVERY
     if dbg is not None:
         dbg.update(
-            project=project, ledger_id=recorded["ledger_id"], pending=recorded["pending"],
+            project=project, cwd_project=cwd_project, ledger_id=recorded["ledger_id"], pending=recorded["pending"],
             consolidate_due=triggered,
             truncated={"user": prep.user_truncated, "grounding": prep.grounding_truncated,
                        "assistant": prep.assistant_truncated},
@@ -356,7 +361,8 @@ def _do_compact(args, state_dir, dbg=None):
     session_id = _log_session(args["session_id"])
     text = _clean(strip_private(args["prompt"]))
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
-    project = resolve_project(args["cwd"])
+    cwd_project = resolve_project(args["cwd"])
+    project = engine.project_for_session(_safe_session_id(args["session_id"]), cwd_project)
     result = engine.compact(args["window_ledger_ids"], text, project=project, budget_chars=args["budget_chars"])
     # §2.9-9: 古い行の孤立サロゲートを backslashreplace で正規化して出し、chars は正規化後の長さに置き直す。
     narrative = _clean(result["narrative"])
@@ -367,7 +373,7 @@ def _do_compact(args, state_dir, dbg=None):
     _log(state_dir, "session={} compact window={} keep={} elided={} unknown={} chars={}".format(
         session_id, counts["window_n"], counts["keep"], counts["elided"], counts["unknown"], counts["chars"]))
     if dbg is not None:
-        dbg.update(project=project, **counts)
+        dbg.update(project=project, cwd_project=cwd_project, **counts)
     out = _bare("ok")
     out.update(
         keep=result["keep"], elided=elided, unknown_ids=result["unknown_ids"], narrative=narrative,
@@ -411,14 +417,14 @@ def _debug_common(payload, sub):
     return {"sub": sub, "session_id": safe, "session_id_ok": safe is not None}
 
 
-_RECALL_KEYS = ("project", "cwd_given", "session_start", "life", "life_begun", "recall_ms", "skippable",
+_RECALL_KEYS = ("project", "cwd_project", "cwd_given", "session_start", "life", "life_begun", "recall_ms", "skippable",
                 "context_n", "seed_ids", "index_ids", "resume_id", "narrative_len", "emitted")
-_RECORD_KEYS = ("project", "user_len", "user_len_after_private", "grounding_len", "asst_len",
+_RECORD_KEYS = ("project", "cwd_project", "user_len", "user_len_after_private", "grounding_len", "asst_len",
                 "asst_len_after_private", "truncated", "ledger_id", "pending", "consolidate_due", "demoted",
                 "skip", "tool_refs_n")
 
 
-_COMPACT_KEYS = ("project", "window_n", "keep", "elided", "unknown", "chars")
+_COMPACT_KEYS = ("project", "cwd_project", "window_n", "keep", "elided", "unknown", "chars")
 
 
 def _emit_verb_event(state_dir, level, verb, payload, dbg):

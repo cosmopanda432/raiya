@@ -2170,6 +2170,7 @@ class TestSectionsAndStoreReferencesAreFixed(unittest.TestCase):
         ("restore_seed", "_locked"): 1,
         # 読む動詞 (save しない) は 1 区間ずつ。
         ("introspect_material", "_read_locked"): 1,
+        ("project_for_session", "_read_locked"): 1,  # #27: session の project を読む (読むだけの区間 1 回)
         ("audit", "_read_locked"): 1,
         ("inspect_seeds", "_read_locked"): 1,
         ("injection_log", "_read_locked"): 1,
@@ -3582,6 +3583,7 @@ class TestSectionsLoadTheLedgerWhenTheirOpTouchesIt(unittest.TestCase):
         ("injection_log", 0): ("_read_locked", False, False),          # manas.recent_log だけ
         ("inspect_seeds", 0): ("_read_locked", False, False),          # alaya の一覧だけ
         ("introspect_material", 0): ("_read_locked", False, False),    # alaya・manas だけ
+        ("project_for_session", 0): ("_read_locked", False, False),    # alaya.session_project だけ (session_lives は台帳でない。#27)
         ("recall", 0): ("_locked", False, False),                      # 台帳に触れない (同期 hook の予算。TestRecallPath… も固定する)
         ("record_introspection", 0): ("_locked", False, False),        # manas.record_introspection だけ
         ("record_turn", 0): ("_locked", True, True),
@@ -3729,6 +3731,7 @@ class TestSectionGrantsAreFixed(unittest.TestCase):
         ("injection_log", 0): None,
         ("inspect_seeds", 0): None,
         ("introspect_material", 0): None,
+        ("project_for_session", 0): None,
         ("recall", 0): "observe",
         ("record_introspection", 0): "unchanged",
         ("record_turn", 0): "unchanged",

@@ -6,6 +6,8 @@ hook stdin の `cwd` を git の最上位ディレクトリに正規化する。
 
 決定論・標準ライブラリのみ・subprocess を使わない (同期 hook の recall は <1 秒の予算)・
 `backend` を import しない (mcp_server が読み込んでも LLM が載らない)。
+
+hooks はこの値を、セッションの生の始まり (`begin_life_for_session`) に 1 度だけ使う。以後の往復は `engine.project_for_session` を通す (#27)。
 """
 import os
 

@@ -268,26 +268,37 @@ class MemoryEngine:
         self._locked(_op, grant="life")  # self.life は _locked が区間ごとに更新する
         return self.life
 
-    def begin_life_for_session(self, session_id):
+    def begin_life_for_session(self, session_id, project=None):
         """この session_id の生を、まだ始めていなければ 1 度だけ始める (hooks 専用の内部動詞。#13)。始めたら True。
 
         「始めたか」は `raiya.db` の追記専用の表 `session_lives` に記す (`sessions/` のファイルではない)。
         先に読む区間で照会し、在れば終わる (書かない)。無いときだけ書く区間で照会し直し、生を進めて記帳する
         (調べることと進めることは 1 回の COMMIT)。`session_id` が str でない・空なら ValueError で何も書かない。
+        `project`: 生を始めたときの project (hooks は `project.resolve_project(cwd)`)。記帳の body に残り、始めた後は変わらない (#27)。
         """
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id は空でない文字列で指定してください")
         if self._read_locked(lambda: self.alaya.session_began(session_id)):
             return False
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        return self._locked(lambda: self.alaya.begin_life_for_session(session_id, ts), grant="life")
+        return self._locked(lambda: self.alaya.begin_life_for_session(session_id, ts, project), grant="life")
+
+    def project_for_session(self, session_id, cwd_project):
+        """この session の project (#27)。生を始めたときに `session_lives` へ記帳された値。読むだけの区間 1 回。
+
+        記帳が無い・`project` の欄が無い・値が str でない・`session_id` が str でない/空のときは `cwd_project` をそのまま返す
+        (hooks は `project.resolve_project(cwd)` の値を渡す)。
+        """
+        if not isinstance(session_id, str) or not session_id:
+            return cwd_project
+        return self._read_locked(lambda: self.alaya.session_project(session_id, cwd_project))
 
     # --- 決定論 (§4.2) ---
     def recall(self, text, context=None, project=None, session_start=False, session_id=None):
         """text (+ 文脈窓) -> 発芽種(ラベル付き)+記録の索引+注入文。決定論 (改修4 §6/§7・改修5 §6/§7)。
 
         台帳は読まない (同期 hook の予算 <1 秒を守るため。`_locked` の `with_ledger` 参照)。
-        `project`: 現在の project (hooks は `project.resolve_project(cwd)`)。None なら全域
+        `project`: 現在の project (hooks は `project_for_session` を通した値 = セッションの生を始めたときの project。#27)。None なら全域
         (`project=null`) の種子のみ (§12.3: 絞り込み無しにはしない)。
         `session_start`: True のときだけ同 project の 再開点 を 1 件 narrative に出す (§6.3)。
         性向は既定で発芽も索引も無し (`RAIYA_INJECT_DISPOSITIONS=1` で従来動作)。
@@ -390,8 +401,8 @@ class MemoryEngine:
         `imprint` (MCP/CLI) も呼び出し側が組んだ Turn に同じ規則を当てる (`_imprint_gate_window`:
         `<private>` を両側から除き、user の根拠から貼り付けを除き、切り詰めの印を GATE_CUT に置き換える)。
 
-        `project`: 往復の属する project (改修 5 §4.2。hook が `project.resolve_project(cwd)` で
-        決めて渡す。None = 欄を書かない = 全域)。
+        `project`: 往復の属する project (改修 5 §4.2。hook が `project_for_session` を通して決めて渡す
+        = セッションの生を始めたときの project。#27。None = 欄を書かない = 全域)。
 
         `tool_refs`: 往復で tool が触れた所在の list (公開 API 凍結 spec §3。None = 欄を書かない)。
         本文ではないので `strip_private` はかけない (秘密の path を送らないのはホストの責任)。形の検査は

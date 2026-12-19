@@ -888,13 +888,25 @@ class SqliteBackend:
         except sqlite3.Error as e:
             raise self._unreadable(e) from e
 
-    def session_began(self, session_id):
-        """`session_lives` に session_id の行が在るか (区間の中では区間の接続で。表が無ければ False)。body は解釈しない。"""
+    def session_began(self, session_id, body=False):
+        """`session_lives` に session_id の行が在るか (区間の中では区間の接続で。表が無ければ False)。既定では body は解釈しない。
+
+        `body=True` のときだけ、行の body (dict。行が無い・表が無いなら None。読めない body は空の dict) を返す (#27。`project` を読む口)。
+        """
         try:
             with self._reading() as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_lives'").fetchone() is None:
-                    return False
-                return conn.execute("SELECT 1 FROM session_lives WHERE session_id=?", (session_id,)).fetchone() is not None
+                    return None if body else False
+                row = conn.execute("SELECT body FROM session_lives WHERE session_id=?", (session_id,)).fetchone()
+                if body:
+                    if row is None:
+                        return None
+                    try:
+                        parsed = json.loads(row[0])
+                    except ValueError:
+                        return {}
+                    return parsed if isinstance(parsed, dict) else {}
+                return row is not None
         except sqlite3.Error as e:
             raise self._unreadable(e) from e
 

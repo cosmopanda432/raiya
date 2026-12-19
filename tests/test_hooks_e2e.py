@@ -294,7 +294,8 @@ class TestFailSoft(_E2ETestCase):
         self._assert_no_failure_logged()
         rows = self._ledger_rows()
         self.assertEqual(len(rows), 1)
-        self.assertIsNone(rows[0].get("project"))
+        # project は生を始めたとき (recall の cwd = proj) に決まる (#27)。stop の cwd が str でなくても、始めた project を使う。
+        self.assertEqual(rows[0].get("project"), self.proj)
 
     def test_session_end_with_empty_state(self):
         self._run("session_end", _load_fixture("session_end.json"))

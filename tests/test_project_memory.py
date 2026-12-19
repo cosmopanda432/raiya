@@ -1811,8 +1811,9 @@ class TestHooksAndMcpProject(unittest.TestCase):
             hooks.cmd_recall({"prompt": "state の置き場所を決めた", "session_id": "s1", "cwd": os.path.join(self.repo, "sub")}, self.state)
         hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "了解", "cwd": os.path.join(self.repo, "sub")}, self.state)
         with contextlib.redirect_stdout(io.StringIO()):
-            hooks.cmd_recall({"prompt": "二つ目の話を始める", "session_id": "s1"}, self.state)  # cwd 無し (stop ごとに recall を挟む, #16)
-        hooks.cmd_stop({"session_id": "s1", "last_assistant_message": "了解"}, self.state)  # cwd 無し
+            # cwd 無しで始めたセッション (別の session_id。#27: 始めた session の project が使われるので、s1 とは分ける)
+            hooks.cmd_recall({"prompt": "二つ目の話を始める", "session_id": "s1b"}, self.state)  # (stop ごとに recall を挟む, #16)
+        hooks.cmd_stop({"session_id": "s1b", "last_assistant_message": "了解"}, self.state)  # cwd 無し
         eng = MemoryEngine(state_dir=self.state, new_life=False)
         rows = eng.ledger.tail(2)
         self.assertEqual(rows[0]["project"], repo)
@@ -1826,7 +1827,7 @@ class TestHooksAndMcpProject(unittest.TestCase):
         self.assertIn("state は ~/.raiya にある", out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            hooks.cmd_recall({"prompt": "state の話", "session_id": "s1", "cwd": self.tmpdir}, self.state)  # 別 project
+            hooks.cmd_recall({"prompt": "state の話", "session_id": "s3", "cwd": self.tmpdir}, self.state)  # 別 project で始めたセッション (#27: s1 は repo の project のまま)
         self.assertEqual(out.getvalue(), "")
 
     def test_recall_passes_session_start_only_on_first_prompt(self):
@@ -1851,7 +1852,8 @@ class TestHooksAndMcpProject(unittest.TestCase):
                 hooks.cmd_recall({"prompt": "次の発言", "session_id": "s2", "cwd": self.repo}, self.state)
                 hooks.cmd_recall({"prompt": "cwd 無し", "session_id": "s2"}, self.state)
         repo = os.path.realpath(self.repo)
-        self.assertEqual(calls, [(repo, True), (repo, False), (None, False)])
+        # 3 つめは cwd 無しでも、s2 の生を始めた repo の project を使う (#27。project は生の始まりに決まる)。
+        self.assertEqual(calls, [(repo, True), (repo, False), (repo, False)])
         self.assertEqual(sessions, ["s2", "s2", "s2"])  # inspect spec §2.1: stdin の session_id を渡す
 
     def test_mcp_project_argument_is_coerced_and_default_applies_only_when_absent(self):

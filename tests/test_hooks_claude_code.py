@@ -2326,11 +2326,11 @@ class TestLifeSurvivesSessionCacheLoss(_HooksTestCase):
         real = MemoryEngine.begin_life_for_session
         calls = []
 
-        def flaky(engine, session_id):
+        def flaky(engine, session_id, project=None):
             calls.append(session_id)
             if len(calls) == 1:
                 raise StateUnreadable("busy")
-            return real(engine, session_id)
+            return real(engine, session_id, project)
 
         os.environ["RAIYA_STATE_DIR"] = self.tmpdir
         os.environ.pop("RAIYA_HOOK_ACTIVE", None)

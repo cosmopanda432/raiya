@@ -75,7 +75,7 @@ class TestBeginLifeForSession(unittest.TestCase):
         bodies = table_bodies(self.tmpdir, "session_lives", order="session_id")
         self.assertEqual(len(bodies), 1)
         body = json.loads(bodies[0])
-        self.assertEqual(set(body), {"session_id", "life", "ts"})
+        self.assertEqual(set(body), {"session_id", "life", "ts", "project"})
         self.assertEqual(body["session_id"], "s1")
         self.assertEqual(body["life"], 1)
 

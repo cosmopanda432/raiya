@@ -31,9 +31,12 @@ SessionEnd だけ `"async": true` を付けない (timeout 120 の同期実行)�
       stop も何もしない (`_is_subagent_payload`・処方 9)。
     - stop は、応答が空の往復 (処方 2) と、`<private>` と貼り付けを除くと skip 対象に
       なる往復 (処方 7) を台帳に入れない。
-    - `project` (改修5 §4.2) = stdin の `cwd` を `project.resolve_project` で git の最上位に正規化
-      したもの。recall は `engine.recall(project=…)` に、stop は `record_turn(project=…)` に渡す。
-      `cwd` が無ければ None (全域)。recall はセッション最初のプロンプトで `session_start=True`
+    - `project` (改修5 §4.2・#27) = セッションの生を始めるとき (recall の最初のプロンプト) の stdin の `cwd` を
+      `project.resolve_project` で git の最上位に正規化したもの。`session_lives` に記され、以後 recall も stop も
+      `engine.project_for_session` を通した値を使う (cwd が途中で動いても変わらない)。recall は `engine.recall(project=…)` に、
+      stop は `record_turn(project=…)` に渡す。記帳が無いとき (変更の前のセッション・生の記帳が無いまま来た stop) と、
+      始めたときの cwd が無かった (None) ときは、その瞬間の cwd の値を使う。debug のイベントには、その瞬間の値を `cwd_project` に残す。
+      recall はセッション最初のプロンプトで `session_start=True`
       も渡す (再開点を 1 回だけ出す・§6.3)。
     - harness 由来の注入 (`<system-reminder>` 等) はユーザー発話ではないので、想起の
       文脈窓にも台帳にも入れない (`_is_harness_injected`・改修4 §8)。判定規則は
@@ -458,7 +461,7 @@ def cmd_recall(payload, state_dir, debug_level=0):
 def _emit_recall(payload, state_dir, debug_level, dbg):
     fields = _debug_common(payload, "recall")
     fields.update(
-        project=dbg.get("project"), cwd_given=bool(payload.get("cwd")),
+        project=dbg.get("project"), cwd_project=dbg.get("cwd_project"), cwd_given=bool(payload.get("cwd")),
         session_start=dbg.get("session_start"), life=dbg.get("life"), life_begun=dbg.get("life_begun"),
         engine_ms=dbg.get("engine_ms"), recall_ms=dbg.get("recall_ms"), skippable=dbg.get("skippable"),
         context_n=dbg.get("context_n"), seed_ids=dbg.get("seed_ids"), index_ids=dbg.get("index_ids"),
@@ -507,15 +510,17 @@ def _cmd_recall(payload, state_dir, dbg):
     # (「1 生=1 Claude Code セッション」。CLI/MCP は既定 True のまま不変)。
     # 「始めたか」は raiya.db の `session_lives` で決まる (#13): sessions/ のキャッシュの
     # 書き込みの失敗・刈り込みは生の数に効かない。
-    # engine_ms は構築 + begin_life_for_session だけ (間のキャッシュ I/O を含めない)。
+    # engine_ms は構築 + resolve_project + begin_life_for_session だけ (間のキャッシュ I/O と、その後の project_for_session を含めない)。
     if dbg is not None:
         dbg["prompt"] = prompt  # 構築に失敗してもレベル 2 に prompt が残るよう、構築より前に入れる
     engine_started = time.monotonic() if dbg is not None else None
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
     engine_ms = _ms(engine_started) if dbg is not None else 0
     life_started = time.monotonic() if dbg is not None else None
+    # project はこの生の始まりに 1 度だけ決め、`session_lives` に記す (#27)。以後の口は `project_for_session` を通す。
+    cwd_project = resolve_project(payload.get("cwd"))
     is_first_prompt_of_session = (
-        engine.begin_life_for_session(safe_session_id) if safe_session_id is not None else False
+        engine.begin_life_for_session(safe_session_id, cwd_project) if safe_session_id is not None else False
     )
     if dbg is not None:
         dbg.update(session_start=is_first_prompt_of_session)
@@ -535,10 +540,11 @@ def _cmd_recall(payload, state_dir, dbg):
     if _is_skippable_prompt(prompt):
         if dbg is not None:
             dbg["skippable"] = True
-            dbg["project"] = resolve_project(payload.get("cwd"))
+            dbg["project"] = engine.project_for_session(safe_session_id, cwd_project)  # debug のためだけ (レベル 0 では読まない)
+            dbg["cwd_project"] = cwd_project
         return "skip:skippable_prompt"
 
-    project = resolve_project(payload.get("cwd"))
+    project = engine.project_for_session(safe_session_id, cwd_project)
     recall_started = time.monotonic() if dbg is not None else None
     recalled = engine.recall(
         prompt, context=context,
@@ -551,7 +557,7 @@ def _cmd_recall(payload, state_dir, dbg):
     if dbg is not None:
         resume = recalled.get("resume")
         dbg.update(
-            recall_ms=_ms(recall_started), skippable=False, project=project,
+            recall_ms=_ms(recall_started), skippable=False, project=project, cwd_project=cwd_project,
             seed_ids=[x.get("id") for x in recalled.get("seeds") or []],
             index_ids=[x.get("id") for x in recalled.get("index") or []],
             resume_id=resume.get("id") if isinstance(resume, dict) else None,
@@ -589,7 +595,7 @@ def cmd_stop(payload, state_dir, debug_level=0):
 def _emit_stop(payload, state_dir, debug_level, dbg):
     dbg["emitted"] = True
     fields = _debug_common(payload, "stop")
-    for key in ("project", "user_src", "asst_src", "user_len", "user_len_after_private", "grounding_len",
+    for key in ("project", "cwd_project", "user_src", "asst_src", "user_len", "user_len_after_private", "grounding_len",
                 "asst_len", "asst_len_after_private", "truncated", "ledger_id", "pending",
                 "consolidate_triggered", "transcript_read", "prior_len", "stashed_len"):
         fields[key] = dbg.get(key)
@@ -701,7 +707,8 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
     # stop は生を進めない (「1 生=1 セッション」の起点は recall のセッション最初の
     # プロンプトのみ)。new_life=False で構築する。
     engine = MemoryEngine(state_dir=state_dir, new_life=False)
-    project = resolve_project(payload.get("cwd"))
+    cwd_project = resolve_project(payload.get("cwd"))
+    project = engine.project_for_session(_safe_session_id(session_id), cwd_project)
     recorded = engine.record_turn(
         user_text, assistant_text, session_id, grounding_text=grounding_text,
         project=project, prior_assistant_text=prior or None,
@@ -710,7 +717,7 @@ def _cmd_stop(payload, state_dir, debug_level, dbg):
     triggered = recorded["pending"] >= CONSOLIDATE_EVERY
     if dbg is not None:
         dbg.update(
-            project=project, ledger_id=recorded["ledger_id"], pending=recorded["pending"],
+            project=project, cwd_project=cwd_project, ledger_id=recorded["ledger_id"], pending=recorded["pending"],
             consolidate_triggered=triggered,
             truncated={"user": user_truncated, "grounding": grounding_truncated, "assistant": assistant_truncated},
             user_text=user_text, grounding_text=grounding_text, assistant_text=assistant_text,
