@@ -2,8 +2,8 @@
 
 - 7a: hooks と MCP サーバの `MemoryEngine(...)` の構築は、すべて `new_life=False` を明示する (engine の既定は True)。
 - 2c: `strength` を書く式は、(ファイル, 囲む関数, 式の形) の組で数えて完全一致を固定する。許可は 3 か所:
-  `AlayaStore.imprint._reinforce` の `+=` (reinforce の加算)・`AlayaStore.imprint` の `=` (supersede の数え直し)・
-  `AlayaStore.imprint` の dict リテラル (新規植え付け)。代入・`del`・`pop`・`setdefault`・`update`・`dict(strength=)`・`setattr` を見る。
+  `AlayaStore._reinforce_seed` の `+=` (reinforce の加算)・`AlayaStore._supersede_target` の `=` (supersede の数え直し)・
+  `AlayaStore._plant_seed` の dict リテラル (新規植え付け)。代入・`del`・`pop`・`setdefault`・`update`・`dict(strength=)`・`setattr` を見る。
 """
 import ast
 import functools
@@ -98,15 +98,15 @@ class TestMemoryEngineConstructionDeclaresNewLifeFalse(unittest.TestCase):
 
 
 class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
-    # (ファイル, 囲む関数, 式の形) -> 件数。alaya.py:3097 `seed["strength"] += gained` (reinforce) は imprint の入れ子関数
-    # _reinforce、alaya.py:3334 `target["strength"] = gained` (supersede の数え直し) と alaya.py:3598 の新規種子の
-    # dict の `"strength": gained` は AlayaStore.imprint。関数の中の別の行・別の形 (`-=`・`del`・`pop` など) は組が変わって落ちる。
-    # `_hist(..., strength=...)` (alaya.py:3328) は history の項を作る呼び出しで種子の strength ではないので数えない
+    # (ファイル, 囲む関数, 式の形) -> 件数。`seed["strength"] += reading.gained` (reinforce) は AlayaStore._reinforce_seed、
+    # `target["strength"] = reading.gained` (supersede の数え直し) は AlayaStore._supersede_target、新規種子の
+    # dict の `"strength": reading.gained` は AlayaStore._plant_seed (整理 2 段目で `imprint` から分けた)。関数の中の別の行・別の形 (`-=`・`del`・`pop` など) は組が変わって落ちる。
+    # `_history_entry(..., strength=...)` (`_supersede_target` の history の項) は history の項を作る呼び出しで種子の strength ではないので数えない
     # (見るのは `dict(...)`・`.update(...)`・`.setdefault`・`.pop`・`setattr` だけ)。
     EXPECTED = {
-        ("alaya.py", "AlayaStore.imprint._reinforce", "AugAssign:Add"): 1,
-        ("alaya.py", "AlayaStore.imprint", "Assign"): 1,
-        ("alaya.py", "AlayaStore.imprint", "Dict"): 1,
+        ("alaya.py", "AlayaStore._reinforce_seed", "AugAssign:Add"): 1,
+        ("alaya.py", "AlayaStore._supersede_target", "Assign"): 1,
+        ("alaya.py", "AlayaStore._plant_seed", "Dict"): 1,
     }
 
     @staticmethod
@@ -412,11 +412,12 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
     # 他の辞書リテラルは、種子の欄を読んで写す表示用 (`seed.get('sansho')`) で、種子を書かない。
     # 右辺の字面まで固定するのは、同じ場所で `proposal.get("sansho")` (提案の自称) に替わる違反を捉えるため。
     EXPECTED = {
-        ("alaya.py", "AlayaStore.imprint", "Assign", "decision['sansho']"): 1,
-        ("alaya.py", "AlayaStore.imprint", "Assign", "sansho_class"): 2,
-        ("alaya.py", "AlayaStore.imprint", "Dict", "'遍計所執'"): 1,
-        ("alaya.py", "AlayaStore.imprint", "Dict", "sansho_class"): 1,
-        ("alaya.py", "AlayaStore.imprint._twin_match", "Assign", "sansho_class"): 1,
+        ("alaya.py", "_ImprintRecord.regate", "Assign", "decision['sansho']"): 1,
+        ("alaya.py", "AlayaStore._supersede_target", "Assign", "reading.sansho_class"): 1,
+        ("alaya.py", "AlayaStore._merge_similar", "Assign", "reading.sansho_class"): 1,
+        ("alaya.py", "AlayaStore._quarantine_proposal", "Dict", "'遍計所執'"): 1,
+        ("alaya.py", "AlayaStore._plant_seed", "Dict", "reading.sansho_class"): 1,
+        ("alaya.py", "_ImprintRecord.twin_match", "Assign", "sansho_class"): 1,
         ("alaya.py", "_history_entry", "Dict", "seed.get('sansho')"): 1,
         ("engine.py", "MemoryEngine.compact._op", "Dict", "seed.get('sansho')"): 1,
         ("engine.py", "MemoryEngine.replace_seed._op", "Dict",
@@ -434,12 +435,13 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
     EXPECTED_MERGES = {
         ('alaya.py', 'AlayaStore._circle_verdicts', "dict(copy.deepcopy(groups[gi]), representative=seed.get('id'))"): 1,
         ('alaya.py', 'AlayaStore._kind_limits', 'dict(INDEX_KIND_LIMITS)'): 1,
-        ('alaya.py', 'AlayaStore.imprint', 'dict(decision)'): 1,
-        ('alaya.py', 'AlayaStore.imprint', 'dict(decision, spans=repointed)'): 2,
-        ('alaya.py', 'AlayaStore.imprint', 'dict(proposal)'): 1,
-        ('alaya.py', 'AlayaStore.imprint', 'dict(r, turn_index=first)'): 1,
-        ('alaya.py', 'AlayaStore.imprint', 'dict(repointed[pos], turn_index=row)'): 1,
-        ('alaya.py', 'AlayaStore.imprint', 'injected_ids.update(injected_by_turn[i])'): 1,
+        ('alaya.py', '_ImprintRecord.__init__', 'dict(decision)'): 1,
+        ('alaya.py', '_narrow_to_shared_seat', 'dict(decision, spans=repointed)'): 1,
+        ('alaya.py', '_narrow_to_shared_seat', 'dict(proposal)'): 1,
+        ('alaya.py', '_narrow_to_shared_seat', 'dict(r, turn_index=first)'): 1,
+        ('alaya.py', '_read_proposal', 'dict(decision, spans=repointed)'): 1,
+        ('alaya.py', '_read_proposal', 'dict(repointed[pos], turn_index=row)'): 1,
+        ('alaya.py', 'AlayaStore._match_echo', 'injected_ids.update(injected_by_turn[i])'): 1,
         ('alaya.py', '_history_entry', 'entry.update(extra)'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.plain if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.sep if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
@@ -474,31 +476,216 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         self.assertEqual([(s_, ast.unparse(v)) for n, s_ in _walk_scoped(tree) if isinstance(n, ast.Dict)
                           for k, v in zip(n.keys, n.values) if k is None], [("f", "p")])
 
-    def test_imprints_sansho_class_is_the_gates_decision_and_nothing_else(self):
-        # imprint の `sansho_class` は 1 回だけ `decision["decision"]` から代入され、`decision` はゲート
-        # (`sansho.evaluate_proposal`) の出力か、その spans だけを付け替えた写しだけ。
-        tree = _tree("alaya.py")
-        found = Counter()
+    # imprint を段に分けた (整理 2 段目) ため、身分 (`sansho_class`) と判定 (`decision`) は関数の間を渡る。1 つの関数の中の代入の数えでは
+    # 閉じないので、検査を対にした: この lint (分けた関数の全部での代入・`_Reading` を作る所・提案の自称の欄を読む所の数え) と、
+    # tests/test_imprint_sansho_from_gate.py の挙動のテスト (書かれた身分が最後のゲートの出力と等しい・提案の自称を変えても結果が変わらない)。
+    # この lint は禁止形の網で、証明ではない (ここに無い形で身分を渡す書き方は捉えない。それは挙動のテストが受ける)。
+    # 分けた関数の名 (`_walk_scoped` の scope)。段を分けたら足す。
+    IMPRINT_SPLIT_SCOPES = (
+        "AlayaStore.imprint", "AlayaStore._quarantine_proposal", "AlayaStore._choose_target", "AlayaStore._supersede_target",
+        "AlayaStore._supersede_siblings", "AlayaStore._reinforce_seed", "AlayaStore._reinforce_target", "AlayaStore._best_similar",
+        "AlayaStore._merge_similar", "AlayaStore._match_settled", "AlayaStore._match_echo", "AlayaStore._match_request_echo",
+        "AlayaStore._plant_seed",
+        "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
+        "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection",
+    )
+    # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。
+    PROPOSAL_NAMES = ("proposal", "narrowed")
+
+    @classmethod
+    def _is_proposal_expr(cls, node):
+        """提案を指す式か: 名 (`proposal`・`narrowed`) か、受け手が何でも属性 `.proposal` (`reading.proposal`・`r.proposal`)。"""
+        return (isinstance(node, ast.Name) and node.id in cls.PROPOSAL_NAMES) or (isinstance(node, ast.Attribute) and node.attr == "proposal")
+
+    @classmethod
+    def _imprint_gate_lint(cls, tree):
+        """分けた関数の全部で: (`sansho_class`・`decision` への代入の (scope, 名, 右辺), `_Reading(...)` を呼ぶ所と `sansho_class` に渡す式,
+        `_replace` の属性の数, 提案の `sansho`・`source` の欄を読む所) を返す。"""
+        def in_split(scope):
+            return any(scope == x or scope.startswith(x + ".") for x in cls.IMPRINT_SPLIT_SCOPES)
+
+        names = ("sansho_class", "decision")
+        found, readings, replaces, claim_reads = Counter(), [], 0, []
         for node, scope in _walk_scoped(tree):
-            if scope.split(".")[:2] != ["AlayaStore", "imprint"]:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_Reading":
+                kw = {k.arg: ast.unparse(k.value) for k in node.keywords}
+                readings.append((scope, kw.get("sansho_class"), len(node.args), None in kw))
+            if not in_split(scope):
                 continue
+            if isinstance(node, ast.Attribute) and node.attr == "_replace":
+                replaces += 1
+            if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value in ("sansho", "source") \
+                    and cls._is_proposal_expr(node.value):
+                claim_reads.append((scope, ast.unparse(node)))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop", "setdefault") \
+                    and cls._is_proposal_expr(node.func.value) \
+                    and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value in ("sansho", "source"):
+                claim_reads.append((scope, ast.unparse(node)))
             if isinstance(node, ast.Assign):
                 for t in node.targets:
-                    if isinstance(t, ast.Name) and t.id in ("sansho_class", "decision"):
+                    if isinstance(t, ast.Name) and t.id in names:
                         found[(scope, t.id, ast.unparse(node.value))] += 1
                     elif isinstance(t, (ast.Tuple, ast.List)) and any(
-                            isinstance(e, ast.Name) and e.id in ("sansho_class", "decision") for e in ast.walk(t)):
+                            isinstance(e, ast.Name) and e.id in names for e in ast.walk(t)):
                         found[(scope, "destructure", ast.unparse(node.value))] += 1
             elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.NamedExpr)):
-                tgt = node.target
-                if any(isinstance(e, ast.Name) and e.id in ("sansho_class", "decision") for e in ast.walk(tgt)):
+                if any(isinstance(e, ast.Name) and e.id in names for e in ast.walk(node.target)):
                     found[(scope, type(node).__name__, "")] += 1
-        self.assertEqual(dict(found), {
+        return dict(found), readings, replaces, claim_reads
+
+    def test_imprints_sansho_class_is_the_gates_decision_and_nothing_else(self):
+        # `sansho_class` は `_Reading` の欄としてだけ 1 回 `decision["decision"]` から作られ (`_read_proposal` の 1 か所)、分けた段の関数は
+        # `reading.sansho_class`・`reading.decision` を読むだけで代入しない (`imprint` の `decision` の代入はゲートの出力 1 件だけ)。`decision` はゲート (`sansho.evaluate_proposal`) の出力か、その spans だけを付け替えた写しだけ。
+        found, readings, replaces, claim_reads = self._imprint_gate_lint(_tree("alaya.py"))
+        self.assertEqual(found, {
             ("AlayaStore.imprint", "decision", "sansho.evaluate_proposal(proposal, window)"): 1,
-            ("AlayaStore.imprint", "decision", "sansho.evaluate_proposal(narrowed, window)"): 1,
-            ("AlayaStore.imprint", "decision", "dict(decision, spans=repointed)"): 2,
-            ("AlayaStore.imprint", "sansho_class", "decision['decision']"): 1,
+            ("_narrow_to_shared_seat", "decision", "sansho.evaluate_proposal(narrowed, window)"): 1,
+            ("_narrow_to_shared_seat", "decision", "dict(decision, spans=repointed)"): 1,
+            ("_read_proposal", "decision", "_narrow_to_shared_seat(window, proposal, decision, rec, session_by_turn)"): 1,
+            ("_read_proposal", "decision", "dict(decision, spans=repointed)"): 1,
         })
+        self.assertEqual(readings, [("_read_proposal", "decision['decision']", 0, False)])
+        self.assertEqual(replaces, 0)
+        self.assertEqual(claim_reads, [])
+
+    def test_gate_lint_sees_deliberately_broken_forms(self):
+        # lint 自身の確認: わざと破った書き方を捉える (捉えなければ上の検査は空振りしている)。
+        def lint(src):
+            return self._imprint_gate_lint(ast.parse(src))
+
+        def clean(extra):
+            return ("def _read_proposal(window, proposal, decision, rec):\n"
+                    "    return _Reading(sansho_class=decision['decision'])\n" + extra)
+
+        found, readings, replaces, claims = lint(clean(""))
+        self.assertEqual((found, readings, replaces, claims), ({}, [("_read_proposal", "decision['decision']", 0, False)], 0, []))
+        # 身分を提案の自称から渡す
+        _, readings, _, _ = lint("def _read_proposal(proposal, decision):\n    return _Reading(sansho_class=proposal.get('sansho'))\n")
+        self.assertEqual(readings, [("_read_proposal", "proposal.get('sansho')", 0, False)])
+        # 読みを作る所が 2 つ・**展開
+        _, readings, _, _ = lint(clean("def _form_rejection(d):\n    return _Reading(**d)\n"))
+        self.assertEqual(len(readings), 2)
+        self.assertEqual(readings[1], ("_form_rejection", None, 0, True))
+        # `_replace` で欄を差し替える
+        _, _, replaces, _ = lint("def _collect_evidence(r):\n    return r._replace(sansho_class='圓成實')\n")
+        self.assertEqual(replaces, 1)
+        # 提案の自称の欄を読む (添字・get・分けた関数の入れ子の中)
+        _, _, _, claims = lint(
+            "def _read_proposal(proposal, narrowed):\n"
+            "    a = proposal['sansho']\n"
+            "    b = proposal.get('source')\n"
+            "    def inner():\n"
+            "        return narrowed['source']\n")
+        self.assertEqual(sorted(c[1] for c in claims), ["narrowed['source']", "proposal.get('source')", "proposal['sansho']"])
+        # 分けた後の段の関数が提案を読む主な形: 属性 `.proposal` 経由 (受け手は何でも)
+        _, _, _, claims = lint(
+            "def _form_rejection(reading, r):\n"
+            "    a = reading.proposal.get('sansho')\n"
+            "    b = r.proposal['source']\n"
+            "    c = reading.proposal.pop('sansho', None)\n"
+            "    d = self.reading.proposal.setdefault('source', 'x')\n"
+            "    e = reading.proposal.get('content')\n"
+            "    f = reading.decision['source']\n")
+        self.assertEqual(sorted(c[1] for c in claims), [
+            "r.proposal['source']", "reading.proposal.get('sansho')", "reading.proposal.pop('sansho', None)",
+            "self.reading.proposal.setdefault('source', 'x')"])
+        # 分けた関数の中の新しい代入 (別の右辺・分解・加算・for・:=)
+        found, _, _, _ = lint(
+            "def _form_rejection(decision, proposal):\n"
+            "    sansho_class = proposal.get('x')\n"
+            "    decision, other = proposal, 1\n"
+            "    sansho_class += 1\n"
+            "    for decision in []:\n"
+            "        pass\n"
+            "    (decision := proposal)\n")
+        self.assertEqual(found, {
+            ("_form_rejection", "sansho_class", "proposal.get('x')"): 1,
+            ("_form_rejection", "destructure", "(proposal, 1)"): 1,
+            ("_form_rejection", "AugAssign", ""): 1,
+            ("_form_rejection", "For", ""): 1,
+            ("_form_rejection", "NamedExpr", ""): 1,
+        })
+        # 分けていない関数 (対象の外) の代入は数えない
+        found, _, _, _ = lint("def unrelated(proposal):\n    decision = proposal\n")
+        self.assertEqual(found, {})
+
+    def test_gate_lint_sees_reads_through_reading_proposal(self):
+        # 分けた後の段の関数は提案を `reading.proposal` / `r.proposal` で読む。その経由の自称の読みも数える (受け手が名でなくても)。
+        _, _, _, claims = self._imprint_gate_lint(ast.parse(
+            "def _form_rejection(reading, r):\n"
+            "    a = reading.proposal.get('sansho')\n"
+            "    b = r.proposal['source']\n"))
+        self.assertEqual(len(claims), 2)
+        self.assertEqual([c[0] for c in claims], ["_form_rejection", "_form_rejection"])
+
+    # 分ける前から在った、`imprint` の周りの助け手 (段ではない)。一覧に入れない。
+    IMPRINT_PREEXISTING_HELPERS = ("AlayaStore._turn_record", "AlayaStore.append_imprint_log", "AlayaStore._append_quarantine", "AlayaStore._find_seed")
+
+    @classmethod
+    def _imprint_scope_report(cls, tree):
+        """(alaya.py に定義された名の全部, `AlayaStore.imprint` から `self.<名>` と名で呼ばれる関数・メソッドの閉包) を返す。
+        閉包は AlayaStore のメソッドの間だけを辿る (`imprint` が名で呼ぶ module の関数・クラスは、`imprint` の本体から 1 段だけ)。"""
+        defined = set()
+
+        def visit(node, prefix):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    name = prefix + child.name
+                    defined.add(name)
+                    visit(child, name + ".")
+                else:
+                    visit(child, prefix)
+        visit(tree, "")
+        methods = {n.name: n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == "AlayaStore"
+                   for n in c.body if isinstance(n, ast.FunctionDef)}
+        modnames = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+
+        def refs(fn, module_names):
+            out = set()
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self" and n.attr in methods:
+                    out.add("AlayaStore." + n.attr)
+                if module_names and isinstance(n, ast.Name) and n.id in modnames:
+                    out.add(n.id)
+            return out
+
+        seen, todo = {"AlayaStore.imprint"}, [("AlayaStore.imprint", True)]
+        while todo:
+            name, module_names = todo.pop()
+            for ref in refs(methods[name.split(".", 1)[1]], module_names):
+                if ref not in seen:
+                    seen.add(ref)
+                    if ref.startswith("AlayaStore."):
+                        todo.append((ref, False))
+        return defined, seen
+
+    def test_imprint_split_scopes_exist_and_cover_callees(self):
+        # 一覧の名が全部 alaya.py に在る (名を替えた・消した関数が、黙って lint の外に落ちない) ことと、`imprint` から名で呼ばれる
+        # 関数・メソッド (閉包) が全部一覧に在ることを確かめる。分ける前から在る助け手は、上の表に名を挙げて外す。
+        defined, reached = self._imprint_scope_report(_tree("alaya.py"))
+        self.assertEqual(sorted(x for x in self.IMPRINT_SPLIT_SCOPES if x not in defined), [])
+        self.assertEqual(sorted(x for x in reached if x not in self.IMPRINT_SPLIT_SCOPES and x not in self.IMPRINT_PREEXISTING_HELPERS), [])
+        self.assertTrue(set(self.IMPRINT_PREEXISTING_HELPERS) <= defined)
+        # 閉包が空でないこと (辿れていなければ何も決めない)
+        self.assertGreaterEqual(len(reached), 15)
+
+    def test_scope_report_sees_a_missing_name_and_an_uncovered_callee(self):
+        # 検出器自身の確認: 無い名は defined に出ず、一覧に無い呼ばれる関数は閉包に出る。
+        tree = ast.parse(
+            "class AlayaStore:\n"
+            "    def imprint(self):\n"
+            "        self._a()\n"
+            "        return _Rec()\n"
+            "    def _a(self):\n"
+            "        self._b()\n"
+            "    def _b(self):\n"
+            "        pass\n"
+            "class _Rec:\n"
+            "    pass\n")
+        defined, reached = self._imprint_scope_report(tree)
+        self.assertIn("AlayaStore._a", defined)
+        self.assertNotIn("AlayaStore._gone", defined)
+        self.assertEqual(sorted(reached), ["AlayaStore._a", "AlayaStore._b", "AlayaStore.imprint", "_Rec"])
 
     def test_detector_sees_a_self_reported_right_hand_side(self):
         src = (
@@ -707,7 +894,7 @@ class TestImprintLogAndManasWritersAreFixed(unittest.TestCase):
     def test_imprint_log_and_quarantine_are_written_only_inside_alaya_imprint(self):
         # AGENTS.md の不変条件 4 のとおり、`alaya.imprint` を呼ぶ動詞は imprint・consolidate・replace_seed (raiya-correct) の 3 つ。
         self.assertEqual(_call_census("append_imprint_log"), {("alaya.py", "AlayaStore.imprint", "self"): 1})
-        self.assertEqual(_call_census("_append_quarantine"), {("alaya.py", "AlayaStore.imprint", "self"): 1})
+        self.assertEqual(_call_census("_append_quarantine"), {("alaya.py", "AlayaStore._quarantine_proposal", "self"): 1})
         self.assertEqual(_call_census("imprint"), {
             ("cli.py", "Agent.imprint_from_turn", "self.engine"): 1,
             ("engine.py", "MemoryEngine.consolidate._write", "self.alaya"): 1,
@@ -3207,7 +3394,7 @@ class TestNoStateAttachedToModulesClassesOrFunctions(unittest.TestCase):
     #   第 1 引数の入れ物を変える関数 (`heappush`・`next` など。`_MUTATING_FUNCS`) も数える。
     # 受け手の側 (モジュール直下で可変の物に束縛される名前) は EXPECTED_MODULE_MUTABLES が全ファイルで固定する (書き方を問わない網)。
     # 限定 (追加): factory の閉包のセル (`def make(): c = []; def f(): c.append(1); return f`) は塞がない。呼び出しごとの局所の入れ物を入れ子の関数が書く形が
-    #   raiya/ に約 30 行あり (alaya.py の `_note`・`parse` など)、関数が呼び出しより長く生きるかは AST では分からない。モジュール直下の可変の束縛を許可表にしたので、
+    #   raiya/ に十数行あり (alaya.py の `_span_remainders_fn` の `parse`・compact.py の `_render` の `_flush` など。2026-12-20 の数え直しで 13 行: `imprint` を段に分けて入れ子の `_note` などが消えた)、関数が呼び出しより長く生きるかは AST では分からない。モジュール直下の可変の束縛を許可表にしたので、
     #   閉包が呼び出しをまたいで持つ状態は factory がモジュール直下で呼ばれて束縛された名前 (`_f = make()` = 作り手の呼び出し) として表に出る。
     # 受け手の側の限定: `X = mod.TABLE` のような属性の別名・`X = TABLE[k]` のような添字の別名・他のオブジェクトの属性経由は見ない。
     #   モジュール直下の walrus (`(_X := [])`)・`for _X in ...`・`with ... as _X` での束縛も受け手の側では見ない (その名前への関数からの書きは modwrite が拾う)。
@@ -4244,7 +4431,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
     #   メタクラスの `__init_subclass__`・`setattr` は見ない (メソッドの中での `cls.<名前> = …`・`<クラス名>.<名前> = …`・`type(self).<名前> = …`・`self.__class__.<名前> = …` は TestClassAttributeWritesAreFixed が数える)。クラス本体の中の式の文 (`register(...)` など) は
     #   名前 `<文>` の行として数える。
     EXPECTED_CLASSES = [
-        ("alaya.py", "AlayaStore"), ("alaya.py", "KindSpec"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_RunIndex"),
+        ("alaya.py", "AlayaStore"), ("alaya.py", "KindSpec"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_ImprintJudge"), ("alaya.py", "_ImprintRecord"), ("alaya.py", "_Reading"), ("alaya.py", "_RunIndex"),
         ("backend.py", "BackendError"), ("backend.py", "Settings"),
         ("cli.py", "Agent"),
         ("config.py", "Config"), ("config.py", "Issue"),
@@ -4269,6 +4456,14 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
             ("_RunIndex", "lengths", ": tuple"), ("_RunIndex", "plain", ": frozenset"), ("_RunIndex", "plain_lengths", ": dict"),
             ("_RunIndex", "runs", ": frozenset"), ("_RunIndex", "sep", ": frozenset"), ("_RunIndex", "sep_lengths", ": dict"),
             ("_RunIndex", "wide", ": frozenset"), ("_RunIndex", "wide_lengths", ": dict"),
+            # _Reading: NamedTuple の欄 (注釈だけ)。`imprint` 1 回の読みで、`_read_proposal` が 1 度だけ作る (値は呼び出し 1 回の局所)。
+            ("_Reading", "approval_pair_only", ": bool"), ("_Reading", "content", ": str"), ("_Reading", "decision", ": dict"),
+            ("_Reading", "evidence_entries", ": list"), ("_Reading", "gained", ": int"), ("_Reading", "grounded", ": list"),
+            ("_Reading", "injected_by_turn", ": typing.Optional[dict]"), ("_Reading", "kind", ": str"), ("_Reading", "life", ": int"),
+            ("_Reading", "polarity", ": str"), ("_Reading", "project", ": typing.Optional[str]"), ("_Reading", "proposal", ": dict"),
+            ("_Reading", "proposal_has_user_span", ": bool"), ("_Reading", "replacement_for", ": typing.Optional[int]"),
+            ("_Reading", "sansho_class", ": str"), ("_Reading", "session_by_turn", ": typing.Optional[list]"),
+            ("_Reading", "topic_borrowed", ": bool"), ("_Reading", "window", ": tuple"),
             # KindSpec: NamedTuple の欄 (注釈だけ。種類 1 つぶんの性質で、表 `KINDS` の行になる。種類を足しても行は増えない)。
             ("KindSpec", "echo_new_guard", ": bool"), ("KindSpec", "form_rule", ": typing.Optional[typing.Callable]"),
             ("KindSpec", "germination_conditions", ": int"), ("KindSpec", "guide", ": typing.Optional[str]"),

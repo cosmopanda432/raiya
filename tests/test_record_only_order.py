@@ -1,4 +1,4 @@
-"""`AlayaStore.imprint` の入れ子関数 `_record_only_d_r_rreq` (整理 1 段目 B・挙動不変) の順序の pin。
+"""`AlayaStore.imprint` の段 `_ImprintJudge.record_only_d_r_rreq` (整理 1 段目 B・挙動不変) の順序の pin。
 明示 reinforce の腕と類似併合の腕のどちらでも、D (user span 0 本の提案は user の逐語を持つ種子を強めない) が R (注入済みの種子の復唱) より先に効く:
 D と R の両方に当たる種子では記録の鍵は `user_span_match` で `echo_match` ではない。D に当たらない種子 (user の逐語が無い) では R が効く。
 R と R' は排他 (R は user span 0 本か承認の対、R' は user span ありで承認の対でない) なので、両方に当たる種子は作れない。

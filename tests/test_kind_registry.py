@@ -435,8 +435,8 @@ _KIND_LITERAL_SITE_ROWS = (
     ("alaya.py", "approval_only", "決定", 1, "§5.5 決定: 承認の対"),
     ("alaya.py", "_resolve_kind", "決定", 1, "§5.5 決定: 決定 の形と承認の対"),
     ("alaya.py", "_promote_disposition", "決定", 2, "§5.5 決定: 性向 からの上げ"),
-    ("alaya.py", "imprint", "決定", 1, "§5.5 決定: 承認の対の項"),
-    ("alaya.py", "imprint._vd_of", "決定", 1, "§5.5 決定: 値の食い違い (VD)"),
+    ("alaya.py", "_match_echo", "決定", 1, "§5.5 決定: 承認の対の項"),
+    ("alaya.py", "vd_of", "決定", 1, "§5.5 決定: 値の食い違い (VD)"),
     # --- 回避策 (§5.5 回避策: 原因 → 回避) ---
     ("alaya.py", "form_in_user_evidence", "回避策", 1, "§5.5 回避策: form_in_user_evidence"),
     ("alaya.py", "_resolve_kind", "回避策", 2, "§5.5 回避策: 原因の印と対"),
@@ -444,7 +444,7 @@ _KIND_LITERAL_SITE_ROWS = (
     # --- 所在 (§5.5 所在: 在処の形と休眠) ---
     ("alaya.py", "form_in_user_spans_for_kind", "所在", 2, "§5.5 所在: path・URL・区切りの語"),
     ("alaya.py", "_absent_local_paths", "所在", 1, "§5.5 所在: 休眠"),
-    ("alaya.py", "imprint", "所在", 1, "§5.5 所在: 理由の文の選び"),
+    ("alaya.py", "_form_rejection", "所在", 1, "§5.5 所在: 理由の文の選び"),
     ("manas.py", "_mixed_heading", "所在", 1, "§5.5 所在: 處の見出し (manas)"),
     ("manas.py", "_place_only", "所在", 1, "§5.5 所在: 處の見出し (manas)"),
     # --- 性向 (§5.5 性向: 既定の種類) ---
@@ -455,9 +455,15 @@ _KIND_LITERAL_SITE_ROWS = (
     ("alaya.py", "plant_precheck", "再開点", 1, "§5.5 再開点: plant_precheck"),
     ("alaya.py", "_germination_verdicts", "再開点", 1, "§5.5 再開点: 発芽しない"),
     ("alaya.py", "resume_point", "再開点", 1, "§5.5 再開点: resume_point"),
-    ("alaya.py", "imprint", "再開点", 9, "§5.5 再開点: RP2b・1 件の特則 と §3.2 (ii) の否定 (双子・supersede の守り 3・横断の部分交代・D・取り下げ照合) の 9 行"),
-    ("alaya.py", "imprint._echoes_injection", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R)"),
-    ("alaya.py", "imprint._request_echo", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R')"),
+    ("alaya.py", "_form_rejection", "再開点", 1, "§5.5 再開点: RP2b"),
+    ("alaya.py", "_twin_applies", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (双子照合)"),
+    ("alaya.py", "_choose_target", "再開点", 1, "§5.5 再開点: 1 件の特則"),
+    ("alaya.py", "_supersede_target", "再開点", 3, "§5.5 再開点: §3.2 (ii) の否定 (supersede の守り 3)"),
+    ("alaya.py", "_supersede_siblings", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (横断の部分交代)"),
+    ("alaya.py", "_reinforce_target", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (D)"),
+    ("alaya.py", "_merge_similar", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (取り下げ照合)"),
+    ("alaya.py", "echoes_injection", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R)"),
+    ("alaya.py", "request_echo", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R')"),
     ("manas.py", "_recency_tag", "再開点", 1, "§5.5 再開点: 時の札 (manas)"),
     ("manas.py", "_g_branch_applies", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (G の枝。§5.6 にも)"),
 )

@@ -1258,7 +1258,7 @@ def _decision_form_in_grounded_spans(grounded_spans, conditions, window=None, se
 def _topic_bodies(spans, window, session_by_turn=None, user_side=True):
     """値の食い違い (VD) の「言った」側に足す、題を見た本文の list (`_answered_body`・重複は 1 つ)。`user_side` が真 (題を借りた決定) なら
     圓成實 の span のうち題を借りられるもの (`_cannot_borrow_topic` が偽) の本文、偽 (承認の対) なら assistant の span (圓成實 でない) の本文。純関数。
-    呼び手 (`imprint._vd_of`) は、旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときはこの本文を読まない (§7.6 の 2)。"""
+    呼び手 (`_ImprintJudge.vd_of`) は、旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときはこの本文を読まない (§7.6 の 2)。"""
     turns = window if isinstance(window, (list, tuple)) else ()
     seats = _seats_of(turns, session_by_turn)
     bodies = []
@@ -2542,6 +2542,464 @@ def germination_sort_key(seed, matched):
     return (sansho.sansho_sort_key(seed)[0], -n, -seed.get("strength", 0))
 
 
+class _ImprintRecord:
+    """`AlayaStore.imprint` 1 回分の記 = imprint_log に足す行 `log_entry` と戻り値 `result` (整理 2 段目)。
+
+    記録は判定の前に足す (KUN-1): `append_imprint_log` に渡した `log_entry` を、後の段が同じ dict のまま書き足す
+    (写しにすると理由が記録に残らない)。種子は書かない。種子・隔離を書くのは `AlayaStore` の段だけ。
+    理由の文は `note` で足す (`log_entry["reason"]` と `result["reason"]` は同じ文字列)。"""
+
+    def __init__(self, life, turn, proposal, decision):
+        self.log_entry = {
+            "life": life,
+            "turn": turn,
+            "proposal": copy.deepcopy(proposal),
+            "decision": decision["decision"],
+            "reason": decision["reason"],
+            # 決定が書き込んだ種子の id (inspect spec §2.2)。new = 新しい id、merge/reinforce/supersede =
+            # 書き込んだ先の id。reject と 遍計所執 は None のまま。古い行には欄が無い (書き換えない)。
+            "seed_id": None,
+        }
+        self.result = dict(decision)
+        self.result["seed"] = None
+        self.result["is_new"] = None
+
+    def note(self, text):
+        self.log_entry["reason"] = self.log_entry["reason"] + " / " + text
+        self.result["reason"] = self.log_entry["reason"]
+
+    def reject(self, text):
+        self.log_entry["decision"] = "reject"
+        self.result["decision"] = "reject"
+        self.note(text)
+        return self.result
+
+    def regate(self, decision):
+        """座の貼り合わせの後の判定し直し (X2b): 新しい判定を記録行と結果に写す (理由は置き換わる)。"""
+        self.log_entry["decision"] = self.result["decision"] = decision["decision"]
+        self.result["sansho"] = decision["sansho"]
+        self.result["spans"] = decision["spans"]
+        self.result["grounded_conditions"] = decision["grounded_conditions"]
+        self.log_entry["reason"] = self.result["reason"] = decision["reason"]
+
+    def record_only(self, seed, note, key):
+        self.note(note)
+        self.log_entry["seed_id"] = seed["id"]
+        self.result["seed"] = None
+        self.result["is_new"] = None
+        self.result[key] = seed["id"]
+        return self.result
+
+    def twin_match(self, seed, e_id, sansho_class):
+        """双子照合 (#78): 依他起の提案が生きた圓成實 #`e_id` に隠された双子 `seed` (H) へ落ちた = 植えず・強度を変えず記録だけ残す (H は不変)。
+        `_ImprintJudge.twin_match` が呼ぶ。双子照合の結果 (`decision`・`sansho` など) を書くのはこの記の側。"""
+        self.note("生きた圓成實 #{} に隠された双子 #{} への再提案のため積まない".format(e_id, seed["id"]))
+        self.log_entry["decision"] = self.result["decision"] = "双子照合"
+        self.log_entry["seed_id"] = seed["id"]
+        self.result["sansho"] = sansho_class
+        self.result["seed"] = None
+        self.result["is_new"] = None
+        self.result["twin_match"] = seed["id"]
+        return self.result
+
+
+class _Reading(typing.NamedTuple):
+    """`_read_proposal` が作る、ゲートを通った提案の読み (整理 2 段目)。作るのは `_read_proposal` の 1 か所だけで、作った後に
+    書き換えない。`decision` は別の座の貼り合わせ・承認の付け替えを経た最後のゲートの出力で、`sansho_class` はその `decision["decision"]`。
+    `evidence_entries` は種子の `evidences` にそのまま入る (同じ物を指す)。"""
+    window: tuple
+    decision: dict
+    life: int
+    content: str
+    polarity: str
+    kind: str
+    approval_pair_only: bool
+    topic_borrowed: bool
+    sansho_class: str
+    grounded: list
+    evidence_entries: list
+    gained: int
+    project: typing.Optional[str]
+    proposal_has_user_span: bool
+    proposal: dict
+    replacement_for: typing.Optional[int]
+    injected_by_turn: typing.Optional[dict]
+    session_by_turn: typing.Optional[list]
+
+
+def _content_and_polarity(proposal):
+    """提案の content (無ければ空) と polarity (列挙に無ければ 無記)。"""
+    content = proposal.get("content") or ""
+    polarity = proposal.get("polarity")
+    if polarity not in VALID_POLARITIES:
+        polarity = "無記"
+    return content, polarity
+
+
+def _narrow_to_shared_seat(window, proposal, decision, rec, session_by_turn):
+    """段 2: #145 X2b -> X1 の別の座 (session) の言の貼り合わせ。遍計所執の隔離の後・形の検査の前。
+    直した `decision` を返す (効かないときは同じ物)。縁が座の外にあれば却下を `rec` に書いて None。"""
+    seats = [s if isinstance(s, str) else None for s in session_by_turn]
+    if len(seats) == len(window) and len(set(seats)) > 1:
+        span_seats = [_span_seats(r, window, seats) for r in decision["spans"]]
+        if not frozenset.intersection(*span_seats):
+            main = _main_seat(decision["spans"], window, seats)
+            keep = [i for i, st in enumerate(span_seats) if main in st]
+            dropped = len(span_seats) - len(keep)
+            kept_spans = {id(decision["spans"][i]) for i in keep}
+            narrowed = dict(proposal)
+            narrowed["evidence"] = [
+                {"source": r["source"], "span": r["span"]} for r in decision["spans"] if id(r) in kept_spans
+            ]
+            decision = sansho.evaluate_proposal(narrowed, window)
+            span_seats = [span_seats[i] for i in keep]
+            rec.regate(decision)
+            rec.note("別の座の span {} 本を外した".format(dropped))
+        allowed = frozenset.intersection(*span_seats)
+        for cond in decision["grounded_conditions"]:
+            if not any(
+                seats[i] in allowed and sansho.ground_conditions([cond], t.user_text, t.assistant_text)
+                for i, t in enumerate(window)
+            ):
+                rec.reject(CONDITION_FROM_OTHER_SESSION)
+                return None
+        # 往復の付け替え: ゲートの turn_index (最初の接地) の座が S の外にある span だけ、S の座で接地する
+        # 最初の往復に直す (ledger_id・strength・project が外した座の往復から取られないように)。S の中にある
+        # span は turn_index をそのまま (strength を変えない)。
+        repointed = []
+        for r in decision["spans"]:
+            if seats[r["turn_index"]] in allowed:
+                repointed.append(r)
+                continue
+            first = min(
+                i
+                for i, t in enumerate(window)
+                if seats[i] in allowed
+                and sansho.classify_sansho(r["span"], t.user_text, t.assistant_text) == r["sansho"]
+            )
+            repointed.append(dict(r, turn_index=first))
+        decision = dict(decision, spans=repointed)
+        rec.result["spans"] = repointed
+    return decision
+
+
+def _collect_evidence(window, decision, life, rec):
+    """段 4: 接地した span から証拠 (`evidence_entries`)・加算する強度 (`gained`)・project を取る。
+    project が往復を跨げば却下を `rec` に書いて None。戻り値は `(evidence_entries, gained, project)`。"""
+    # 提案内の重複 span を畳む。比較は三性ゲートと同じ正規化 (`sansho._n`) 済みの
+    # 文字列 + 接地した往復で行う (空白差だけの重複も同じ引用とみなす)。
+    evidence_entries = []
+    seen_spans = set()
+    grounded_turn_indexes = set()
+    for span_result in decision["spans"]:
+        key = (sansho._n(span_result["span"]), span_result["turn_index"])
+        if key in seen_spans:
+            continue
+        seen_spans.add(key)
+        grounded_turn_indexes.add(span_result["turn_index"])
+        turn = window[span_result["turn_index"]]
+        entry = {
+            "life": life,
+            # source は判定から導出する。span_result["source"] (提案の自称) は読まない
+            # -- 身分は自称できない (EXE-15)。
+            "source": "user" if span_result["sansho"] == "圓成實" else "assistant",
+            "span": span_result["span"],
+            "ledger_id": _ledger_id(turn),
+        }
+        if entry["ledger_id"] is None:
+            entry["turn"] = {"user_text": turn.user_text, "assistant_text": turn.assistant_text}
+        evidence_entries.append(entry)
+    # 加算する強度 = 接地した往復の数 (台帳の窓なら「別々の往復で裏付けられた件数」)。
+    # span の本数で数えると、同じ一往復から同趣旨の引用を 2 本並べるだけで依他起が
+    # 発芽閾値 2 に届いてしまう = 裏付けの厚みを提案側 (LLM) が決められてしまう。
+    gained = len(grounded_turn_indexes)
+
+    # 種子の project = 接地した往復の project 集合 (改修5 §4.2)。跨いでいれば却下。
+    status, project = _window_project(window, grounded_turn_indexes)
+    if status == "reject":
+        rec.reject(project)
+        return None
+    rec.result["project"] = project
+    return evidence_entries, gained, project
+
+
+def _form_rejection(kind, decision, grounded, window, replacement_for):
+    """段 5: 形の検査 (L・RP2b)。却下する理由の文か、通るなら None (純関数: 状態も記も触らない)。"""
+    # L (spec 2026-10-30-question-as-evidence §7): 圓成實 の 所在・性向 は形を担う user の span が無ければ
+    # 記録のみ。入力はゲート判定の span と縁だけ (提案の自称は読まない)。人の置き換えは除外。
+    # L' (spec §9): 4 つの形の判定は疑の文を除いた残り (U/RP2b/KP/EC6 と同じ `_span_remainders_fn(window)`) に対して行う。
+    if decision["decision"] == "圓成實" and kind in USER_SPAN_FORM_KINDS and replacement_for is None:
+        l_remainders_of = _span_remainders_fn(window)
+        user_spans = [
+            piece
+            for sp in decision["spans"]
+            if sp.get("sansho") == "圓成實"
+            for r in l_remainders_of(sp)
+            for piece in r.split("\n")
+            if piece.strip()
+        ]
+        if not form_in_user_spans_for_kind(kind, user_spans, grounded):
+            return PLACE_NEEDS_FORM_IN_USER_SPAN if kind == "所在" else DISPOSITION_NEEDS_FORM_IN_USER_SPAN
+    # RP2b (#115, spec 2026-10-31-resume-point-and-kind-name-design §7): 圓成實 の 再開点 は user の span の疑の文を除いた
+    # 残りに縁が 1 語以上無ければ記録のみ (新規・supersede とも。再開点 の特則より前)。依他起 (assistant の span) は不変。
+    if (
+        decision["decision"] == "圓成實"
+        and kind == "再開点"
+        and replacement_for is None
+        and not _resume_form_in_user_spans(decision["spans"], grounded, window)
+    ):
+        return RESUME_NEEDS_FORM_IN_USER_SPAN
+    return None
+
+
+def _read_proposal(window, proposal, decision, life, rec, replacement_for, injected_by_turn, session_by_turn):
+    """段 2〜5: ゲートを通った (遍計所執でない) 提案を読む。別の座の貼り合わせ・種類の形と承認の付け替え・証拠と project・形の検査を
+    この順に行い、`_Reading` を返す。却下するときは理由を `rec` に書いて None。`_Reading` を作るのはここだけ。"""
+    content, polarity = _content_and_polarity(proposal)
+    if session_by_turn is not None and replacement_for is None:
+        decision = _narrow_to_shared_seat(window, proposal, decision, rec, session_by_turn)
+        if decision is None:
+            return None
+
+    # 形の検査 (改修5 §4.3): kind の読み替え/却下は決定論の文字列検査。身分 (sansho) の判定の後、
+    # 接地した提案にだけ効く (列挙に無い kind は却下、決定/回避策/好みの形は 性向 に読み替え)。
+    kind, kind_note = _resolve_kind(
+        proposal, decision["spans"], decision["grounded_conditions"], window, allow_promotion=(replacement_for is None),
+        session_by_turn=session_by_turn,
+    )
+    if kind is None:
+        rec.reject(kind_note)
+        return None
+    if kind_note:
+        rec.note(kind_note)
+    # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
+    # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
+    approval_pair_only = kind_note == APPROVAL_PAIR_NOTE
+    topic_borrowed = kind_note == TOPIC_BORROWED_NOTE   # 題を前の本文から借りた 決定 (VD・EC2' が承認の対と同じ扱いにする)
+    if approval_pair_only:
+        pair = _approval_pair(decision["spans"], decision["grounded_conditions"], window, session_by_turn)
+        if pair is not None:   # `_resolve_kind` が同じ引数で当てたので None にはならない
+            pos, row = pair
+            repointed = list(decision["spans"])
+            repointed[pos] = dict(repointed[pos], turn_index=row)
+            decision = dict(decision, spans=repointed)
+            rec.result["spans"] = repointed
+    if replacement_for is not None:
+        # 人間の置き換え (raiya-correct replace): 由来を理由に残す。B4 の影はこの呼び出しでは飛ばす。
+        rec.note("置き換え: 取り下げた #{} の代わり (人間の宣言)".format(replacement_for))
+    rec.result["kind"] = kind
+    grounded = decision["grounded_conditions"]
+    collected = _collect_evidence(window, decision, life, rec)
+    if collected is None:
+        return None
+    evidence_entries, gained, project = collected
+    reason = _form_rejection(kind, decision, grounded, window, replacement_for)
+    if reason is not None:
+        rec.reject(reason)
+        return None
+    return _Reading(
+        window=window,
+        decision=decision,
+        life=life,
+        content=content,
+        polarity=polarity,
+        kind=kind,
+        approval_pair_only=approval_pair_only,
+        topic_borrowed=topic_borrowed,
+        # 身分はゲートの判定からだけ来る (提案の自称は読まない)。
+        sansho_class=decision["decision"],
+        grounded=grounded,
+        evidence_entries=evidence_entries,
+        gained=gained,
+        project=project,
+        # D / E (#101): 植え付け・置換の権利は user の逐語 span の有無で決める。ゲートの span 判定だけを読む。
+        proposal_has_user_span=any(sp.get("sansho") == "圓成實" for sp in decision["spans"]),
+        proposal=proposal,
+        replacement_for=replacement_for,
+        injected_by_turn=injected_by_turn,
+        session_by_turn=session_by_turn,
+    )
+
+
+def _twin_applies(reading):
+    """双子照合 (#78) を引く提案か: 依他起 ∧ 人の置き換えでない ∧ 再開点 でない。圓成實の提案・人の置き換え (replacement_for)・再開点では引かない。"""
+    return reading.sansho_class == "依他起" and reading.replacement_for is None and reading.kind != "再開点"
+
+
+class _ImprintJudge:
+    """`AlayaStore.imprint` 1 回分の、種子を見て判じる道具とその覚え (整理 2 段目)。併合できるか・越境・双子・復唱・値の食い違い・部分交代の材料。
+    種子は書かない (種子・隔離を書くのは `AlayaStore` の段だけ)。理由の文と記録のみの結果は `_ImprintRecord` に書く (双子照合の結果 = `rec.twin_match`)。
+
+    覚えは 2 つ: `_sp_cache` (部分交代・値の食い違いの材料。1 回の imprint で 1 度だけ求める。門が効かないときは窓を読まない) と
+    `_vd_cache` (値の食い違いの結果。種子ごとに 1 度だけ。理由の文は判じながら足すので、先に全部求めない)。"""
+
+    def __init__(self, reading, rec, seeds):
+        self.reading = reading
+        self.rec = rec
+        # 双子照合 (#78・spec 2026-10-26-paste-recall-and-twin-reinforce-design.md P5〜P7): 依他起の提案が
+        # 生きた圓成實 E に隠された双子 H へ落ちるなら、植えず・強度を変えず記録だけ残す。
+        # 影は imprint 1 回につき 1 回だけ読み取り時に導く (書かない)。圓成實の提案・人の置き換え
+        # (replacement_for)・再開点では引かない。supersede は積算でないので対象外 (従来どおり通す)。
+        self.shadows = _twin_shadows(seeds) if _twin_applies(reading) else {}
+        self._sp_cache = {}
+        self._vd_cache = {}
+
+    def mergeable(self, seed):
+        """併合/reinforce の候補になれるか (改修5 §5.1): 同クラス ∧ 同 kind ∧ 同 project ∧
+        superseded でない。取り下げ中かどうかは見ない (B4: 呼び手が最良候補の生死で分岐する)。
+        polarity は見ない (LLM が毎回付けるので揺れる)。"""
+        r = self.reading
+        return (
+            seed.get("sansho") == r.sansho_class
+            and _seed_kind(seed) == r.kind
+            and _seed_project(seed) == r.project
+            and not _is_superseded(seed)
+        )
+
+    def target_fits(self, seed):
+        """target の kind / project が提案と違う、または superseded なら new として扱う
+        (他 project の種子を書き換えさせない)。クラスは呼び出し側で別途見る。"""
+        r = self.reading
+        return (
+            _seed_kind(seed) == r.kind
+            and _seed_project(seed) == r.project
+            and not _is_superseded(seed)
+            and not is_withdrawn(seed)
+        )
+
+    def twin_match(self, seed):
+        """seed が影の H なら 双子照合 の結果 (`rec.twin_match` が書く記) を返す (H は不変)。そうでなければ None。"""
+        e_id = self.shadows.get(id(seed))
+        if e_id is None:
+            return None
+        return self.rec.twin_match(seed, e_id, self.reading.sansho_class)
+
+    # D / E (#101 裁定 §6): 植え付け・置換の権利は class の順位でなく user の逐語 span の有無で決める。
+    # 判定はゲートの span 判定 (decision["spans"]) だけを読む。提案の自称 (source / sansho 欄) は読まない。
+    # (`proposal_has_user_span` は `_read_proposal` が求める。)
+    def may_cross(self, seed):
+        """E: 依他起の提案が 圓成實 の seed (同 kind は target_fits が見る) に作用してよいか。"""
+        r = self.reading
+        return (
+            r.sansho_class == "依他起"
+            and seed.get("sansho") == "圓成實"
+            and r.kind in USER_FORM_KINDS
+            and form_in_user_evidence(r.kind, r.evidence_entries)
+        )
+
+    def holds_user_span(self, seed):
+        """D: seed の evidences に user 接地の span (source == "user" = 判定から導出した値) があるか。
+        欄の無い古い形式は不明として数えない (モジュール関数 has_user_span に委譲)。"""
+        return has_user_span(seed)
+
+    def echoes_injection(self, seed):
+        """(EC2' (#119) は新規植え付けの直前に別途、縁の共有で同じ「復唱」を user の span が形を担わない提案にも広げる。)
+        R (#105): assistant だけの提案が、その assistant の span が接地した往復と同じ session に
+        注入済みの種子を指すか。`injected_by_turn` (往復の添字 -> 注入済み種子 id の集合) は呼び手
+        (engine.consolidate) が manas_log から作る。None (MCP imprint 等) なら R は効かない。"""
+        r = self.reading
+        if r.injected_by_turn is None or r.replacement_for is not None or r.kind == "再開点":
+            return False
+        if r.approval_pair_only:
+            # T1: 承認の対の提案は user の span (承認) を持つが、中身は assistant の言。復唱の判定は assistant の span の往復だけで行う
+            # (GO を足場に、注入 → 復唱 → 強化の環が戻るのを止める)。
+            indexes = [sp.get("turn_index") for sp in r.decision["spans"] if sp.get("sansho") != "圓成實"]
+        elif r.proposal_has_user_span:
+            return False
+        else:
+            indexes = [sp.get("turn_index") for sp in r.decision["spans"]]
+        if not indexes or any(i is None for i in indexes):
+            return False
+        return all(seed["id"] in r.injected_by_turn.get(i, ()) for i in indexes)
+
+    def request_echo(self, seed):
+        """R' (Issue #1): user の span を持つ (承認の対でない) 提案が、assistant の span が接地した往復のすべてで注入済みの種子 S の
+        復唱か。S の値 (assistant の span にだけ在る縁) を返す (空 = 当たらない)。判定の本体は `_injected_echo_values`。"""
+        r = self.reading
+        if (
+            r.injected_by_turn is None
+            or r.replacement_for is not None
+            or r.kind == "再開点"
+            or r.approval_pair_only
+            or not r.proposal_has_user_span
+        ):
+            return []
+        indexes = [sp.get("turn_index") for sp in r.decision["spans"] if sp.get("sansho") != "圓成實"]
+        if not indexes or any(i is None for i in indexes):
+            return []
+        if not all(seed["id"] in r.injected_by_turn.get(i, ()) for i in indexes):
+            return []
+        return _injected_echo_values(seed, r.decision["spans"], r.grounded, r.window, r.content)
+
+    def record_only_d_r_rreq(self, seed):
+        """D → R → R' の「記録のみ」の並び (明示 reinforce の腕と類似併合の腕が使う。順は 取り下げ照合 → 双子照合 → D → R → R')。
+        当たれば `rec.record_only` の結果、どれも当たらなければ None。D: user span 0 本の提案は user の逐語を持つ種子を強められない
+        (人の置き換えは除く。類似度・縁の共有は見ない)。R (#105): 同 session で注入済みの種子の復唱。R' (Issue #1): 依頼文の復唱。"""
+        r = self.reading
+        if r.replacement_for is None and not r.proposal_has_user_span and self.holds_user_span(seed):
+            return self.rec.record_only(seed, _D_NOTE.format(seed["id"]), "user_span_match")
+        if self.echoes_injection(seed):
+            return self.rec.record_only(seed, _R_NOTE.format(seed["id"]), "echo_match")
+        v = self.request_echo(seed)
+        if v:
+            return self.rec.record_only(seed, _R_REQ_NOTE.format(seed["id"], "・".join(v)), "echo_match")
+        return None
+
+    def sp_touched_text(self):
+        """SP1'' の「新しい言の本文」: 圓成實 の span ごとの疑の文を除いた残りの連結 (EC2'/RP2b/KP と同じ切り方)。"""
+        if "v" not in self._sp_cache:
+            r = self.reading
+            remainders_of = _span_remainders_fn(r.window)
+            self._sp_cache["v"] = "\n".join(
+                rr for sp in r.decision["spans"] if sp.get("sansho") == "圓成實" for rr in remainders_of(sp)
+            )
+        return self._sp_cache["v"]
+
+    def sp_user_grounded(self):
+        """U (#122 §10.1): 門に渡す新の縁 = ゲートの grounded のうち窓の user 本文で接地したものだけ
+        (`sansho.ground_conditions_in_window` の user 側だけ = assistant 本文を空にして同じ照合)。"""
+        if "u" not in self._sp_cache:
+            r = self.reading
+            self._sp_cache["u"] = [
+                c for c in r.grounded if any(sansho.ground_conditions([c], t.user_text, "") for t in r.window)
+            ]
+        return self._sp_cache["u"]
+
+    def vd_of(self, seed):
+        """VD (#3, spec 2026-11-28-value-conflict-merge-design §3.3): 決定 の提案 (人の置き換えを除く) の値の縁が旧い種子 `seed` の値の縁と食い違うか。
+        食い違う新の縁の列 (空 = 食い違わない)。ゲートの span・grounded・種子の縁だけを読み、提案の自称は読まない。1 回の imprint で種子ごとに 1 度だけ計算する。
+        題を借りた決定・承認の対の提案は、題を見た本文 (`_topic_bodies`) も「言った」側に数える (題の規則・spec 2026-12-16-topic-rule-design §7.5 の 2)。
+        ただし旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときは本文を読まない (§7.6 の 2)。直に言った決定は今のまま。"""
+        r = self.reading
+        if r.kind != "決定" or r.replacement_for is not None:
+            return []
+        sid = seed.get("id")
+        if sid not in self._vd_cache:
+            if "vd" not in self._sp_cache:
+                remainders_of = _span_remainders_fn(r.window)
+                said, user = [], []
+                for sp in r.decision["spans"]:
+                    if sp.get("sansho") == "圓成實":
+                        said.extend(remainders_of(sp))
+                        user.append(_span_text(sp) or "")
+                bodies = (
+                    _topic_bodies(r.decision["spans"], r.window, r.session_by_turn, user_side=r.topic_borrowed)
+                    if r.topic_borrowed or r.approval_pair_only else []
+                )
+                self._sp_cache["vd"] = (_vd_conds(r.grounded), _vd_texts(said, user), _vd_texts(said + bodies, user) if bodies else None)
+            new_c, plain_texts, body_texts = self._sp_cache["vd"]
+            old_c = _vd_conds(seed_conditions(seed))
+            # 題を借りた決定・承認の対: 題を見た本文も「言った」側に数える (spec 2026-12-16-topic-rule-design §7.5 の 2)。user の逐語 (`user`) には足さない。
+            # ただし §7.6 の 2: 古い種子の値の縁 (数字を含む縁) の鍵がすべて新しい縁の鍵に在るなら読まない (同じ値の再承認に数字つきの縁が足されただけの併合を妨げない)。
+            reads_body = body_texts is not None and any(key not in new_c[0] for _s, key, _f in old_c[1])
+            texts = body_texts if reads_body else plain_texts
+            found = _vd_core(old_c, new_c, texts)
+            self._vd_cache[sid] = found
+            if found:
+                self.rec.note(_VD_NOTE.format(sid, "・".join(d[0] for d in old_c[1]), "・".join(found)))
+        return self._vd_cache[sid]
+
+
 class AlayaStore:
     """第八識の種子倉庫 (in-memory の論理)。ファイルも DB も知らない。
 
@@ -3265,382 +3723,72 @@ class AlayaStore:
         window = sansho.as_window(turns)
         decision = sansho.evaluate_proposal(proposal, window)
         life = self.state["life"]
-        log_entry = {
-            "life": life,
-            "turn": self._turn_record(window),
-            "proposal": copy.deepcopy(proposal),
-            "decision": decision["decision"],
-            "reason": decision["reason"],
-            # 決定が書き込んだ種子の id (inspect spec §2.2)。new = 新しい id、merge/reinforce/supersede =
-            # 書き込んだ先の id。reject と 遍計所執 は None のまま。古い行には欄が無い (書き換えない)。
-            "seed_id": None,
-        }
-        self.append_imprint_log(log_entry)
-
-        result = dict(decision)
-        result["seed"] = None
-        result["is_new"] = None
+        rec = _ImprintRecord(life, self._turn_record(window), proposal, decision)
+        self.append_imprint_log(rec.log_entry)
 
         if decision["decision"] == "reject":
-            return result
-
-        content = proposal.get("content") or ""
-        polarity = proposal.get("polarity")
-        if polarity not in VALID_POLARITIES:
-            polarity = "無記"
-
-        def _note(text):
-            log_entry["reason"] = log_entry["reason"] + " / " + text
-            result["reason"] = log_entry["reason"]
-
-        def _reject(text):
-            log_entry["decision"] = "reject"
-            result["decision"] = "reject"
-            _note(text)
-            return result
+            return rec.result
 
         if decision["decision"] == "遍計所執":
-            # 隔離は形の検査より先 (改修5 §4.3「遍計所執は従来どおり先に quarantine」): 非接地の観測記録を
-            # kind の形で失わない。隔離行の kind は自己申告が列挙にあればそれ、無ければ 性向。
-            raw_kind = proposal.get("kind")
-            entry = {
-                "id": self.state["next_quarantine_id"],
-                "content": content,
-                "conditions": list(decision["grounded_conditions"]),
-                "polarity": polarity,
-                "sansho": "遍計所執",
-                "kind": raw_kind if raw_kind in VALID_KINDS else DEFAULT_KIND,
-                "project": None,  # 非接地なので往復に帰属しない
-                "life": life,
-                "reason": decision["reason"],
-            }
-            self.state["next_quarantine_id"] += 1
-            self._append_quarantine(entry)
-            result["quarantine_entry"] = copy.deepcopy(entry)
-            result["kind"] = entry["kind"]
-            result["project"] = None
-            return result
+            return self._quarantine_proposal(proposal, decision, life, rec)
 
-        # #145 X2b -> X1: 別の座 (session) の言の貼り合わせ。遍計所執の隔離の後・形の検査の前。
-        if session_by_turn is not None and replacement_for is None:
-            seats = [s if isinstance(s, str) else None for s in session_by_turn]
-            if len(seats) == len(window) and len(set(seats)) > 1:
-                span_seats = [_span_seats(r, window, seats) for r in decision["spans"]]
-                if not frozenset.intersection(*span_seats):
-                    main = _main_seat(decision["spans"], window, seats)
-                    keep = [i for i, st in enumerate(span_seats) if main in st]
-                    dropped = len(span_seats) - len(keep)
-                    kept_spans = {id(decision["spans"][i]) for i in keep}
-                    narrowed = dict(proposal)
-                    narrowed["evidence"] = [
-                        {"source": r["source"], "span": r["span"]} for r in decision["spans"] if id(r) in kept_spans
-                    ]
-                    decision = sansho.evaluate_proposal(narrowed, window)
-                    span_seats = [span_seats[i] for i in keep]
-                    log_entry["decision"] = result["decision"] = decision["decision"]
-                    result["sansho"] = decision["sansho"]
-                    result["spans"] = decision["spans"]
-                    result["grounded_conditions"] = decision["grounded_conditions"]
-                    log_entry["reason"] = result["reason"] = decision["reason"]
-                    _note("別の座の span {} 本を外した".format(dropped))
-                allowed = frozenset.intersection(*span_seats)
-                for cond in decision["grounded_conditions"]:
-                    if not any(
-                        seats[i] in allowed and sansho.ground_conditions([cond], t.user_text, t.assistant_text)
-                        for i, t in enumerate(window)
-                    ):
-                        return _reject(CONDITION_FROM_OTHER_SESSION)
-                # 往復の付け替え: ゲートの turn_index (最初の接地) の座が S の外にある span だけ、S の座で接地する
-                # 最初の往復に直す (ledger_id・strength・project が外した座の往復から取られないように)。S の中にある
-                # span は turn_index をそのまま (strength を変えない)。
-                repointed = []
-                for r in decision["spans"]:
-                    if seats[r["turn_index"]] in allowed:
-                        repointed.append(r)
-                        continue
-                    first = min(
-                        i
-                        for i, t in enumerate(window)
-                        if seats[i] in allowed
-                        and sansho.classify_sansho(r["span"], t.user_text, t.assistant_text) == r["sansho"]
-                    )
-                    repointed.append(dict(r, turn_index=first))
-                decision = dict(decision, spans=repointed)
-                result["spans"] = repointed
+        reading = _read_proposal(window, proposal, decision, life, rec, replacement_for, injected_by_turn, session_by_turn)
+        if reading is None:
+            return rec.result
+        judge = _ImprintJudge(reading, rec, self.state["seeds"])
+        choice = self._choose_target(reading, rec)   # 段 6
+        if choice is None:
+            return rec.result
+        action, target = choice
+        excluded = None   # 段 7 が門で倒した target (段 9・10・12 だけが見る)
+        if action == "supersede":
+            done, excluded = self._supersede_target(target, reading, rec, judge)   # 段 7
+            if done:
+                return rec.result
+        if action == "reinforce" and self._reinforce_target(target, reading, rec, judge):   # 段 8
+            return rec.result
+        # 段 9〜12 (順は 取り下げ照合 → 双子照合 → D → R → R' → SC' → EC2' → R'-new)。当たれば記録のみ (または併合) で終わる。
+        for step in (self._merge_similar, self._match_settled, self._match_echo, self._match_request_echo):
+            if step(target, excluded, reading, rec, judge):
+                return rec.result
+        return self._plant_seed(reading, rec)   # 段 13
 
-        # 形の検査 (改修5 §4.3): kind の読み替え/却下は決定論の文字列検査。身分 (sansho) の判定の後、
-        # 接地した提案にだけ効く (列挙に無い kind は却下、決定/回避策/好みの形は 性向 に読み替え)。
-        kind, kind_note = _resolve_kind(
-            proposal, decision["spans"], decision["grounded_conditions"], window, allow_promotion=(replacement_for is None),
-            session_by_turn=session_by_turn,
-        )
-        if kind is None:
-            return _reject(kind_note)
-        if kind_note:
-            _note(kind_note)
-        # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
-        # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
-        approval_pair_only = kind_note == APPROVAL_PAIR_NOTE
-        topic_borrowed = kind_note == TOPIC_BORROWED_NOTE   # 題を前の本文から借りた 決定 (VD・EC2' が承認の対と同じ扱いにする)
-        if approval_pair_only:
-            pair = _approval_pair(decision["spans"], decision["grounded_conditions"], window, session_by_turn)
-            if pair is not None:   # `_resolve_kind` が同じ引数で当てたので None にはならない
-                pos, row = pair
-                repointed = list(decision["spans"])
-                repointed[pos] = dict(repointed[pos], turn_index=row)
-                decision = dict(decision, spans=repointed)
-                result["spans"] = repointed
-        if replacement_for is not None:
-            # 人間の置き換え (raiya-correct replace): 由来を理由に残す。B4 の影はこの呼び出しでは飛ばす。
-            _note("置き換え: 取り下げた #{} の代わり (人間の宣言)".format(replacement_for))
-        result["kind"] = kind
+    def _quarantine_proposal(self, proposal, decision, life, rec):
+        """段 1: 遍計所執 (非接地) の提案を隔離に記帳して終わる (改修5 §4.3)。隔離を書く 2 つの段の 1 つ (種子は書かない)。
+        戻り値は `imprint` の戻り値 (`rec.result`)。"""
+        content, polarity = _content_and_polarity(proposal)
+        # 隔離は形の検査より先 (改修5 §4.3「遍計所執は従来どおり先に quarantine」): 非接地の観測記録を
+        # kind の形で失わない。隔離行の kind は自己申告が列挙にあればそれ、無ければ 性向。
+        raw_kind = proposal.get("kind")
+        entry = {
+            "id": self.state["next_quarantine_id"],
+            "content": content,
+            "conditions": list(decision["grounded_conditions"]),
+            "polarity": polarity,
+            "sansho": "遍計所執",
+            "kind": raw_kind if raw_kind in VALID_KINDS else DEFAULT_KIND,
+            "project": None,  # 非接地なので往復に帰属しない
+            "life": life,
+            "reason": decision["reason"],
+        }
+        self.state["next_quarantine_id"] += 1
+        self._append_quarantine(entry)
+        rec.result["quarantine_entry"] = copy.deepcopy(entry)
+        rec.result["kind"] = entry["kind"]
+        rec.result["project"] = None
+        return rec.result
 
-        sansho_class = decision["decision"]
-        grounded = decision["grounded_conditions"]
-        # 提案内の重複 span を畳む。比較は三性ゲートと同じ正規化 (`sansho._n`) 済みの
-        # 文字列 + 接地した往復で行う (空白差だけの重複も同じ引用とみなす)。
-        evidence_entries = []
-        seen_spans = set()
-        grounded_turn_indexes = set()
-        for span_result in decision["spans"]:
-            key = (sansho._n(span_result["span"]), span_result["turn_index"])
-            if key in seen_spans:
-                continue
-            seen_spans.add(key)
-            grounded_turn_indexes.add(span_result["turn_index"])
-            turn = window[span_result["turn_index"]]
-            entry = {
-                "life": life,
-                # source は判定から導出する。span_result["source"] (提案の自称) は読まない
-                # -- 身分は自称できない (EXE-15)。
-                "source": "user" if span_result["sansho"] == "圓成實" else "assistant",
-                "span": span_result["span"],
-                "ledger_id": _ledger_id(turn),
-            }
-            if entry["ledger_id"] is None:
-                entry["turn"] = {"user_text": turn.user_text, "assistant_text": turn.assistant_text}
-            evidence_entries.append(entry)
-        # 加算する強度 = 接地した往復の数 (台帳の窓なら「別々の往復で裏付けられた件数」)。
-        # span の本数で数えると、同じ一往復から同趣旨の引用を 2 本並べるだけで依他起が
-        # 発芽閾値 2 に届いてしまう = 裏付けの厚みを提案側 (LLM) が決められてしまう。
-        gained = len(grounded_turn_indexes)
+    def _append_quarantine(self, entry):
+        """遍計所執の観測記録を 1 行足す (上限超過は古い順に落とす: 記憶機能設計書§3.4「quarantine(上限付き)」)。"""
+        self.state["quarantine"].append(entry)
+        self._quarantine_pending.append(entry)  # 保存時に直列化する
+        if len(self.state["quarantine"]) > QUARANTINE_MAX:
+            self.state["quarantine"] = self.state["quarantine"][-QUARANTINE_MAX:]
 
-        # 種子の project = 接地した往復の project 集合 (改修5 §4.2)。跨いでいれば却下。
-        status, project = _window_project(window, grounded_turn_indexes)
-        if status == "reject":
-            return _reject(project)
-        result["project"] = project
-
-        # L (spec 2026-10-30-question-as-evidence §7): 圓成實 の 所在・性向 は形を担う user の span が無ければ
-        # 記録のみ。入力はゲート判定の span と縁だけ (提案の自称は読まない)。人の置き換えは除外。
-        # L' (spec §9): 4 つの形の判定は疑の文を除いた残り (U/RP2b/KP/EC6 と同じ `_span_remainders_fn(window)`) に対して行う。
-        if sansho_class == "圓成實" and kind in USER_SPAN_FORM_KINDS and replacement_for is None:
-            l_remainders_of = _span_remainders_fn(window)
-            user_spans = [
-                piece
-                for sp in decision["spans"]
-                if sp.get("sansho") == "圓成實"
-                for r in l_remainders_of(sp)
-                for piece in r.split("\n")
-                if piece.strip()
-            ]
-            if not form_in_user_spans_for_kind(kind, user_spans, grounded):
-                return _reject(PLACE_NEEDS_FORM_IN_USER_SPAN if kind == "所在" else DISPOSITION_NEEDS_FORM_IN_USER_SPAN)
-        # RP2b (#115, spec 2026-10-31-resume-point-and-kind-name-design §7): 圓成實 の 再開点 は user の span の疑の文を除いた
-        # 残りに縁が 1 語以上無ければ記録のみ (新規・supersede とも。再開点 の特則より前)。依他起 (assistant の span) は不変。
-        if (
-            sansho_class == "圓成實"
-            and kind == "再開点"
-            and replacement_for is None
-            and not _resume_form_in_user_spans(decision["spans"], grounded, window)
-        ):
-            return _reject(RESUME_NEEDS_FORM_IN_USER_SPAN)
-
-        def _reinforce(seed):
-            log_entry["seed_id"] = seed["id"]
-            seed["strength"] += gained
-            seed.setdefault("evidences", []).extend(evidence_entries)
-            result["seed"] = copy.deepcopy(seed)
-            result["is_new"] = False
-            result["reinforced"] = True
-            return result
-
-        def _mergeable(seed):
-            """併合/reinforce の候補になれるか (改修5 §5.1): 同クラス ∧ 同 kind ∧ 同 project ∧
-            superseded でない。取り下げ中かどうかは見ない (B4: 呼び手が最良候補の生死で分岐する)。
-            polarity は見ない (LLM が毎回付けるので揺れる)。"""
-            return (
-                seed.get("sansho") == sansho_class
-                and _seed_kind(seed) == kind
-                and _seed_project(seed) == project
-                and not _is_superseded(seed)
-            )
-
-        def _target_fits(seed):
-            """target の kind / project が提案と違う、または superseded なら new として扱う
-            (他 project の種子を書き換えさせない)。クラスは呼び出し側で別途見る。"""
-            return (
-                _seed_kind(seed) == kind
-                and _seed_project(seed) == project
-                and not _is_superseded(seed)
-                and not is_withdrawn(seed)
-            )
-
-        def _hist(seed, reason, **extra):
-            return _history_entry(seed, life, reason, **extra)
-
-        # 双子照合 (#78・spec 2026-10-26-paste-recall-and-twin-reinforce-design.md P5〜P7): 依他起の提案が
-        # 生きた圓成實 E に隠された双子 H へ落ちるなら、植えず・強度を変えず記録だけ残す。
-        # 影は imprint 1 回につき 1 回だけ読み取り時に導く (書かない)。圓成實の提案・人の置き換え
-        # (replacement_for)・再開点では引かない。supersede は積算でないので対象外 (従来どおり通す)。
-        twin_on = sansho_class == "依他起" and replacement_for is None and kind != "再開点"
-        shadows = _twin_shadows(self.state["seeds"]) if twin_on else {}
-
-        def _twin_match(seed):
-            """seed が影の H なら 双子照合 の結果を返す (H は不変)。そうでなければ None。"""
-            e_id = shadows.get(id(seed))
-            if e_id is None:
-                return None
-            _note("生きた圓成實 #{} に隠された双子 #{} への再提案のため積まない".format(e_id, seed["id"]))
-            log_entry["decision"] = result["decision"] = "双子照合"
-            log_entry["seed_id"] = seed["id"]
-            result["sansho"] = sansho_class
-            result["seed"] = None
-            result["is_new"] = None
-            result["twin_match"] = seed["id"]
-            return result
-
-        # D / E (#101 裁定 §6): 植え付け・置換の権利は class の順位でなく user の逐語 span の有無で決める。
-        # 判定はゲートの span 判定 (decision["spans"]) だけを読む。提案の自称 (source / sansho 欄) は読まない。
-        proposal_has_user_span = any(sp.get("sansho") == "圓成實" for sp in decision["spans"])
-
-        def _may_cross(seed):
-            """E: 依他起の提案が 圓成實 の seed (同 kind は _target_fits が見る) に作用してよいか。"""
-            return (
-                sansho_class == "依他起"
-                and seed.get("sansho") == "圓成實"
-                and kind in USER_FORM_KINDS
-                and form_in_user_evidence(kind, evidence_entries)
-            )
-
-        def _holds_user_span(seed):
-            """D: seed の evidences に user 接地の span (source == "user" = 判定から導出した値) があるか。
-            欄の無い古い形式は不明として数えない (モジュール関数 has_user_span に委譲)。"""
-            return has_user_span(seed)
-
-        def _echoes_injection(seed):
-            """(EC2' (#119) は新規植え付けの直前に別途、縁の共有で同じ「復唱」を user の span が形を担わない提案にも広げる。)
-            R (#105): assistant だけの提案が、その assistant の span が接地した往復と同じ session に
-            注入済みの種子を指すか。`injected_by_turn` (往復の添字 -> 注入済み種子 id の集合) は呼び手
-            (engine.consolidate) が manas_log から作る。None (MCP imprint 等) なら R は効かない。"""
-            if injected_by_turn is None or replacement_for is not None or kind == "再開点":
-                return False
-            if approval_pair_only:
-                # T1: 承認の対の提案は user の span (承認) を持つが、中身は assistant の言。復唱の判定は assistant の span の往復だけで行う
-                # (GO を足場に、注入 → 復唱 → 強化の環が戻るのを止める)。
-                indexes = [sp.get("turn_index") for sp in decision["spans"] if sp.get("sansho") != "圓成實"]
-            elif proposal_has_user_span:
-                return False
-            else:
-                indexes = [sp.get("turn_index") for sp in decision["spans"]]
-            if not indexes or any(i is None for i in indexes):
-                return False
-            return all(seed["id"] in injected_by_turn.get(i, ()) for i in indexes)
-
-        def _request_echo(seed):
-            """R' (Issue #1): user の span を持つ (承認の対でない) 提案が、assistant の span が接地した往復のすべてで注入済みの種子 S の
-            復唱か。S の値 (assistant の span にだけ在る縁) を返す (空 = 当たらない)。判定の本体は `_injected_echo_values`。"""
-            if (
-                injected_by_turn is None
-                or replacement_for is not None
-                or kind == "再開点"
-                or approval_pair_only
-                or not proposal_has_user_span
-            ):
-                return []
-            indexes = [sp.get("turn_index") for sp in decision["spans"] if sp.get("sansho") != "圓成實"]
-            if not indexes or any(i is None for i in indexes):
-                return []
-            if not all(seed["id"] in injected_by_turn.get(i, ()) for i in indexes):
-                return []
-            return _injected_echo_values(seed, decision["spans"], grounded, window, content)
-
-        def _record_only(seed, note, key):
-            _note(note)
-            log_entry["seed_id"] = seed["id"]
-            result["seed"] = None
-            result["is_new"] = None
-            result[key] = seed["id"]
-            return result
-
-        def _record_only_d_r_rreq(seed):
-            """D → R → R' の「記録のみ」の並び (明示 reinforce の腕と類似併合の腕が使う。順は 取り下げ照合 → 双子照合 → D → R → R')。
-            当たれば `_record_only` の結果、どれも当たらなければ None。D: user span 0 本の提案は user の逐語を持つ種子を強められない
-            (人の置き換えは除く。類似度・縁の共有は見ない)。R (#105): 同 session で注入済みの種子の復唱。R' (Issue #1): 依頼文の復唱。"""
-            if replacement_for is None and not proposal_has_user_span and _holds_user_span(seed):
-                return _record_only(seed, _D_NOTE.format(seed["id"]), "user_span_match")
-            if _echoes_injection(seed):
-                return _record_only(seed, _R_NOTE.format(seed["id"]), "echo_match")
-            v = _request_echo(seed)
-            if v:
-                return _record_only(seed, _R_REQ_NOTE.format(seed["id"], "・".join(v)), "echo_match")
-            return None
-
-        def sp_touched_text():
-            """SP1'' の「新しい言の本文」: 圓成實 の span ごとの疑の文を除いた残りの連結 (EC2'/RP2b/KP と同じ切り方)。"""
-            if "v" not in sp_cache:
-                remainders_of = _span_remainders_fn(window)
-                sp_cache["v"] = "\n".join(
-                    r for sp in decision["spans"] if sp.get("sansho") == "圓成實" for r in remainders_of(sp)
-                )
-            return sp_cache["v"]
-
-        def sp_user_grounded():
-            """U (#122 §10.1): 門に渡す新の縁 = ゲートの grounded のうち窓の user 本文で接地したものだけ
-            (`sansho.ground_conditions_in_window` の user 側だけ = assistant 本文を空にして同じ照合)。"""
-            if "u" not in sp_cache:
-                sp_cache["u"] = [
-                    c for c in grounded if any(sansho.ground_conditions([c], t.user_text, "") for t in window)
-                ]
-            return sp_cache["u"]
-
-        sp_cache = {}
-        vd_cache = {}
-        sp_excluded_target = None
-
-        def _vd_of(seed):
-            """VD (#3, spec 2026-11-28-value-conflict-merge-design §3.3): 決定 の提案 (人の置き換えを除く) の値の縁が旧い種子 `seed` の値の縁と食い違うか。
-            食い違う新の縁の列 (空 = 食い違わない)。ゲートの span・grounded・種子の縁だけを読み、提案の自称は読まない。1 回の imprint で種子ごとに 1 度だけ計算する。
-            題を借りた決定・承認の対の提案は、題を見た本文 (`_topic_bodies`) も「言った」側に数える (題の規則・spec 2026-12-16-topic-rule-design §7.5 の 2)。
-            ただし旧い種子の値の縁の鍵がすべて新しい縁の鍵に在るときは本文を読まない (§7.6 の 2)。直に言った決定は今のまま。"""
-            if kind != "決定" or replacement_for is not None:
-                return []
-            sid = seed.get("id")
-            if sid not in vd_cache:
-                if "vd" not in sp_cache:
-                    remainders_of = _span_remainders_fn(window)
-                    said, user = [], []
-                    for sp in decision["spans"]:
-                        if sp.get("sansho") == "圓成實":
-                            said.extend(remainders_of(sp))
-                            user.append(_span_text(sp) or "")
-                    bodies = (
-                        _topic_bodies(decision["spans"], window, session_by_turn, user_side=topic_borrowed)
-                        if topic_borrowed or approval_pair_only else []
-                    )
-                    sp_cache["vd"] = (_vd_conds(grounded), _vd_texts(said, user), _vd_texts(said + bodies, user) if bodies else None)
-                new_c, plain_texts, body_texts = sp_cache["vd"]
-                old_c = _vd_conds(seed_conditions(seed))
-                # 題を借りた決定・承認の対: 題を見た本文も「言った」側に数える (spec 2026-12-16-topic-rule-design §7.5 の 2)。user の逐語 (`user`) には足さない。
-                # ただし §7.6 の 2: 古い種子の値の縁 (数字を含む縁) の鍵がすべて新しい縁の鍵に在るなら読まない (同じ値の再承認に数字つきの縁が足されただけの併合を妨げない)。
-                reads_body = body_texts is not None and any(key not in new_c[0] for _s, key, _f in old_c[1])
-                texts = body_texts if reads_body else plain_texts
-                found = _vd_core(old_c, new_c, texts)
-                vd_cache[sid] = found
-                if found:
-                    _note(_VD_NOTE.format(sid, "・".join(d[0] for d in old_c[1]), "・".join(found)))
-            return vd_cache[sid]
-
+    def _choose_target(self, reading, rec):
+        """段 6: action と target を決める。再開点 の特則 (同 project に 1 件) で action を supersede に読み替える。
+        却下するときは理由を `rec` に書いて None、そうでなければ `(action, target)`。種子は書かない。"""
+        proposal = reading.proposal
         action = proposal.get("action")
         if action not in VALID_ACTIONS:
             action = "new"
@@ -3650,215 +3798,258 @@ class AlayaStore:
         # target にした supersede に読み替える。クラスは問わない: 依他起の再開点が圓成實の再開点を
         # 置換してよい (2026-10-22 に §12.2 の却下を覆した。WM-3 勝義無性=世代交代可能性を保つ。
         # 旧値は history に残る)。他の kind の越境禁止と、クラス跨ぎの併合/reinforce 禁止は残す。
-        if kind == "再開点":
-            existing = _live_resume_point(self.state["seeds"], project)
+        if reading.kind == "再開点":
+            existing = _live_resume_point(self.state["seeds"], reading.project)
             # B (#101): 既存が無く新規になる 再開点 は 圓成實 (全 span が user 接地) のみ。
-            if existing is None and sansho_class != "圓成實":
-                return _reject(RESUME_NEW_ENJOUJITSU_ONLY)
+            if existing is None and reading.sansho_class != "圓成實":
+                rec.reject(RESUME_NEW_ENJOUJITSU_ONLY)
+                return None
             # RH2 (#129, spec 2026-11-04-resume-hearsay-design §5.2/§7): user の span が無く、ゲートが接地させた assistant の span の
             # どれかに伝聞の印があれば、既存を置き換えず記録のみ。既存の class・user の span は問わない。人の置き換えは除外。
             if (
                 existing is not None
-                and not proposal_has_user_span
-                and replacement_for is None
-                and any(sp.get("sansho") != "圓成實" and _has_marker(sansho._n(sp["span"]), HEARSAY_MARKERS) for sp in decision["spans"])
-            ):
-                return _reject(RESUME_HEARSAY_RECORD_ONLY)
-            if existing is not None:
-                if action != "supersede" or target is not existing:
-                    _note("再開点: 同 project の既存 #{} を target にした supersede に読み替える".format(existing["id"]))
-                action = "supersede"
-                target = existing
-
-        if action == "supersede":
-            if target is None:
-                _note("supersede 不可: target_id {!r} が存在しないため new として扱う".format(proposal.get("target_id")))
-            # 未分類 (sansho 欄の無い旧形式種子) は既定 0 = 圓成實と同じ最強ランクに置く。
-            # sansho.py の発芽順が未分類を最弱に置くのとは逆向きだが、ここは「誰が誰を
-            # 置換してよいか」の判定なので、素性の分からない種子ほど置換されにくい側
-            # (依他起では置換できない) に倒すのが fail-closed。
-            # 再開点だけは越境を見ない (上の特則で target は同 project の既存 1 件に固定済み)。
-            elif (
-                kind != "再開点"
-                and sansho.SANSHO_RANK[sansho_class] > sansho.SANSHO_RANK.get(target.get("sansho"), 0)
-                and not _may_cross(target)
-            ):
-                _note("supersede 不可: 依他起は圓成實を置換できない(越境)ため new として扱う")
-            elif kind != "再開点" and not proposal_has_user_span and _holds_user_span(target):
-                _note("supersede 不可: user の逐語を持つ種子は assistant だけの提案では置換できない")
-            elif is_withdrawn(target):
-                _note("supersede 不可: target が取り下げ中のため併合候補として扱う")
-            elif not _target_fits(target):
-                _note("supersede 不可: target の kind/project が違うか superseded のため new として扱う")
-            elif (
-                kind != "再開点"
-                and replacement_for is None
-                and (
-                    (sp_untouched := _untouched_user_sentence(target, sp_user_grounded(), sp_touched_text)) is not None
-                    # SPA (#6): 値を言っていない 依他起 の 決定 は assistant の span の句で事を分ける。承認の対の提案は除く (EC2' で記録のみになるため)
-                    or (not approval_pair_only
-                        and (sp_untouched := _untouched_ratified_value(target, sp_touched_text)) is not None)
+                and not reading.proposal_has_user_span
+                and reading.replacement_for is None
+                and any(
+                    sp.get("sansho") != "圓成實" and _has_marker(sansho._n(sp["span"]), HEARSAY_MARKERS)
+                    for sp in reading.decision["spans"]
                 )
             ):
-                # SP1'' (#122): 旧の user の文に、新しい言が触れていない記が残るなら部分交代 = 全体を置換せず new。
-                # U (#122 §10.1) = 改める範囲を定めるのは user の言 (Q-C 導出 3); assistant の復唱 (所覺) は「触れた」に数えない。
-                # 倒した提案は target に類似併合しない (新は新規に植える)。他の種子への併合は従来どおり。
-                sp_excluded_target = target
-                _note("supersede 不可: 旧の記「{}」に新しい言が触れていない(部分交代)ため new として扱う".format(sp_untouched))
-            else:
-                # 強度 (spec 2026-11-28-supersede-strength-design §3.2): 値が替われば今回の接地分から数え直し、
-                # 置き換える直前の強度は history の項に残す。同じ記 (content・縁の鍵の集合・class が同じ) は強度を変えない。
-                same = _same_claim(target, content, grounded, sansho_class)
-                # 値が替わるときだけ、閾値 §8 の世代の境 (今回の分を足す前の evidences の件数) も残す (spec 2026-11-28-threshold-generation-design §3.2)。
-                hist_extra = {} if same else {"evidences_before": len(target.setdefault("evidences", []))}
-                target.setdefault("history", []).append(
-                    _hist(target, "superseded", strength=target["strength"], **hist_extra))
-                target["content"] = content
-                target["conditions"] = list(grounded)
-                target["polarity"] = polarity
-                target["sansho"] = sansho_class
-                if not same:
-                    target["strength"] = gained
-                target.setdefault("evidences", []).extend(evidence_entries)
-                # 横断 supersede (改修5 §5.2): 同 project ∧ 同 kind ∧ 新しい提案の接地済み縁を
-                # HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS 語以上共有する他の種子に superseded_by を
-                # 立てる。語の一致は完全一致 (部分文字列・大文字小文字の違いは共有に数えない)。
-                # 越境規則に従う: 依他起の提案は圓成實の種子を隠せない。削除も減衰もしない。
-                also = []
-                grounded_set = set(grounded)
-                for seed in self.state["seeds"]:
-                    if seed is target or not is_live(seed):
-                        continue
-                    if _seed_kind(seed) != kind or _seed_project(seed) != project:
-                        continue
-                    if sansho.SANSHO_RANK[sansho_class] > sansho.SANSHO_RANK.get(seed.get("sansho"), 0):
-                        continue
-                    shared = grounded_set & set(seed_conditions(seed))
-                    if len(shared) < HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS:
-                        continue
-                    if kind != "再開点" and replacement_for is None:
-                        untouched = _untouched_user_sentence(seed, sp_user_grounded(), sp_touched_text)
-                        if untouched is None and not approval_pair_only:
-                            untouched = _untouched_ratified_value(seed, sp_touched_text)   # SPA (#6)
-                        if untouched is not None:
-                            _note("横断 supersede 見送り: #{} の記「{}」に新しい言が触れていない(部分交代)".format(seed["id"], untouched))
-                            continue
-                    seed.setdefault("history", []).append(
-                        _hist(seed, "superseded_by", superseded_by=target["id"])
-                    )
-                    seed["superseded_by"] = target["id"]
-                    also.append(seed["id"])
-                if also:
-                    _note("横断 supersede: #{} が {} を隠した".format(target["id"], also))
-                log_entry["seed_id"] = target["id"]
-                result["seed"] = copy.deepcopy(target)
-                result["is_new"] = False
-                result["superseded"] = True
-                result["also_superseded"] = also
-                return result
+                rec.reject(RESUME_HEARSAY_RECORD_ONLY)
+                return None
+            if existing is not None:
+                if action != "supersede" or target is not existing:
+                    rec.note("再開点: 同 project の既存 #{} を target にした supersede に読み替える".format(existing["id"]))
+                action = "supersede"
+                target = existing
+        return action, target
 
-        if action == "reinforce":
-            if target is None:
-                _note("reinforce 不可: target_id {!r} が存在しないため new として扱う".format(proposal.get("target_id")))
-            elif target.get("sansho") != sansho_class and not _may_cross(target):
-                # D は越境判定より先に効く (#105): user span 0 本の提案が user の逐語を持つ種子を指すなら、
-                # 越境で new に倒さず記録のみ (出力は併合経路の D と同形)。target と提案の類似度は見ない。
-                # 取り下げ中・superseded・他 project の target は従来どおり new。双子として隠された H は同 class なのでこの腕に来ない。
-                # kind は H で 性向 に読み替わりうるので、target の kind が提案の読み替え後 kind か自称 kind と同じなら対象とする。
-                if (
-                    kind != "再開点"
-                    and replacement_for is None
-                    and not proposal_has_user_span
-                    and _holds_user_span(target)
-                    and _seed_project(target) == project
-                    and not _is_superseded(target)
-                    and not is_withdrawn(target)
-                    and _seed_kind(target) in (kind, proposal.get("kind"))
-                ):
-                    return _record_only(target, _D_NOTE.format(target["id"]), "user_span_match")
-                _note("reinforce 不可: クラスが一致しない(越境)ため new として扱う")
-            elif is_withdrawn(target):
-                _note("reinforce 不可: target が取り下げ中のため併合候補として扱う")
-            elif not _target_fits(target):
-                _note("reinforce 不可: target の kind/project が違うか superseded のため new として扱う")
-            else:
-                # 順序: 取り下げ (上の腕) → 双子照合 (#78) → D → R。双子として隠された H は従来どおり 双子照合。
-                twin = _twin_match(target)
-                if twin is not None:
-                    return twin
-                # D: 同クラスでも越境腕と同じく記録のみ (利用者裁定 2026-10-30)。類似度・縁の共有は見ない。
-                # R' (Issue #1) は縁の共有より前に置く (値を言わない依頼文は共有 1 語で new に倒れうる)。
-                recorded = _record_only_d_r_rreq(target)
-                if recorded is not None:
-                    return recorded
-                if not _shares_condition(target, grounded):
-                    # D / R の後に置く: user の逐語を持つ種子・注入済みの種子への誤 target は記録のみが安全側 (人の裁定)。
-                    _note("reinforce 不可: target と縁を必要語数共有しないため new として扱う")
-                elif not _vd_of(target):
-                    # VD (#3): 値の縁が食い違うなら強めず、類似併合へ進む (そこでも同じ _vd_of で target は候補から外れる = この種子には併合しない。ほかの種子に併合するか new になるかは併合の規則どおり)
-                    return _reinforce(target)
+    def _supersede_target(self, target, reading, rec, judge):
+        """段 7: action が supersede の提案の置き換え。成立すれば種子を書き換え (横断の分は `_supersede_siblings`)、`(True, None)`。
+        成立しなければ理由を `rec` に書き、`(False, 外す相手)` を返す (外す相手 = 部分交代の門で倒した target。それ以外は None)。
+        種子を書く 4 つの段の 1 つ。"""
+        kind = reading.kind
+        excluded = None
+        if target is None:
+            rec.note("supersede 不可: target_id {!r} が存在しないため new として扱う".format(reading.proposal.get("target_id")))
+        # 未分類 (sansho 欄の無い旧形式種子) は既定 0 = 圓成實と同じ最強ランクに置く。
+        # sansho.py の発芽順が未分類を最弱に置くのとは逆向きだが、ここは「誰が誰を
+        # 置換してよいか」の判定なので、素性の分からない種子ほど置換されにくい側
+        # (依他起では置換できない) に倒すのが fail-closed。
+        # 再開点だけは越境を見ない (上の特則で target は同 project の既存 1 件に固定済み)。
+        elif (
+            kind != "再開点"
+            and sansho.SANSHO_RANK[reading.sansho_class] > sansho.SANSHO_RANK.get(target.get("sansho"), 0)
+            and not judge.may_cross(target)
+        ):
+            rec.note("supersede 不可: 依他起は圓成實を置換できない(越境)ため new として扱う")
+        elif kind != "再開点" and not reading.proposal_has_user_span and judge.holds_user_span(target):
+            rec.note("supersede 不可: user の逐語を持つ種子は assistant だけの提案では置換できない")
+        elif is_withdrawn(target):
+            rec.note("supersede 不可: target が取り下げ中のため併合候補として扱う")
+        elif not judge.target_fits(target):
+            rec.note("supersede 不可: target の kind/project が違うか superseded のため new として扱う")
+        elif (
+            kind != "再開点"
+            and reading.replacement_for is None
+            and (
+                (sp_untouched := _untouched_user_sentence(target, judge.sp_user_grounded(), judge.sp_touched_text)) is not None
+                # SPA (#6): 値を言っていない 依他起 の 決定 は assistant の span の句で事を分ける。承認の対の提案は除く (EC2' で記録のみになるため)
+                or (not reading.approval_pair_only
+                    and (sp_untouched := _untouched_ratified_value(target, judge.sp_touched_text)) is not None)
+            )
+        ):
+            # SP1'' (#122): 旧の user の文に、新しい言が触れていない記が残るなら部分交代 = 全体を置換せず new。
+            # U (#122 §10.1) = 改める範囲を定めるのは user の言 (Q-C 導出 3); assistant の復唱 (所覺) は「触れた」に数えない。
+            # 倒した提案は target に類似併合しない (新は新規に植える)。他の種子への併合は従来どおり。
+            excluded = target
+            rec.note("supersede 不可: 旧の記「{}」に新しい言が触れていない(部分交代)ため new として扱う".format(sp_untouched))
+        else:
+            # 強度 (spec 2026-11-28-supersede-strength-design §3.2): 値が替われば今回の接地分から数え直し、
+            # 置き換える直前の強度は history の項に残す。同じ記 (content・縁の鍵の集合・class が同じ) は強度を変えない。
+            same = _same_claim(target, reading.content, reading.grounded, reading.sansho_class)
+            # 値が替わるときだけ、閾値 §8 の世代の境 (今回の分を足す前の evidences の件数) も残す (spec 2026-11-28-threshold-generation-design §3.2)。
+            hist_extra = {} if same else {"evidences_before": len(target.setdefault("evidences", []))}
+            target.setdefault("history", []).append(
+                _history_entry(target, reading.life, "superseded", strength=target["strength"], **hist_extra))
+            target["content"] = reading.content
+            target["conditions"] = list(reading.grounded)
+            target["polarity"] = reading.polarity
+            target["sansho"] = reading.sansho_class
+            if not same:
+                target["strength"] = reading.gained
+            target.setdefault("evidences", []).extend(reading.evidence_entries)
+            also = self._supersede_siblings(target, reading, rec, judge)
+            rec.log_entry["seed_id"] = target["id"]
+            rec.result["seed"] = copy.deepcopy(target)
+            rec.result["is_new"] = False
+            rec.result["superseded"] = True
+            rec.result["also_superseded"] = also
+            return True, None
+        return False, excluded
 
-        # new: 同クラス∧同 kind∧同 project∧superseded でない∧類似度>=閾値 の既存種子があれば
-        # 併合 (§3.5・改修5 §5.1)、無ければ新規。併合時 polarity は既存の値を保つ。
-        # 候補は生きた種子 ∪ 取り下げ中の種子 (B4)。最良が取り下げ中の W なら植えない (取り下げ照合)。
-        # 取り下げ前に W へ併合されていた提案だけが止まり、より弱い生きた種子を強めることもない。
-        # 無効: 人間の置き換え (replacement_for) と 再開点 (取り下げ前も併合経路に来ない)。
-        # クラス跨ぎの言い直しは止まらない (取り下げ前と同じ。R5-3 の限界)。ただし 依他起 → 圓成實 の向きで content が同一 (正規化後) のものだけ
-        # SC' (#152) が新規植え付けの直前で止める (下の SC' ブロック。越境禁止は不変)。
-        shadow_on = replacement_for is None and kind != "再開点"
-        # 候補集合から最良 1 件を選ぶ (best_any / best_seed の二本立てはやめた: 縁を共有しない生きた種子が
-        # 類似度で勝って、取り下げ中の W を隠すのを防ぐ)。
-        #   生きた (双子に隠されていない) 種子: 類似度 >= 閾値 ∧ 縁を min(2, 小さい側の縁数) 語以上共有 (片側の縁が 0 語なら共有扱い、#104)。
-        #   取り下げ中の種子 (shadow_on) と双子に隠された H: 類似度 >= 閾値のみ。これらは併合先でなく門番で、
-        #   縁の共有を求めると縁の語の差し替えで人の取り下げ・双子照合を迂回できてしまう (HIGH の再発)。
-        # 最良が W なら 取り下げ照合、H なら 双子照合、それ以外は D → R → reinforce。無ければ new。
+    def _supersede_siblings(self, target, reading, rec, judge):
+        """段 7 の横断 supersede (改修5 §5.2): 同 project ∧ 同 kind ∧ 新しい提案の接地済み縁を
+        HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS 語以上共有する他の種子に superseded_by を立てる。語の一致は完全一致
+        (部分文字列・大文字小文字の違いは共有に数えない)。越境規則に従う: 依他起の提案は圓成實の種子を隠せない。
+        削除も減衰もしない。隠した種子の id の列を返す。`_supersede_target` からだけ呼ぶ (種子を書く段の一部)。"""
+        kind = reading.kind
+        also = []
+        grounded_set = set(reading.grounded)
+        for seed in self.state["seeds"]:
+            if seed is target or not is_live(seed):
+                continue
+            if _seed_kind(seed) != kind or _seed_project(seed) != reading.project:
+                continue
+            if sansho.SANSHO_RANK[reading.sansho_class] > sansho.SANSHO_RANK.get(seed.get("sansho"), 0):
+                continue
+            shared = grounded_set & set(seed_conditions(seed))
+            if len(shared) < HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS:
+                continue
+            if kind != "再開点" and reading.replacement_for is None:
+                untouched = _untouched_user_sentence(seed, judge.sp_user_grounded(), judge.sp_touched_text)
+                if untouched is None and not reading.approval_pair_only:
+                    untouched = _untouched_ratified_value(seed, judge.sp_touched_text)   # SPA (#6)
+                if untouched is not None:
+                    rec.note("横断 supersede 見送り: #{} の記「{}」に新しい言が触れていない(部分交代)".format(seed["id"], untouched))
+                    continue
+            seed.setdefault("history", []).append(
+                _history_entry(seed, reading.life, "superseded_by", superseded_by=target["id"])
+            )
+            seed["superseded_by"] = target["id"]
+            also.append(seed["id"])
+        if also:
+            rec.note("横断 supersede: #{} が {} を隠した".format(target["id"], also))
+        return also
+
+    def _reinforce_seed(self, seed, reading, rec):
+        """種子 `seed` を強める (強度 += 接地した往復の数・evidences 追記・content 不変)。種子を書く 4 つの段の 1 つ。
+        明示 reinforce (`_reinforce_target`) と類似併合 (`_merge_similar`) から呼ぶ。"""
+        rec.log_entry["seed_id"] = seed["id"]
+        seed["strength"] += reading.gained
+        seed.setdefault("evidences", []).extend(reading.evidence_entries)
+        rec.result["seed"] = copy.deepcopy(seed)
+        rec.result["is_new"] = False
+        rec.result["reinforced"] = True
+        return rec.result
+
+    def _reinforce_target(self, target, reading, rec, judge):
+        """段 8: action が reinforce の提案の強化。強めた・記録のみにした (= imprint を終える) なら True、new として次の段へ進むなら理由を `rec` に書いて False。"""
+        proposal = reading.proposal
+        kind = reading.kind
+        if target is None:
+            rec.note("reinforce 不可: target_id {!r} が存在しないため new として扱う".format(proposal.get("target_id")))
+        elif target.get("sansho") != reading.sansho_class and not judge.may_cross(target):
+            # D は越境判定より先に効く (#105): user span 0 本の提案が user の逐語を持つ種子を指すなら、
+            # 越境で new に倒さず記録のみ (出力は併合経路の D と同形)。target と提案の類似度は見ない。
+            # 取り下げ中・superseded・他 project の target は従来どおり new。双子として隠された H は同 class なのでこの腕に来ない。
+            # kind は H で 性向 に読み替わりうるので、target の kind が提案の読み替え後 kind か自称 kind と同じなら対象とする。
+            if (
+                kind != "再開点"
+                and reading.replacement_for is None
+                and not reading.proposal_has_user_span
+                and judge.holds_user_span(target)
+                and _seed_project(target) == reading.project
+                and not _is_superseded(target)
+                and not is_withdrawn(target)
+                and _seed_kind(target) in (kind, proposal.get("kind"))
+            ):
+                rec.record_only(target, _D_NOTE.format(target["id"]), "user_span_match")
+                return True
+            rec.note("reinforce 不可: クラスが一致しない(越境)ため new として扱う")
+        elif is_withdrawn(target):
+            rec.note("reinforce 不可: target が取り下げ中のため併合候補として扱う")
+        elif not judge.target_fits(target):
+            rec.note("reinforce 不可: target の kind/project が違うか superseded のため new として扱う")
+        else:
+            # 順序: 取り下げ (上の腕) → 双子照合 (#78) → D → R。双子として隠された H は従来どおり 双子照合。
+            if judge.twin_match(target) is not None:
+                return True
+            # D: 同クラスでも越境腕と同じく記録のみ (利用者裁定 2026-10-30)。類似度・縁の共有は見ない。
+            # R' (Issue #1) は縁の共有より前に置く (値を言わない依頼文は共有 1 語で new に倒れうる)。
+            if judge.record_only_d_r_rreq(target) is not None:
+                return True
+            if not _shares_condition(target, reading.grounded):
+                # D / R の後に置く: user の逐語を持つ種子・注入済みの種子への誤 target は記録のみが安全側 (人の裁定)。
+                rec.note("reinforce 不可: target と縁を必要語数共有しないため new として扱う")
+            elif not judge.vd_of(target):
+                # VD (#3): 値の縁が食い違うなら強めず、類似併合へ進む (そこでも同じ vd_of で target は候補から外れる = この種子には併合しない。ほかの種子に併合するか new になるかは併合の規則どおり)
+                self._reinforce_seed(target, reading, rec)
+                return True
+        return False
+
+    def _best_similar(self, reading, judge, excluded, shadow_on):
+        """段 9 の候補選び: 候補集合から最良 1 件を選ぶ (best_any / best_seed の二本立てはやめた: 縁を共有しない生きた種子が
+        類似度で勝って、取り下げ中の W を隠すのを防ぐ)。`(最良の種子か None, その類似度)`。種子は書かない。
+          生きた (双子に隠されていない) 種子: 類似度 >= 閾値 ∧ 縁を min(2, 小さい側の縁数) 語以上共有 (片側の縁が 0 語なら共有扱い、#104)。
+          取り下げ中の種子 (shadow_on) と双子に隠された H: 類似度 >= 閾値のみ。これらは併合先でなく門番で、
+          縁の共有を求めると縁の語の差し替えで人の取り下げ・双子照合を迂回できてしまう (HIGH の再発)。"""
         best_seed = None
         best_score = 0.0
         for seed in self.state["seeds"]:
             if (
-                not _mergeable(seed)
+                not judge.mergeable(seed)
                 or (is_withdrawn(seed) and not shadow_on)
                 # 門で倒した target は生きた種子への類似併合から外す。双子として隠された H は双子照合のために残す。
-                or (seed is sp_excluded_target and shadows.get(id(seed)) is None)
+                or (seed is excluded and judge.shadows.get(id(seed)) is None)
             ):
                 continue
-            score = _merge_similarity(seed, content, grounded)
+            score = _merge_similarity(seed, reading.content, reading.grounded)
             if score < MERGE_SIMILARITY_THRESHOLD:
                 continue
-            guard = is_withdrawn(seed) or shadows.get(id(seed)) is not None
-            if not guard and (kind not in SIMILARITY_MERGE_KINDS or not _shares_condition(seed, grounded) or _vd_of(seed)):
+            guard = is_withdrawn(seed) or judge.shadows.get(id(seed)) is not None
+            if not guard and (
+                reading.kind not in SIMILARITY_MERGE_KINDS or not _shares_condition(seed, reading.grounded) or judge.vd_of(seed)
+            ):
                 continue
             if score > best_score:
                 best_score = score
                 best_seed = seed
-        if best_seed is not None:
-            if is_withdrawn(best_seed):  # shadow_on のときだけ候補に入る
-                w_id = best_seed["id"]
-                _note("取り下げ中の種子 #{} と同趣旨 (類似度 {:.2f}) のため植えない".format(w_id, best_score))
-                log_entry["decision"] = result["decision"] = "取り下げ照合"
-                log_entry["seed_id"] = w_id
-                result["sansho"] = sansho_class
-                result["seed"] = None
-                result["is_new"] = None
-                result["withdrawn_match"] = w_id
-                return result
-            # 順序: 取り下げ照合 → 双子照合 (#78) → D → R。
-            twin = _twin_match(best_seed)
-            if twin is not None:
-                return twin
-            # D (併合経路): user span 0 本の提案は user の逐語を持つ種子を強められない。#78 の双子照合と同じ扱い =
-            # 植えず・強度を変えず記録だけ残す。人の置き換え (replacement_for) は必ず種子を植えるので対象外。
-            # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。R' (Issue #1)。
-            recorded = _record_only_d_r_rreq(best_seed)
-            if recorded is not None:
-                return recorded
-            return _reinforce(best_seed)
+        return best_seed, best_score
 
-        # SC' (#152, spec 2026-11-10-request-span-crossing-design §7 / §7.1 / §7.2): 新規植え付けの直前。依他起 の提案 (kind は 決定・回避策・性向 のみ = 再開点・所在 を除く。所在 は値が span に在る §7.2。人の置き換えも除く) が、
-        # 同 kind・同 project の生きた 圓成實 E と content が同一 (`sansho._n` + strip + casefold で等しい・空は当たりにしない) ∧ 縁を必要語数共有
-        # (`_shares_condition`) なら植えず記録のみ (`settled_match` = E の id)。複数なら id 最小。門 SP1'' が new に倒した target は E にしない。
-        # 順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。target_id・提案の自称は読まない。類似度は使わない (値を 1 字替えた提案を止めないため、§7.1)。
-        if sansho_class == "依他起" and replacement_for is None and kind in SETTLED_MATCH_KINDS:
+    def _merge_similar(self, target, excluded, reading, rec, judge):
+        """段 9: new: 同クラス∧同 kind∧同 project∧superseded でない∧類似度>=閾値 の既存種子があれば
+        併合 (§3.5・改修5 §5.1)、無ければ次の段へ (False)。併合時 polarity は既存の値を保つ。
+        候補は生きた種子 ∪ 取り下げ中の種子 (B4)。最良が取り下げ中の W なら植えない (取り下げ照合)。
+        取り下げ前に W へ併合されていた提案だけが止まり、より弱い生きた種子を強めることもない。
+        無効: 人間の置き換え (replacement_for) と 再開点 (取り下げ前も併合経路に来ない)。
+        クラス跨ぎの言い直しは止まらない (取り下げ前と同じ。R5-3 の限界)。ただし 依他起 → 圓成實 の向きで content が同一 (正規化後) のものだけ
+        SC' (#152) が新規植え付けの直前で止める (`_match_settled`。越境禁止は不変)。
+        最良が W なら 取り下げ照合、H なら 双子照合、それ以外は D → R → reinforce。終わるなら True。"""
+        shadow_on = reading.replacement_for is None and reading.kind != "再開点"
+        best_seed, best_score = self._best_similar(reading, judge, excluded, shadow_on)
+        if best_seed is None:
+            return False
+        if is_withdrawn(best_seed):  # shadow_on のときだけ候補に入る
+            w_id = best_seed["id"]
+            rec.note("取り下げ中の種子 #{} と同趣旨 (類似度 {:.2f}) のため植えない".format(w_id, best_score))
+            rec.log_entry["decision"] = rec.result["decision"] = "取り下げ照合"
+            rec.log_entry["seed_id"] = w_id
+            rec.result["sansho"] = reading.sansho_class
+            rec.result["seed"] = None
+            rec.result["is_new"] = None
+            rec.result["withdrawn_match"] = w_id
+            return True
+        # 順序: 取り下げ照合 → 双子照合 (#78) → D → R。
+        if judge.twin_match(best_seed) is not None:
+            return True
+        # D (併合経路): user span 0 本の提案は user の逐語を持つ種子を強められない。#78 の双子照合と同じ扱い =
+        # 植えず・強度を変えず記録だけ残す。人の置き換え (replacement_for) は必ず種子を植えるので対象外。
+        # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。R' (Issue #1)。
+        if judge.record_only_d_r_rreq(best_seed) is not None:
+            return True
+        self._reinforce_seed(best_seed, reading, rec)
+        return True
+
+    def _match_settled(self, target, excluded, reading, rec, judge):
+        """段 10: SC' (#152, spec 2026-11-10-request-span-crossing-design §7 / §7.1 / §7.2): 新規植え付けの直前。依他起 の提案 (kind は 決定・回避策・性向 のみ = 再開点・所在 を除く。所在 は値が span に在る §7.2。人の置き換えも除く) が、
+        同 kind・同 project の生きた 圓成實 E と content が同一 (`sansho._n` + strip + casefold で等しい・空は当たりにしない) ∧ 縁を必要語数共有
+        (`_shares_condition`) なら植えず記録のみ (`settled_match` = E の id)。複数なら id 最小。門 SP1'' が new に倒した target は E にしない。
+        順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。target_id・提案の自称は読まない。類似度は使わない (値を 1 字替えた提案を止めないため、§7.1)。
+        記録のみにしたら True。"""
+        kind = reading.kind
+        content = reading.content
+        if reading.sansho_class == "依他起" and reading.replacement_for is None and kind in SETTLED_MATCH_KINDS:
             sc_norm = sansho._n(content).strip().casefold() if isinstance(content, str) else ""
             sc_best = None
             if sc_norm:
@@ -3866,47 +4057,54 @@ class AlayaStore:
                     if (
                         seed.get("sansho") != "圓成實"
                         or not is_live(seed)
-                        or seed is sp_excluded_target
+                        or seed is excluded
                         or _seed_kind(seed) != kind
-                        or _seed_project(seed) != project
+                        or _seed_project(seed) != reading.project
                     ):
                         continue
                     ec = seed.get("content")
                     if not isinstance(ec, str) or sansho._n(ec).strip().casefold() != sc_norm:
                         continue
-                    if not _shares_condition(seed, grounded):
+                    if not _shares_condition(seed, reading.grounded):
                         continue
                     if sc_best is None or seed["id"] < sc_best["id"]:
                         sc_best = seed
             if sc_best is not None:
-                return _record_only(sc_best, _SC_NOTE.format(sc_best["id"]), "settled_match")
+                rec.record_only(sc_best, _SC_NOTE.format(sc_best["id"]), "settled_match")
+                return True
+        return False
 
-        # EC2' (#119, spec 2026-10-31-resume-point-and-kind-name-design §7, EC6 = §9; EC9 #124): 新規の直前。題を借りた 決定 (`topic_borrowed`) にも承認の対と同じに当てる
-        # (spec 2026-12-16-topic-rule-design §7.5 の 3。助ける側の span が無い提案は、下の indexes が空なので働かない)。user の span が無い、または user の span がどれも 所在・性向 の
-        # 形を担わず (疑の文を除いた残りで判定。依頼文・問いだけ)、assistant の span が接地した往復に注入済みの種子と縁を共有する (復唱) なら植えず記録のみ。
-        # 順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。人の置き換え・injected_by_turn なしでは効かない。user の span 0 本 (assistant だけ) の提案も
-        # EC9 (#124, spec 2026-11-05-assistant-only-echo-new-design §8) で対象 (ec_user_spans が空 = (i) は成り立つ)。縁共有は min(2, 小さい側) のまま (例外 #148 (a): target_id が指す注入済みの種子 (action reinforce / supersede) だけ 1 語)。
-        # 開いたまま = Q2 (往復の前に注入が無い提案は素通り)。
+    def _match_echo(self, target, excluded, reading, rec, judge):
+        """段 11: EC2' (#119, spec 2026-10-31-resume-point-and-kind-name-design §7, EC6 = §9; EC9 #124): 新規の直前。題を借りた 決定 (`topic_borrowed`) にも承認の対と同じに当てる
+        (spec 2026-12-16-topic-rule-design §7.5 の 3。助ける側の span が無い提案は、下の indexes が空なので働かない)。user の span が無い、または user の span がどれも 所在・性向 の
+        形を担わず (疑の文を除いた残りで判定。依頼文・問いだけ)、assistant の span が接地した往復に注入済みの種子と縁を共有する (復唱) なら植えず記録のみ。
+        順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。人の置き換え・injected_by_turn なしでは効かない。user の span 0 本 (assistant だけ) の提案も
+        EC9 (#124, spec 2026-11-05-assistant-only-echo-new-design §8) で対象 (ec_user_spans が空 = (i) は成り立つ)。縁共有は min(2, 小さい側) のまま (例外 #148 (a): target_id が指す注入済みの種子 (action reinforce / supersede) だけ 1 語)。
+        開いたまま = Q2 (往復の前に注入が無い提案は素通り)。記録のみにしたら True。
+        `excluded` (段 7 が外す相手) は今も見ない (整理 2 段目の設計書 §7)。"""
+        kind = reading.kind
+        proposal = reading.proposal
+        injected_by_turn = reading.injected_by_turn
         if (
             injected_by_turn is not None
-            and replacement_for is None
-            and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and (approval_pair_only or topic_borrowed)))
+            and reading.replacement_for is None
+            and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and (reading.approval_pair_only or reading.topic_borrowed)))
         ):
             # (i) は疑の文を除いた残りで判定する (EC6, spec §9): 圓成實 の span ごとに窓の user の本文で切った残りを文ごとに渡す
             # (文ごと = `sansho._n` が CJK 隣接の空白を消すので、連結すると縁が文境を跨いで一致しうる)。
-            ec_remainders_of = _span_remainders_fn(window)
+            ec_remainders_of = _span_remainders_fn(reading.window)
             ec_user_spans = [
                 piece
-                for sp in decision["spans"]
+                for sp in reading.decision["spans"]
                 if sp.get("sansho") == "圓成實"
                 for r in ec_remainders_of(sp)
                 for piece in r.split("\n")
                 if piece.strip()
             ]
             # T1: 承認の対の 決定 は、承認の span が形を担わないので (i) は真とみなす。題を借りた 決定 も、縁が user の逐語に無いので同じ (§7.5 の 3)。
-            if approval_pair_only or topic_borrowed or not form_in_user_spans_for_kind(kind, ec_user_spans, grounded):
+            if reading.approval_pair_only or reading.topic_borrowed or not form_in_user_spans_for_kind(kind, ec_user_spans, reading.grounded):
                 # 接地した往復 = assistant の span (圓成實 でない span) の往復だけ (spec §5.3/§7「その span が接地した往復」)
-                indexes = [sp.get("turn_index") for sp in decision["spans"] if sp.get("sansho") != "圓成實"]
+                indexes = [sp.get("turn_index") for sp in reading.decision["spans"] if sp.get("sansho") != "圓成實"]
                 if indexes and all(i in injected_by_turn for i in indexes):
                     injected_ids = set()
                     for i in indexes:
@@ -3923,31 +4121,38 @@ class AlayaStore:
                         seed = self._find_seed(sid)
                         if seed is None or not is_live(seed):
                             continue
-                        if _shares_conditions_strict(seed, grounded):
+                        if _shares_conditions_strict(seed, reading.grounded):
                             default_hits.append(seed)
-                        elif relaxed_id is not None and seed["id"] == relaxed_id and _shares_conditions_strict(seed, grounded, 1):
+                        elif relaxed_id is not None and seed["id"] == relaxed_id and _shares_conditions_strict(seed, reading.grounded, 1):
                             relaxed_hit = seed
                     # 従来の 2 語規則で通る種子を優先 (変種の注記は (a) で初めて通った提案だけを数える、spec §11 観測)。
                     if default_hits:
                         hit = min(default_hits, key=lambda sd: sd["id"])
-                        return _record_only(hit, _EC2_NOTE.format(hit["id"]), "echo_match")
+                        rec.record_only(hit, _EC2_NOTE.format(hit["id"]), "echo_match")
+                        return True
                     if relaxed_hit is not None:
-                        return _record_only(relaxed_hit, _EC2_TARGET_NOTE.format(relaxed_hit["id"]), "echo_match")
+                        rec.record_only(relaxed_hit, _EC2_TARGET_NOTE.format(relaxed_hit["id"]), "echo_match")
+                        return True
+        return False
 
-        # R'-new (Issue #1, spec 2026-11-27-request-span-reinforce-design §3.4): 新規の直前 (順は 取り下げ照合 → 双子照合 → D → R → R' → SC' → EC2' → R'-new)。
-        # kind 決定・回避策 (承認の対・人の置き換え・再開点は除く)・user の span あり・injected_by_turn ありの提案が、assistant の span が接地した往復の
-        # すべてで注入済みの 依他起 の生きた種子 S の復唱 (述語 E': `_injected_echo_values` が空でない。e5 = content が S の値 V をすべて含む、
-        # e6 = 利用者と答えが共有する ASCII の連に S に無いものが無い、e7 = V の縁がどれも ASCII の連を持つ、を含む §8.2) で、S の kind・project が提案と同じ (§8.5) なら、
-        # 植えず記録のみ (`echo_match`)。縁の共有の規則は使わない (網羅 e2 が代わる)。圓成實 の S は SC' の範囲。複数なら id 最小。
+    def _match_request_echo(self, target, excluded, reading, rec, judge):
+        """段 12: R'-new (Issue #1, spec 2026-11-27-request-span-reinforce-design §3.4): 新規の直前 (順は 取り下げ照合 → 双子照合 → D → R → R' → SC' → EC2' → R'-new)。
+        kind 決定・回避策 (承認の対・人の置き換え・再開点は除く)・user の span あり・injected_by_turn ありの提案が、assistant の span が接地した往復の
+        すべてで注入済みの 依他起 の生きた種子 S の復唱 (述語 E': `_injected_echo_values` が空でない。e5 = content が S の値 V をすべて含む、
+        e6 = 利用者と答えが共有する ASCII の連に S に無いものが無い、e7 = V の縁がどれも ASCII の連を持つ、を含む §8.2) で、S の kind・project が提案と同じ (§8.5) なら、
+        植えず記録のみ (`echo_match`)。縁の共有の規則は使わない (網羅 e2 が代わる)。圓成實 の S は SC' の範囲。複数なら id 最小。記録のみにしたら True。"""
+        kind = reading.kind
+        content = reading.content
+        injected_by_turn = reading.injected_by_turn
         if (
             injected_by_turn is not None
-            and replacement_for is None
+            and reading.replacement_for is None
             and kind in ECHO_NEW_GUARD_KINDS
-            and not approval_pair_only
-            and proposal_has_user_span
+            and not reading.approval_pair_only
+            and reading.proposal_has_user_span
             and isinstance(content, str)
         ):
-            rn_indexes = [sp.get("turn_index") for sp in decision["spans"] if sp.get("sansho") != "圓成實"]
+            rn_indexes = [sp.get("turn_index") for sp in reading.decision["spans"] if sp.get("sansho") != "圓成實"]
             if rn_indexes and all(i in injected_by_turn for i in rn_indexes):
                 rn_ids = set(injected_by_turn[rn_indexes[0]])
                 for i in rn_indexes[1:]:
@@ -3960,48 +4165,45 @@ class AlayaStore:
                         seed is None
                         or not is_live(seed)
                         or seed.get("sansho") != "依他起"
-                        or seed is sp_excluded_target
+                        or seed is excluded
                         or _seed_kind(seed) != kind
-                        or _seed_project(seed) != project
+                        or _seed_project(seed) != reading.project
                     ):
                         continue
-                    v = _injected_echo_values(seed, decision["spans"], grounded, window, content)
+                    v = _injected_echo_values(seed, reading.decision["spans"], reading.grounded, reading.window, content)
                     if v:
                         rn_hit, rn_values = seed, v
                         break
                 if rn_hit is not None:
-                    return _record_only(rn_hit, _R_REQ_NEW_NOTE.format(rn_hit["id"], "・".join(rn_values)), "echo_match")
+                    rec.record_only(rn_hit, _R_REQ_NEW_NOTE.format(rn_hit["id"], "・".join(rn_values)), "echo_match")
+                    return True
+        return False
 
+    def _plant_seed(self, reading, rec):
+        """段 13: どの段にも当たらなかった提案を新しい種子として植える。種子を書く 4 つの段の 1 つ。戻り値は `imprint` の戻り値 (`rec.result`)。"""
         new_seed = {
             "id": self.state["next_id"],
-            "content": content,
-            "strength": gained,
-            "conditions": list(grounded),
-            "polarity": polarity,
-            "sansho": sansho_class,
-            "kind": kind,
-            "project": project,
+            "content": reading.content,
+            "strength": reading.gained,
+            "conditions": list(reading.grounded),
+            "polarity": reading.polarity,
+            "sansho": reading.sansho_class,
+            "kind": reading.kind,
+            "project": reading.project,
             "superseded_by": None,
-            "evidences": evidence_entries,
+            "evidences": reading.evidence_entries,
             "history": [],
-            "planted_at": life,
+            "planted_at": reading.life,
             "last_fired": None,
             "fire_count": 0,
             "miss_streak": 0,
         }
         self.state["next_id"] += 1
         self.state["seeds"].append(new_seed)
-        log_entry["seed_id"] = new_seed["id"]
-        result["seed"] = copy.deepcopy(new_seed)
-        result["is_new"] = True
-        return result
-
-    def _append_quarantine(self, entry):
-        """遍計所執の観測記録を 1 行足す (上限超過は古い順に落とす: 記憶機能設計書§3.4「quarantine(上限付き)」)。"""
-        self.state["quarantine"].append(entry)
-        self._quarantine_pending.append(entry)  # 保存時に直列化する
-        if len(self.state["quarantine"]) > QUARANTINE_MAX:
-            self.state["quarantine"] = self.state["quarantine"][-QUARANTINE_MAX:]
+        rec.log_entry["seed_id"] = new_seed["id"]
+        rec.result["seed"] = copy.deepcopy(new_seed)
+        rec.result["is_new"] = True
+        return rec.result
 
     def list_seeds(self):
         """全種子を strength 降順で返す (deep copy のリスト)。"""
@@ -4029,7 +4231,7 @@ class AlayaStore:
     def append_imprint_log(self, entry):
         """熏習の決定ログへ 1 行追記する (イベントログ意味論: 追記のみ・削除なし)。
 
-        バッファに積むだけ (保存時に直列化する: `log_entry` は append 後にも `_note` / `seed_id` で変わる)。
+        バッファに積むだけ (保存時に直列化する: `log_entry` は append 後にも `_ImprintRecord.note` / `seed_id` で変わる)。
         保存済みの行は読み込まない (遅延: 読む動詞だけが reader 経由で読む)。呼び出し側の契約は
         「recall は書かない / imprint は提案 1 件につき 1 行足す」だけ。
         """

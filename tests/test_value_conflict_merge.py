@@ -308,7 +308,7 @@ class TestImprintValueConflict(_Base):
         self.assertEqual(self.strength(store, sid), 3)
 
     def test_assistant_keep_still_merges(self):
-        """HEAD の固定。観た事実 (3 つ): (1) `key in old_keys or` を外すだけでは落ちない。(2) それに、`_vd_of` の said と user の両方に 依他起 の span も入れる (`if True:`) 壊しを足しても落ちない。(3) `key in old_keys or` を外す + said にだけ 依他起 の span を入れる (user は 圓成實 の span のまま) 2 か所を同時に壊すと落ちる。said だけに入れる壊しの単独は試していない。"""
+        """HEAD の固定。観た事実 (3 つ): (1) `key in old_keys or` を外すだけでは落ちない。(2) それに、`_ImprintJudge.vd_of` の said と user の両方に 依他起 の span も入れる (`if True:`) 壊しを足しても落ちない。(3) `key in old_keys or` を外す + said にだけ 依他起 の span を入れる (user は 圓成實 の span のまま) 2 か所を同時に壊すと落ちる。said だけに入れる壊しの単独は試していない。"""
         store, sid = self.plant("P")
         r = self.propose(store, sid, "検査用のログの保存期間を決めて。", KEEP_USER, OLD, content=KEEP_CONTENT)
         self.assertTrue(r.get("reinforced"), r["reason"])
