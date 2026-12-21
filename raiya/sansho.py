@@ -27,6 +27,7 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from typing import Optional
 
 # --- 正規化 (判定不変。空白差のみを同一視し、内容差は1文字でも通さない) ---
 _WS_RE = re.compile(r"\s+")
@@ -67,6 +68,38 @@ class Turn:
     assistant_text: str
 
 
+# 観測の本文の字数の上限 (工学の既定。hooks の台帳の本文の上限 TRUNCATE_LIMIT と同じ値)。
+OBSERVATION_MAX_CHARS = 8000
+
+
+@dataclass(frozen=True)
+class ObservedTurn(Turn):
+    """観測つきの往復: user_text は空、観測の本文 (ハーネスが走らせたコマンドの出力・逐語) を第三の本文に持つ。
+
+    観測の本文に在る span は依他起 (圓成實にはならない: user_text が型で空なので user に接地できない)。
+    観測の在処 (observation_ref) は記録だけで、判定は読まない。project は engine.imprint の
+    包み直しを避けるための欄。観測が空でも型は拒まない (dataclasses.replace で本文を空にした写しを作るため)。
+    """
+
+    observation_text: str = ""
+    observation_ref: str = ""
+    project: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.user_text, str) or self.user_text != "":
+            raise ValueError("ObservedTurn の user_text は空文字でなければなりません (観測の往復に user の発話は無い)")
+        if not isinstance(self.observation_text, str) or not isinstance(self.observation_ref, str):
+            raise TypeError("ObservedTurn の observation_text・observation_ref は str でなければなりません")
+        if self.project is not None and not isinstance(self.project, str):
+            raise TypeError("ObservedTurn の project は str か None でなければなりません")
+        if len(self.observation_text) > OBSERVATION_MAX_CHARS:
+            raise ValueError(
+                "ObservedTurn の observation_text は {} 字までです (呼び手が切ってから渡す): {} 字".format(
+                    OBSERVATION_MAX_CHARS, len(self.observation_text)
+                )
+            )
+
+
 VALID_SANSHO = ("圓成實", "依他起", "遍計所執")
 
 # 発芽順=クラス→強度降順のランク (§3.4)。遍計所執は quarantine 行きで germinate 対象外だが、
@@ -100,6 +133,25 @@ def classify_sansho(span, user_text, assistant_text):
     return "遍計所執"
 
 
+def observed_in_turn(span, turn):
+    """turn が ObservedTurn で、span がその観測の本文 (observation_text) の逐語の部分文字列なら True。"""
+    if not isinstance(turn, ObservedTurn):
+        return False
+    n_span = _n(span or "")
+    return bool(n_span.strip()) and n_span in _n(turn.observation_text)
+
+
+def classify_in_turn(span, turn):
+    """1 往復での span の三性。user・assistant に無く観測の本文にだけ在る span は依他起。
+
+    それ以外は classify_sansho (user・assistant) の値のまま。観測の span は圓成實にならない。
+    """
+    cls = classify_sansho(span, turn.user_text, turn.assistant_text)
+    if cls == "遍計所執" and observed_in_turn(span, turn):
+        return "依他起"
+    return cls
+
+
 def ground_conditions(conditions, user_text, assistant_text):
     """縁 (conditions) のうち往復本文 (user_text または assistant_text) に実在する語だけを残す。
 
@@ -131,6 +183,12 @@ def as_window(turns):
     if isinstance(turns, Turn):
         return (turns,)
     if isinstance(turns, (list, tuple)) and turns and all(isinstance(t, Turn) for t in turns):
+        observed = [isinstance(t, ObservedTurn) for t in turns]
+        if any(observed) and not all(observed):
+            raise TypeError(
+                "観測の往復 (ObservedTurn) と会話の往復 (Turn) を 1 つの窓に混ぜられません: "
+                "人の span と観測の span の貼り合わせを防ぐため、窓は片方だけで組みます。"
+            )
         return tuple(turns)
     raise TypeError(
         "sansho.evaluate_proposal() は Turn (往復) か Turn の列を必須引数に取ります: "
@@ -171,7 +229,7 @@ def classify_span_in_window(span, window):
     best = "遍計所執"
     best_index = None
     for index, turn in enumerate(window):
-        cls = classify_sansho(span, turn.user_text, turn.assistant_text)
+        cls = classify_in_turn(span, turn)
         if SANSHO_RANK[cls] < SANSHO_RANK[best]:
             best, best_index = cls, index
             if best == "圓成實":
@@ -184,10 +242,16 @@ def ground_conditions_in_window(conditions, window):
 
     往復本文を連結して照合しない: 連結すると往復境界を跨いだ偽の一致
     (往復1末尾 + 往復2先頭) が起こり、嘘を通す方向に働く。
+    ObservedTurn の往復では、観測の本文 (observation_text) でも縁を探す。本文同士
+    (user/assistant/観測) は連結せず、それぞれ別に照合する。
     """
     grounded = []
     for c in conditions or []:
-        if any(ground_conditions([c], t.user_text, t.assistant_text) for t in window):
+        if any(
+            ground_conditions([c], t.user_text, t.assistant_text)
+            or (isinstance(t, ObservedTurn) and ground_conditions([c], t.observation_text, ""))
+            for t in window
+        ):
             grounded.append(c)
     return grounded
 
@@ -208,16 +272,19 @@ def evaluate_proposal(proposal, turns):
     無ければ reject。
 
     戻り値: {"sansho", "decision", "grounded_conditions", "reason",
-             "spans": [{"source", "span", "sansho", "turn_index"}]}。
+             "spans": [{"source", "span", "sansho", "turn_index"}]}。観測の窓で span が
+    turn_index の往復の観測の本文に在るときだけ、spans の要素に "observed": True が足される。
     """
     window = as_window(turns)
     proposal = proposal or {}
     span_results = []
     for item in evidence_list(proposal):
         cls, index = classify_span_in_window(item["span"], window)
-        span_results.append(
-            {"source": item["source"], "span": item["span"], "sansho": cls, "turn_index": index}
-        )
+        result = {"source": item["source"], "span": item["span"], "sansho": cls, "turn_index": index}
+        # observed は turn_index の往復だけで判定し、真のときだけ鍵を足す (素の窓の出力は変えない)。
+        if index is not None and observed_in_turn(item["span"], window[index]):
+            result["observed"] = True
+        span_results.append(result)
     grounded = ground_conditions_in_window(proposal.get("conditions") or [], window)
     ungrounded = [s for s in span_results if s["sansho"] == "遍計所執"]
 

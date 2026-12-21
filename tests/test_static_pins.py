@@ -4443,7 +4443,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
         ("lock.py", "StateLock"),
         ("manas.py", "ManasStore"),
         ("mcp_server.py", "ToolArgumentError"),
-        ("sansho.py", "Turn"),
+        ("sansho.py", "ObservedTurn"), ("sansho.py", "Turn"),
         ("snapshot.py", "StateExists"),
         ("storage.py", "SqliteBackend"), ("storage.py", "StateNeedsMigration"), ("storage.py", "StateUnreadable"),
     ]
@@ -4502,8 +4502,12 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
             ("LedgerTurn", "project", ": Optional[str] = None"),
         ],
         "manas.py": [("ManasStore", "_default_state", "staticmethod(_default_state)")],
-        # Turn: frozen dataclass の欄 (注釈だけ)。
-        "sansho.py": [("Turn", "assistant_text", ": str"), ("Turn", "user_text", ": str")],
+        # Turn: frozen dataclass の欄 (注釈だけ)。ObservedTurn: Turn の子で、欄は注釈つき・既定は str・None。
+        "sansho.py": [
+            ("ObservedTurn", "observation_ref", ": str = ''"), ("ObservedTurn", "observation_text", ": str = ''"),
+            ("ObservedTurn", "project", ": Optional[str] = None"),
+            ("Turn", "assistant_text", ": str"), ("Turn", "user_text", ": str"),
+        ],
         # SqliteBackend.kind: 種類名の定数 (str)。
         "storage.py": [("SqliteBackend", "kind", "'sqlite'")],
     }
