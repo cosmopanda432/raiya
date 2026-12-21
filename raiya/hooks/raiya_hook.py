@@ -1,6 +1,6 @@
-"""raiya_hook.py -- 汎用 hook の入口 `raiya-hook` (契約 v1・Issue #62。`compact` は v1.1・Issue #63)
+"""raiya_hook.py -- 汎用 hook の入口 `raiya-hook` (契約 v1・Issue #62。`compact` は v1.1・Issue #63、`observe` は v1.2)
 
-起動: `raiya-hook <recall|record|consolidate|session_end|compact>` (= `python -m raiya.hooks.raiya_hook <verb>`)。
+起動: `raiya-hook <recall|record|consolidate|session_end|compact|observe>` (= `python -m raiya.hooks.raiya_hook <verb>`)。
 stdin に JSON object 1 つ、stdout に JSON object 1 つ。
 
 exit code (Claude Code adapter の「常に exit 0」とは別の契約):
@@ -28,15 +28,16 @@ import time
 from .. import config, debuglog, storage
 from ..alaya import seed_kind
 from ..engine import DEFAULT_STATE_DIR, MemoryEngine, StateNeedsMigration, StateUnreadable, _resolve_state_dir
-from ..ledger import strip_pasted, strip_private
+from ..ledger import elide_middle, strip_pasted, strip_private
 from ..project import resolve_project
+from ..sansho import OBSERVATION_MAX_CHARS, ObservedTurn
 from .core import (
     CONSOLIDATE_EVERY, RECALL_CONTEXT_TURNS, TRUNCATE_LIMIT, _exc_summary, _is_skippable_prompt, _log, _ms,
     _run_consolidation, _safe_session_id, _stderr_line, prepare_record, write_session_mark,
 )
 
 CONTRACT_VERSION = 1
-VERBS = ("recall", "record", "consolidate", "session_end", "compact")
+VERBS = ("recall", "record", "consolidate", "session_end", "compact", "observe")
 
 # verb ごとの許す top-level 欄 (この順が型検査の順でもある)。v1 は未知の欄を拒む。
 ALLOWED_FIELDS = {
@@ -46,6 +47,7 @@ ALLOWED_FIELDS = {
     "consolidate": ("contract_version", "session_id"),
     "session_end": ("contract_version", "session_id"),
     "compact": ("contract_version", "session_id", "cwd", "window_ledger_ids", "prompt", "budget_chars"),
+    "observe": ("contract_version", "session_id", "cwd", "observations", "proposals"),
 }
 
 TOOL_REFS_MAX_ITEMS = 64
@@ -53,6 +55,19 @@ TOOL_REFS_MAX_PATH_BYTES = 4096
 TOOL_REFS_MAX_NAME_CHARS = 256
 COMPACT_MAX_WINDOW_IDS = 1000  # 受け取った配列の長さ (重複を除く前)
 _LOG_NAME_MAX = 64
+# `observe` (v1.2): 観測 (bash の呼び出し 1 回 = ObservedTurn 1 つ) と 試行 の提案を 1 回で受ける。
+OBSERVE_TOOLS = ("bash",)
+OBSERVE_KINDS = ("試行",)
+OBSERVE_MAX_OBSERVATIONS = 16
+OBSERVE_MAX_PROPOSALS = 8
+OBSERVE_COMMAND_MAX_CHARS = 8000
+OBSERVE_OUTPUT_MAX_CHARS = 1_000_000
+OBSERVE_TEXT_MAX_CHARS = 2000
+OBSERVE_CONDITIONS_MAX_ITEMS = 8
+OBSERVE_CONDITION_MAX_CHARS = 256
+OBSERVE_EVIDENCE_MAX_ITEMS = 8
+OBSERVE_ELISION_RESERVE = 32  # 印 "\n<elided N chars>\n" は 17 字 + N の桁数 (N は 7 桁まで) なので 24 字以下
+OBSERVATION_REF_FORMAT = "tool={} is_error={}"
 
 
 class Refusal(Exception):
@@ -124,6 +139,33 @@ def _clean(text):
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def _bounded_str(value, max_chars):
+    return isinstance(value, str) and 0 < len(value) <= max_chars
+
+
+def _valid_observation(item):
+    """`observe` の観測 1 件: 鍵がちょうど {tool, command, output, is_error}。output は空を許す。"""
+    return (isinstance(item, dict) and set(item) == {"tool", "command", "output", "is_error"}
+            and item["tool"] in OBSERVE_TOOLS
+            and _bounded_str(item["command"], OBSERVE_COMMAND_MAX_CHARS)
+            and isinstance(item["output"], str) and len(item["output"]) <= OBSERVE_OUTPUT_MAX_CHARS
+            and isinstance(item["is_error"], bool))
+
+
+def _valid_proposal(item):
+    """`observe` の提案 1 件: 鍵がちょうど {kind, content, conditions, evidence} (new だけ。action・target_id 等は受けない)。"""
+    if not (isinstance(item, dict) and set(item) == {"kind", "content", "conditions", "evidence"}):
+        return False
+    conditions, evidence = item["conditions"], item["evidence"]
+    return (item["kind"] in OBSERVE_KINDS
+            and _bounded_str(item["content"], OBSERVE_TEXT_MAX_CHARS)
+            and isinstance(conditions, list) and 0 < len(conditions) <= OBSERVE_CONDITIONS_MAX_ITEMS
+            and all(_bounded_str(c, OBSERVE_CONDITION_MAX_CHARS) for c in conditions)
+            and isinstance(evidence, list) and 0 < len(evidence) <= OBSERVE_EVIDENCE_MAX_ITEMS
+            and all(isinstance(e, dict) and set(e) == {"span"} and _bounded_str(e["span"], OBSERVE_TEXT_MAX_CHARS)
+                    for e in evidence))
+
+
 def _validate(verb, payload):
     """payload を検査し、正規化した dict を返す。違反は Refusal。順序: 版 -> 未知の欄 -> 型。"""
     if not _is_int(payload.get("contract_version")) or payload["contract_version"] != CONTRACT_VERSION:
@@ -151,6 +193,16 @@ def _validate(verb, payload):
     if verb in ("consolidate", "session_end"):
         return out
     out["cwd"] = optional_str("cwd")
+    if verb == "observe":
+        for name, valid, limit in (("observations", _valid_observation, OBSERVE_MAX_OBSERVATIONS),
+                                   ("proposals", _valid_proposal, OBSERVE_MAX_PROPOSALS)):
+            if name not in payload:
+                raise Refusal("field", name)
+            items = payload[name]
+            if not isinstance(items, list) or not 0 < len(items) <= limit or not all(valid(i) for i in items):
+                raise Refusal("type", name)
+            out[name] = list(items)
+        return out
     if verb == "compact":
         if "window_ledger_ids" not in payload:
             raise Refusal("field", "window_ledger_ids")
@@ -356,6 +408,58 @@ def _do_record(args, state_dir, dbg=None):
     return out
 
 
+def _bound_observation(text):
+    """観測の本文を `OBSERVATION_MAX_CHARS` 以下にする (超えたら頭と末尾を残す)。戻り値: (本文, 切ったか)。"""
+    if len(text) <= OBSERVATION_MAX_CHARS:
+        return text, False
+    return elide_middle(text, OBSERVATION_MAX_CHARS - OBSERVE_ELISION_RESERVE)
+
+
+def _do_observe(args, state_dir, dbg=None):
+    """観測の窓 (設計書 2026-12-21-pi-observe-verb-design §7.1)。`engine.imprint` を 1 回呼ぶだけ。台帳は書かない。"""
+    session_id = _log_session(args["session_id"])
+    engine = MemoryEngine(state_dir=state_dir, new_life=False)
+    cwd_project = resolve_project(args["cwd"])
+    project = engine.project_for_session(_safe_session_id(args["session_id"]), cwd_project)
+    if project is None:  # project の無い 試行 は全域になって全 project の索引に当たるので植えない (§3.8)
+        if dbg is not None:
+            dbg.update(project=None, cwd_project=cwd_project)
+        _log(state_dir, "session={} observe skip:no_project".format(session_id))
+        return _bare("skip:no_project")
+    turns, truncated, output_chars = [], 0, 0
+    for item in args["observations"]:
+        output, cut = _bound_observation(_clean(strip_private(item["output"])))
+        truncated += cut
+        output_chars += len(output)
+        turns.append(ObservedTurn(
+            user_text="", assistant_text=_clean(strip_private(item["command"])), observation_text=output,
+            observation_ref=OBSERVATION_REF_FORMAT.format(item["tool"], "true" if item["is_error"] else "false")))
+    proposals = [{
+        "kind": p["kind"], "content": _clean(p["content"]), "conditions": [_clean(c) for c in p["conditions"]],
+        "evidence": [{"span": _clean(e["span"])} for e in p["evidence"]], "action": "new",
+    } for p in args["proposals"]]
+    results = engine.imprint(turns, proposals, project=project)
+    brief = []
+    for r in results:
+        seed = r.get("seed")
+        brief.append({"decision": r.get("decision"), "kind": r.get("kind"),
+                      "seed_id": seed.get("id") if isinstance(seed, dict) else None, "is_new": r.get("is_new")})
+    counts = {"observations": len(turns), "truncated": truncated, "proposals": len(proposals),
+              "planted": sum(1 for r in results if r.get("is_new")),
+              "遍計所執": sum(1 for r in results if r.get("decision") == "遍計所執"),
+              "reject": sum(1 for r in results if r.get("decision") == "reject")}
+    _log(state_dir, "session={} observe observations={} truncated={} proposals={} planted={} 遍計所執={} reject={}".format(
+        session_id, counts["observations"], counts["truncated"], counts["proposals"], counts["planted"],
+        counts["遍計所執"], counts["reject"]))
+    if dbg is not None:
+        dbg.update(project=project, cwd_project=cwd_project, observations_n=counts["observations"],
+                   truncated_n=counts["truncated"], output_chars=output_chars, proposals_n=counts["proposals"],
+                   planted=counts["planted"], counts=counts)
+    out = _bare("ok")
+    out.update(project=project, results=brief, planted=counts["planted"])
+    return out
+
+
 def _do_compact(args, state_dir, dbg=None):
     """会話窓の圧縮 (設計書 §2.5.1)。読むだけ。prompt は strip_private -> _clean で、skippable でも skip にしない (§2.10-3)。"""
     session_id = _log_session(args["session_id"])
@@ -425,16 +529,19 @@ _RECORD_KEYS = ("project", "cwd_project", "user_len", "user_len_after_private", 
 
 
 _COMPACT_KEYS = ("project", "cwd_project", "window_n", "keep", "elided", "unknown", "chars")
+_OBSERVE_KEYS = ("project", "cwd_project", "observations_n", "truncated_n", "output_chars", "proposals_n", "planted",
+                 "counts")
 
 
 def _emit_verb_event(state_dir, level, verb, payload, dbg):
     """recall / record の debug.log イベント。level 1 は長さ・id・フラグだけ、2 は本文も足す。"""
-    keys = _RECALL_KEYS if verb == "recall" else _COMPACT_KEYS if verb == "compact" else _RECORD_KEYS
+    keys = (_RECALL_KEYS if verb == "recall" else _COMPACT_KEYS if verb == "compact"
+            else _OBSERVE_KEYS if verb == "observe" else _RECORD_KEYS)
     fields = _debug_common(payload, verb)
     for key in keys:
         fields[key] = dbg.get(key)
     fields["dur_ms"] = _ms(dbg["t0"])
-    if level >= 2 and verb != "compact":  # compact は件数と長さだけ (本文は level 2 でも書かない)
+    if level >= 2 and verb not in ("compact", "observe"):  # compact・observe は件数と長さだけ (本文は level 2 でも書かない)
         extra = (("prompt_raw", "prompt", "context", "narrative") if verb == "recall"
                  else ("user_text", "grounding_text", "assistant_text"))
         for key in extra:
@@ -501,7 +608,7 @@ def run(argv=None):
         if cfg.issues:
             _log(state_dir, "config 不正 ({}) — 有効なキーと env で続行".format(config.summary(cfg)))
         session_id = _log_session(args["session_id"])
-        dbg = {"t0": time.monotonic()} if dlevel and verb in ("recall", "record", "compact") else None
+        dbg = {"t0": time.monotonic()} if dlevel and verb in ("recall", "record", "compact", "observe") else None
         try:
             if verb == "recall":
                 out = _do_recall(args, state_dir, dbg)
@@ -509,6 +616,8 @@ def run(argv=None):
                 out = _do_record(args, state_dir, dbg)
             elif verb == "compact":
                 out = _do_compact(args, state_dir, dbg)
+            elif verb == "observe":
+                out = _do_observe(args, state_dir, dbg)
             else:
                 out = _do_consolidate(args, state_dir, verb, dlevel)
         except StateUnreadable as e:

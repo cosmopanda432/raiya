@@ -177,6 +177,23 @@ class TestRaiyaHookEntry(_Base):
         args = {"session_id": sid, "cwd": cwd, "window_ledger_ids": ids, "prompt": PROMPT, "budget_chars": None}
         return raiya_hook._do_compact(args, self.state, dbg)
 
+    def _observe(self, sid, cwd, dbg=None):
+        args = {"session_id": sid, "cwd": cwd,
+                "observations": [{"tool": "bash", "command": "ls out", "output": "out.csv", "is_error": False}],
+                "proposals": [{"kind": "試行", "content": "ls out → out.csv", "conditions": ["out.csv"],
+                               "evidence": [{"span": "ls out"}, {"span": "out.csv"}]}]}
+        return raiya_hook._do_observe(args, self.state, dbg)
+
+    def test_observe_uses_the_project_the_life_began_in(self):
+        self._recall("s1", self.a)
+        dbg = {}
+        out = self._observe("s1", self.b, dbg=dbg)
+        self.assertEqual(out["project"], self.a)
+        self.assertEqual((dbg["project"], dbg["cwd_project"]), (self.a, self.b))
+        self.assertEqual(out["planted"], 1, msg=out)
+        seeds = MemoryEngine(self.state, new_life=False).alaya.list_seeds()
+        self.assertEqual([(s["kind"], s["project"]) for s in seeds], [("試行", self.a)])
+
     def test_recall_record_and_compact_use_the_project_the_life_began_in(self):
         seen = self._recall_projects()
         d0, d1, d2, d3 = {}, {}, {}, {}

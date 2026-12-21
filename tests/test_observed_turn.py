@@ -140,25 +140,38 @@ class TestOnlyObservedTurnIsRead(unittest.TestCase):
         self.assertEqual(sansho.classify_in_turn("FAILED", obj), "遍計所執")
 
 
-class TestHooksAndMcpDoNotUseObservedTurn(unittest.TestCase):
-    def test_observed_turn_not_referenced_by_hooks_or_mcp(self):
-        from raiya.sansho import ObservedTurn as imported  # noqa: F401
+def _observed_turn_refs(node, include_imports):
+    count = 0
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id == "ObservedTurn":
+            count += 1
+        elif isinstance(n, ast.Attribute) and n.attr == "ObservedTurn":
+            count += 1
+        elif include_imports and isinstance(n, ast.alias) and n.name.split(".")[-1] == "ObservedTurn":
+            count += 1
+    return count
 
-        paths = sorted(glob.glob(os.path.join(ROOT, "raiya", "hooks", "*.py")))
-        paths.append(os.path.join(ROOT, "raiya", "mcp_server.py"))
-        self.assertGreater(len(paths), 1)
-        for path in paths:
+
+class TestOnlyRaiyaHookUsesObservedTurn(unittest.TestCase):
+    def test_observed_turn_referenced_only_by_raiya_hook(self):
+        hook = os.path.join(ROOT, "raiya", "hooks", "raiya_hook.py")
+        others = [p for p in sorted(glob.glob(os.path.join(ROOT, "raiya", "hooks", "*.py")))
+                  if os.path.abspath(p) != os.path.abspath(hook)]
+        others.append(os.path.join(ROOT, "raiya", "mcp_server.py"))
+        self.assertGreater(len(others), 1)
+        for path in others:
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
-            count = 0
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Name) and node.id == "ObservedTurn":
-                    count += 1
-                elif isinstance(node, ast.Attribute) and node.attr == "ObservedTurn":
-                    count += 1
-                elif isinstance(node, ast.alias) and node.name.split(".")[-1] == "ObservedTurn":
-                    count += 1
-            self.assertEqual(count, 0, path)
+            self.assertEqual(_observed_turn_refs(tree, True), 0, path)
+
+        with open(hook, encoding="utf-8") as f:
+            hook_tree = ast.parse(f.read())
+        self.assertGreater(_observed_turn_refs(hook_tree, True), 0, hook)
+        users = set()
+        for node in ast.walk(hook_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _observed_turn_refs(node, False) > 0:
+                users.add(node.name)
+        self.assertEqual(users, {"_do_observe"})
 
 
 if __name__ == "__main__":

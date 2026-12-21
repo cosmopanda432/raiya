@@ -1186,6 +1186,381 @@ class TestCompactVerb(_HookTestCase):
         self.assertEqual(out["chars"], len(out["narrative"]))
 
 
+class TestObserveVerb(_HookTestCase):
+    """`observe` (契約 v1 のまま・raiya-hook v1.2。設計書 2026-12-21-pi-observe-verb-design §7.1)。
+    bash の呼び出し 1 回 = `ObservedTurn` 1 つにして `engine.imprint` を 1 回呼ぶだけの動詞。台帳は書かない。"""
+
+    EXISTING_FIXTURE_SHA256 = {
+    "bogus__verb.expect.json": "7fb609026fc49f6cb87c24e17d8fe79d2896f343acf7d1f2491d9080b31b35a8",
+    "bogus__verb.stdin.json": "73841f9ef432a6cf941f4e73034c0614573c14063b93b87c08ce10d109779d06",
+    "compact__bad_budget.expect.json": "0b1bd0ee8e25618217b8d16a3d3f0f11837c29f7faff681542b0a76d5945930f",
+    "compact__bad_budget.stdin.json": "52925ff04eb2eff23ffdf2c8bc220c366387f917bd537304fefdcc9f6878a91d",
+    "compact__bad_ids.expect.json": "0b1bd0ee8e25618217b8d16a3d3f0f11837c29f7faff681542b0a76d5945930f",
+    "compact__bad_ids.stdin.json": "9875512aa1cc8c34ee985c1f68418bfb519d741c7a5007e94830138fdd99b1f2",
+    "compact__empty_prompt.expect.json": "8e7a913a1e14f67b67df8ddda58f01d47624fc2646ad9a68f47eeff4172e322a",
+    "compact__empty_prompt.stdin.json": "e54ae318b1b19659f7a7f15496e63a01c21f012d9571828ac15217b3066a1911",
+    "compact__empty_window.expect.json": "acba0a720345634a628b95519fd3d9cc930060d939e7e9cf3833af79c1c4e29d",
+    "compact__empty_window.stdin.json": "a6b7c267eb6cf1bdc0f910a3f4347dcd8c6fe7a9e23a05ad7cd1611a8396a501",
+    "compact__guard.expect.json": "fc0fa5e15c019918c3af0833a9855ef7f4de462b3017686601ab6811ba75e88a",
+    "compact__guard.stdin.json": "a7f42bb90bfed0469cdc83e2587ee3878160285d91ac5d8326b946e9f353e1e4",
+    "compact__missing_ids.expect.json": "d2876e57bb6d69e7c66ec9557fb632cc7f344c829892bf37b245db45675ca6f6",
+    "compact__missing_ids.stdin.json": "139efd5331105e550fc0a41068d67cd1ceed28a370126028fedfc4a8fb69838c",
+    "compact__missing_prompt.expect.json": "d2876e57bb6d69e7c66ec9557fb632cc7f344c829892bf37b245db45675ca6f6",
+    "compact__missing_prompt.stdin.json": "69e4410d820e9a4f48e80c91b4205a2132ddb8c1a4cc31042e12b90b63673dd0",
+    "compact__ok.expect.json": "8e7a913a1e14f67b67df8ddda58f01d47624fc2646ad9a68f47eeff4172e322a",
+    "compact__ok.stdin.json": "a7f42bb90bfed0469cdc83e2587ee3878160285d91ac5d8326b946e9f353e1e4",
+    "compact__private_prompt.expect.json": "8e7a913a1e14f67b67df8ddda58f01d47624fc2646ad9a68f47eeff4172e322a",
+    "compact__private_prompt.stdin.json": "18dbfc259dfc8651ba2b67432a8a51dea96a6c62f86db2d0c127269d4b989188",
+    "compact__skippable_prompt.expect.json": "8e7a913a1e14f67b67df8ddda58f01d47624fc2646ad9a68f47eeff4172e322a",
+    "compact__skippable_prompt.stdin.json": "0ea91f77151408e2f9c22693fd067fa3828b6acc7cd49793e5a5791f4134c6ce",
+    "compact__too_many_ids.expect.json": "0b1bd0ee8e25618217b8d16a3d3f0f11837c29f7faff681542b0a76d5945930f",
+    "compact__too_many_ids.stdin.json": "0a01c8ee2f806f6b89669489a9e45685a34495bda2b6fd42a898ecace940f662",
+    "compact__unknown_field.expect.json": "d2876e57bb6d69e7c66ec9557fb632cc7f344c829892bf37b245db45675ca6f6",
+    "compact__unknown_field.stdin.json": "9eab84c5b8e078b64563c2b456bce9f65243d858a46ad5a97f05178d08b5b525",
+    "compact__unknown_ids.expect.json": "acba0a720345634a628b95519fd3d9cc930060d939e7e9cf3833af79c1c4e29d",
+    "compact__unknown_ids.stdin.json": "f7227af236927bdf1898ce9811eabd430a61fe80eff32eb2aee09ef186b2ecbb",
+    "compact__version2.expect.json": "9045a9739dccd68ada249d23ca227c28b0af684635ec4966d9d118d4ae456eab",
+    "compact__version2.stdin.json": "49271edc7b7603dd345711b4ce4b471f96d905cdc7307a77f64627734a0910db",
+    "consolidate__empty.expect.json": "510abd136807a49f1fe6cc4bb235f67267979f05b2841c2f240b0ab41784fd32",
+    "consolidate__empty.stdin.json": "73841f9ef432a6cf941f4e73034c0614573c14063b93b87c08ce10d109779d06",
+    "recall__guard.expect.json": "fc0fa5e15c019918c3af0833a9855ef7f4de462b3017686601ab6811ba75e88a",
+    "recall__guard.stdin.json": "50f6d769daa06c35ebfbab22085281b32cf59246b10536935bc6404902884edd",
+    "recall__normal.expect.json": "154a8a215529b59cf53d439bde6cd7013ebb6a3167367a15a4824b3be8271240",
+    "recall__normal.stdin.json": "50f6d769daa06c35ebfbab22085281b32cf59246b10536935bc6404902884edd",
+    "recall__second_session_start.expect.json": "007f8253331175f04683130b2f52b699972d73733e92c16c7c3a186f1a4a9fcd",
+    "recall__second_session_start.stdin.json": "f8a7d0292e4cb4448ed9b704bc9f823b6882648cab7d8661372d23ac86165e7e",
+    "recall__skippable.expect.json": "03b5e6b4039bb44fc812e23a29acb072eeec80be4b17dc29c15c1b52fb37cd9e",
+    "recall__skippable.stdin.json": "867bdc277c1d02933c3c05b993628ed455725420a89b7182fa3c077f9e5eb000",
+    "recall__unknown_field.expect.json": "d2876e57bb6d69e7c66ec9557fb632cc7f344c829892bf37b245db45675ca6f6",
+    "recall__unknown_field.stdin.json": "8d541a6740bc6d169228edfa3e8b65e62923d5ac89e21b753353745b2de98c85",
+    "recall__version2.expect.json": "9045a9739dccd68ada249d23ca227c28b0af684635ec4966d9d118d4ae456eab",
+    "recall__version2.stdin.json": "91ed19d6d57612b4fbd576ff9832f7211498e49e4c5d693abd3870988964a1fc",
+    "record__demoted.expect.json": "b4b20673f8dcccf65e7d32eb64c239394599357e1c014a0d345d727a544a9150",
+    "record__demoted.stdin.json": "bc68573e37a908505ee33da4a5772acbe06dfc6c0a65018c960bc41b36b9071b",
+    "record__grounding_nonempty.expect.json": "0b1bd0ee8e25618217b8d16a3d3f0f11837c29f7faff681542b0a76d5945930f",
+    "record__grounding_nonempty.stdin.json": "8f46a2d5234bc015903613ca658342cea25e9144eba8b470f299d369246c8592",
+    "record__harness_tag.expect.json": "66471cf80aea139bce7c3059ca019f548ee7cc95ab294731b446b377696a37bc",
+    "record__harness_tag.stdin.json": "1a856efcc204b4b3b653779cd38253f7c644ec5b019ab83eb6a05c5a2bd13bde",
+    "record__normal.expect.json": "b4b20673f8dcccf65e7d32eb64c239394599357e1c014a0d345d727a544a9150",
+    "record__normal.stdin.json": "d9726469f309337c6f96351ca24d39b4f6cadce08692fe604519ad8fa4862d81",
+    "record__paste.expect.json": "b4b20673f8dcccf65e7d32eb64c239394599357e1c014a0d345d727a544a9150",
+    "record__paste.stdin.json": "1422955f61e9622bb866087525a6f8ec1c26bacfd9e2a0187dcb249f3249b66c",
+    "record__private_only.expect.json": "183c3d0741a2b4610fc6247330aad33971c68171335abee05a7ee278eb7bf059",
+    "record__private_only.stdin.json": "3d88b55ae05570e478049327cc5689bc6c3fa4a92b7bcc182d1872ee308b1419",
+    "record__tool_refs_bad.expect.json": "0b1bd0ee8e25618217b8d16a3d3f0f11837c29f7faff681542b0a76d5945930f",
+    "record__tool_refs_bad.stdin.json": "4f8ba8491daefa043b3fe4e3176ea05b1c829a2452302a986d474ec5ba52961e",
+    "record__tool_refs.expect.json": "b4b20673f8dcccf65e7d32eb64c239394599357e1c014a0d345d727a544a9150",
+    "record__tool_refs.stdin.json": "e11d726b8b20a2dfa4caa75b22bba51a8f10538684fbac93ecb142642722591d",
+    "session_end__empty.expect.json": "510abd136807a49f1fe6cc4bb235f67267979f05b2841c2f240b0ab41784fd32",
+    "session_end__empty.stdin.json": "73841f9ef432a6cf941f4e73034c0614573c14063b93b87c08ce10d109779d06",
+    }
+
+    def _observe(self, observations=None, proposals=None, **fields):
+        payload = json.loads(_read_bytes("observe__ok", "stdin"))
+        if observations is not None:
+            payload["observations"] = observations
+        if proposals is not None:
+            payload["proposals"] = proposals
+        payload.update(fields)
+        return self._run("observe", payload)
+
+    def _obs(self, command="pytest tests/test_parse.py", output="1 failed: test_parse - KeyError: 'x'",
+             is_error=True):
+        return {"tool": "bash", "command": command, "output": output, "is_error": is_error}
+
+    def _prop(self, spans=("pytest tests/test_parse.py", "KeyError: 'x'"), content="pytest tests/test_parse.py → KeyError: 'x'",
+              conditions=("test_parse", "pytest")):
+        return {"kind": "試行", "content": content, "conditions": list(conditions),
+                "evidence": [{"span": s} for s in spans]}
+
+    def _engine(self):
+        from raiya.engine import MemoryEngine
+        return MemoryEngine(state_dir=self.state, new_life=False)
+
+    def _seeds(self):
+        return self._engine().alaya.list_seeds()
+
+    def _imprint_log(self):
+        return self._engine().alaya.list_imprint_log()
+
+    def test_ok_plants_one_trial_and_writes_no_ledger_row(self):
+        result = self._observe()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        out = self._out(result)
+        seeds = self._seeds()
+        self.assertEqual(len(seeds), 1, msg=seeds)
+        seed = seeds[0]
+        self.assertEqual(out["outcome"], "ok")
+        self.assertEqual(out["project"], "/work")
+        self.assertEqual(out["planted"], 1)
+        self.assertEqual(out["results"], [{"decision": "依他起", "kind": "試行", "seed_id": seed["id"], "is_new": True}])
+        self.assertEqual((seed["kind"], seed["sansho"], seed["strength"]), ("試行", "依他起", 1))
+        self.assertIs(seed["evidences"][1]["observed"], True)
+        self.assertEqual(seed["evidences"][1]["turn"]["observation_ref"], "tool=bash is_error=true")
+        self.assertEqual(self._ledger_bodies(), [])
+        self.assertNotIn("sansho", out)
+        self.assertEqual(seed["evidences"][0]["turn"]["assistant_text"], "pytest tests/test_parse.py")
+
+    def test_debug_output_chars_is_the_length_of_the_bounded_output(self):
+        with open(os.path.join(self.state, "debug"), "w", encoding="utf-8") as f:
+            f.write("1")
+        output = "1 failed: test_parse - KeyError: 'x'"
+        self._out(self._observe(observations=[self._obs(output=output), self._obs(output="abc")]))
+        with open(os.path.join(self.state, "debug.log"), encoding="utf-8") as f:
+            events = [json.loads(l) for l in f.read().splitlines()]
+        (observe,) = [e for e in events if e.get("event") == "observe"]
+        self.assertEqual(observe["output_chars"], len(output) + 3)
+
+    def test_is_error_false_is_written_into_the_observation_ref(self):
+        self._out(self._observe(observations=[self._obs(is_error=False)]))
+        self.assertEqual(self._seeds()[0]["evidences"][1]["turn"]["observation_ref"], "tool=bash is_error=false")
+
+    def test_private_is_stripped_before_truncation(self):
+        output = "<private>SECRET" + "a" * 9000 + "</private>\nKeyError: 'x'"
+        out = self._out(self._observe(observations=[self._obs(output=output)]))
+        self.assertEqual(out["planted"], 1, msg=out)
+        seed = self._seeds()[0]
+        texts = [seed["evidences"][1]["turn"]["observation_text"], json.dumps(self._imprint_log()[-1], ensure_ascii=False)]
+        for text in texts:
+            self.assertNotIn("SECRET", text)
+            self.assertNotIn("<private>", text)
+        self.assertIn("KeyError: 'x'", seed["evidences"][1]["turn"]["observation_text"])
+
+    def test_private_block_whose_close_tag_would_be_elided_is_still_stripped(self):
+        # 切ってから除くと、閉じの印が省かれた中ほどに落ちて塊が閉じなくなり (閉じの無い塊は残る)、秘密が頭に残る。除いてから切る。
+        output = "<private>SECRET" + "a" * 9000 + "</private>" + "b" * 9000 + "\nKeyError: 'x'"
+        out = self._out(self._observe(observations=[self._obs(output=output)]))
+        self.assertEqual(out["planted"], 1, msg=out)
+        text = self._seeds()[0]["evidences"][1]["turn"]["observation_text"]
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("<private>", text)
+        self.assertNotIn("SECRET", json.dumps(self._imprint_log()[-1], ensure_ascii=False))
+
+    def test_private_in_the_command_is_stripped_too(self):
+        out = self._out(self._observe(observations=[self._obs(command="<private>TOPSECRET</private>pytest tests/test_parse.py")]))
+        self.assertEqual(out["planted"], 1, msg=out)
+        self.assertNotIn("TOPSECRET", json.dumps(self._imprint_log()[-1], ensure_ascii=False))
+
+    def test_long_output_keeps_head_and_tail_and_cuts_the_middle(self):
+        output = "H" * 5000 + "MIDDLE" + "T" * 5000 + "\nKeyError: 'x'"
+        proposals = [self._prop(), self._prop(spans=("pytest tests/test_parse.py", "MIDDLE"), content="pytest → MIDDLE")]
+        out = self._out(self._observe(observations=[self._obs(output=output)], proposals=proposals))
+        self.assertEqual([r["decision"] for r in out["results"]], ["依他起", "遍計所執"])
+        self.assertEqual(out["planted"], 1)
+        text = self._seeds()[0]["evidences"][1]["turn"]["observation_text"]
+        self.assertLessEqual(len(text), 8000)
+        self.assertIn("\ufffc", text)
+        self.assertRegex(self._hooks_log_lines()[-1], r" observe observations=1 truncated=1 ")
+
+    def test_bound_observation_never_exceeds_the_type_limit(self):
+        from raiya.hooks import raiya_hook
+        for n in (8000, 8001, 1_000_000, 6_000_000):
+            with self.subTest(n=n):
+                text, truncated = raiya_hook._bound_observation("x" * n)
+                self.assertLessEqual(len(text), 8000)
+                self.assertEqual(truncated, n != 8000)
+        self.assertEqual(raiya_hook._bound_observation("short"), ("short", False))
+
+    def test_refusals(self):
+        def drop(key):
+            return lambda p: p.pop(key)
+
+        def obs0(**kw):
+            return lambda p: p["observations"][0].update(kw)
+
+        def prop0(**kw):
+            return lambda p: p["proposals"][0].update(kw)
+
+        cases = (
+            ("no observations", drop("observations"), "field", "observations"),
+            ("empty observations", lambda p: p.update(observations=[]), "type", "observations"),
+            ("17 observations", lambda p: p.update(observations=[self._obs()] * 17), "type", "observations"),
+            ("is_error str", obs0(is_error="yes"), "type", "observations"),
+            ("empty command", obs0(command=""), "type", "observations"),
+            ("command too long", obs0(command="c" * 8001), "type", "observations"),
+            ("output too long", obs0(output="o" * 1_000_001), "type", "observations"),
+            ("extra key", obs0(exit_code=1), "type", "observations"),
+            ("tool read", obs0(tool="read"), "type", "observations"),
+            ("observations null", lambda p: p.update(observations=None), "type", "observations"),
+            ("no proposals", drop("proposals"), "field", "proposals"),
+            ("empty proposals", lambda p: p.update(proposals=[]), "type", "proposals"),
+            ("9 proposals", lambda p: p.update(proposals=[self._prop()] * 9), "type", "proposals"),
+            ("kind 回避策", prop0(kind="回避策"), "type", "proposals"),
+            ("action key", prop0(action="new"), "type", "proposals"),
+            ("polarity key", prop0(polarity="+"), "type", "proposals"),
+            ("sansho key", prop0(sansho="x"), "type", "proposals"),
+            ("evidence source", prop0(evidence=[{"span": "x", "source": "user"}]), "type", "proposals"),
+            ("empty conditions", prop0(conditions=[]), "type", "proposals"),
+            ("empty content", prop0(content=""), "type", "proposals"),
+            ("empty span", prop0(evidence=[{"span": ""}]), "type", "proposals"),
+            ("9 conditions", prop0(conditions=["c%d" % i for i in range(9)]), "type", "proposals"),
+            ("condition 257 chars", prop0(conditions=["c" * 257]), "type", "proposals"),
+            ("9 evidence", prop0(evidence=[{"span": "s%d" % i} for i in range(9)]), "type", "proposals"),
+            ("content 2001 chars", prop0(content="c" * 2001), "type", "proposals"),
+            ("span 2001 chars", prop0(evidence=[{"span": "s" * 2001}]), "type", "proposals"),
+            ("is_error missing", lambda p: p["observations"][0].pop("is_error"), "type", "observations"),
+            ("tool missing", lambda p: p["observations"][0].pop("tool"), "type", "observations"),
+            ("command missing", lambda p: p["observations"][0].pop("command"), "type", "observations"),
+            ("output missing", lambda p: p["observations"][0].pop("output"), "type", "observations"),
+            ("proposal kind missing", lambda p: p["proposals"][0].pop("kind"), "type", "proposals"),
+            ("proposal content missing", lambda p: p["proposals"][0].pop("content"), "type", "proposals"),
+            ("proposal conditions missing", lambda p: p["proposals"][0].pop("conditions"), "type", "proposals"),
+            ("proposal evidence missing", lambda p: p["proposals"][0].pop("evidence"), "type", "proposals"),
+            ("proposals null", lambda p: p.update(proposals=None), "type", "proposals"),
+            ("session_id int", lambda p: p.update(session_id=3), "type", "session_id"),
+            ("cwd int", lambda p: p.update(cwd=3), "type", "cwd"),
+        )
+        for label, mutate, code, field in cases:
+            with self.subTest(label):
+                shutil.rmtree(self.state)
+                os.makedirs(self.state)
+                payload = json.loads(_read_bytes("observe__ok", "stdin"))
+                mutate(payload)
+                result = self._run("observe", payload)
+                self.assertEqual(result.returncode, 2, msg=result.stderr)
+                self.assertEqual(self._out(result),
+                                 {"contract_version": 1, "outcome": "refused:" + code, "field": field})
+                self.assertFalse(os.path.exists(self._db_path()))
+
+    def test_type_checks_run_in_the_order_session_id_cwd_observations_proposals(self):
+        payload = json.loads(_read_bytes("observe__ok", "stdin"))
+        payload.update(session_id=1, cwd=1, observations=[], proposals=[])
+        steps = (("session_id", {}), ("cwd", {"session_id": "s"}), ("observations", {"session_id": "s", "cwd": None}),
+                 ("proposals", {"session_id": "s", "cwd": None, "observations": [self._obs()]}))
+        for field, fixes in steps:
+            with self.subTest(field):
+                p = dict(payload)
+                p.update(fixes)
+                self.assertEqual(self._out(self._run("observe", p))["field"], field)
+
+    def test_no_project_plants_nothing_and_logs_one_line(self):
+        result = self._observe(cwd=None)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self._out(result), {"contract_version": 1, "outcome": "skip:no_project"})
+        self.assertTrue(self._hooks_log_lines()[-1].endswith(" session=sess observe skip:no_project"),
+                        msg=self._hooks_log_lines())
+        self.assertEqual(self._seeds(), [])
+        self.assertEqual(self._imprint_log(), [])
+
+    def test_hooks_log_carries_counts_only(self):
+        out = self._out(self._observe(observations=[self._obs(output="BODYTEXT KeyError: 'x'")],
+                                      proposals=[self._prop(content="BODYTEXT pytest tests/test_parse.py → KeyError: 'x'")]))
+        self.assertEqual(out["planted"], 1)
+        for line in self._hooks_log_lines():
+            self.assertNotIn("BODYTEXT", line)
+            self.assertNotIn("KeyError", line)
+        self.assertTrue(self._hooks_log_lines()[-1].endswith(
+            "session=sess observe observations=1 truncated=0 proposals=1 planted=1 遍計所執=0 reject=0"),
+            msg=self._hooks_log_lines())
+
+    def test_hooks_log_counts_quarantine(self):
+        self._out(self._observe(proposals=[self._prop(spans=("pytest tests/test_parse.py", "KeyErrar: 'x'"))]))
+        self.assertTrue(self._hooks_log_lines()[-1].endswith(
+            "observations=1 truncated=0 proposals=1 planted=0 遍計所執=1 reject=0"), msg=self._hooks_log_lines())
+
+    def test_hooks_log_counts_reject(self):
+        out = self._out(self._observe(proposals=[self._prop(conditions=("zzzqqq",))]))
+        self.assertEqual(out["results"][0]["decision"], "reject")
+        self.assertTrue(self._hooks_log_lines()[-1].endswith(
+            "observations=1 truncated=0 proposals=1 planted=0 遍計所執=0 reject=1"), msg=self._hooks_log_lines())
+
+    def test_limits_are_inclusive(self):
+        # 契約 §7.1 の上限ちょうど: 観測 16・提案 8・command 8000・output 1,000,000・縁 8 x 256・根拠 8・content / span 2000。
+        # 縁と行いの根拠は command に、2000 字の span は output の頭に置く (output は 8000 字に収められ、頭が残る)。
+        span = "S" * 2000
+        edges = ["e%03d" % i + "E" * 252 for i in range(8)]
+        self.assertEqual([len(e) for e in edges], [256] * 8)
+        command = " ".join(edges)
+        command += "p" * (8000 - len(command))
+        output = span + " " + "O" * (1_000_000 - 2001)
+        self.assertEqual((len(command), len(output)), (8000, 1_000_000))
+        prop = self._prop(content="K" * 2000, conditions=edges, spans=[span] + edges[:7])
+        self.assertEqual((len(prop["evidence"]), len(prop["content"]), len(prop["conditions"])), (8, 2000, 8))
+        out = self._out(self._observe(observations=[self._obs(command=command, output=output)] + [self._obs()] * 15,
+                                      proposals=[prop] + [self._prop()] * 7))
+        self.assertEqual(out["outcome"], "ok", msg=out)
+        self.assertEqual(len(out["results"]), 8)
+        self.assertEqual(out["results"][0]["decision"], "依他起", msg=out)
+
+    def test_lone_surrogate_in_content_conditions_and_span_is_cleaned(self):
+        # output は別に守られている (test_lone_surrogate_in_output_is_cleaned)。ここは content / conditions / span の _clean。
+        mark = "LONESURROGATE"
+        payload = json.loads(_read_bytes("observe__ok", "stdin"))
+        payload["observations"][0]["output"] = "1 failed: test_parse - KeyError: 'x'"
+        payload["proposals"] = [self._prop(spans=("pytest tests/test_parse.py", "KeyError: 'x'"),
+                                           content="pytest " + mark + " KeyError: 'x'",
+                                           conditions=("test_parse", "pytest" + mark))]
+        payload["proposals"][0]["evidence"][1]["span"] = "KeyError: 'x'" + mark
+        payload["observations"][0]["output"] += mark
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace(mark, "\\ud83d")
+        self.assertEqual(raw.count("\\ud83d"), 4)
+        result = self._run("observe", raw)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self._out(result)["outcome"], "ok")
+        (seed,) = self._seeds()
+        self.assertIn("\\ud83d", seed["content"])
+
+    def test_debug_level_two_has_no_body(self):
+        with open(os.path.join(self.state, "debug"), "w", encoding="utf-8") as f:
+            f.write("2")
+        self._out(self._observe(observations=[self._obs(output="BODYTEXT KeyError: 'x'")],
+                                proposals=[self._prop(content="BODYTEXT pytest tests/test_parse.py → KeyError: 'x'")]))
+        with open(os.path.join(self.state, "debug.log"), encoding="utf-8") as f:
+            body = f.read()
+        events = [json.loads(l) for l in body.splitlines()]
+        observe = [e for e in events if e.get("event") == "observe"]
+        self.assertEqual(len(observe), 1, msg=body)
+        self.assertEqual((observe[0]["observations_n"], observe[0]["proposals_n"], observe[0]["planted"]), (1, 1, 1))
+        self.assertEqual((observe[0]["project"], observe[0]["cwd_project"]), ("/work", "/work"))
+        self.assertNotIn("BODYTEXT", body)
+        self.assertNotIn("pytest tests/test_parse.py", body)
+        for key in ("user_text", "grounding_text", "assistant_text", "prompt", "prompt_raw", "context", "narrative"):
+            self.assertNotIn(key, observe[0])
+
+    def test_lone_surrogate_in_output_is_cleaned(self):
+        payload = json.loads(_read_bytes("observe__ok", "stdin"))
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace(
+            "1 failed: test_parse - KeyError: 'x'", "1 failed \\ud83d KeyError: 'x'")
+        result = self._run("observe", raw)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self._out(result)["outcome"], "ok")
+        self.assertIn("\\ud83d", self._seeds()[0]["evidences"][1]["turn"]["observation_text"])
+
+    def test_misquoted_span_is_quarantined_not_planted(self):
+        out = self._out(self._observe(proposals=[self._prop(spans=("pytest tests/test_parse.py", "KeyErrar: 'x'"))]))
+        self.assertEqual([r["decision"] for r in out["results"]], ["遍計所執"])
+        self.assertEqual(out["planted"], 0)
+        self.assertEqual(self._seeds(), [])
+        self.assertEqual(len(self._engine().alaya.list_quarantine()), 1)
+
+    def test_act_echoed_in_output_falls_to_disposition(self):
+        # 設計書 §11.2-6・§15.1: 出力がコマンドの字を繰り返す (set -x・make のエコー) と、行いの span が観測の側にも当たり、
+        # 対が立たず 性向 に下がる。門の規則 (TRIAL_NEEDS_PAIR) は変えない。
+        from raiya import alaya
+        out = self._out(self._observe(observations=[
+            self._obs(output="+ pytest tests/test_parse.py\n1 failed: test_parse - KeyError: 'x'")]))
+        (seed,) = self._seeds()
+        self.assertEqual(seed["kind"], "性向")
+        self.assertEqual([(r["decision"], r["kind"], r["is_new"]) for r in out["results"]], [("依他起", "性向", True)])
+        self.assertIn(alaya.TRIAL_NEEDS_PAIR, self._imprint_log()[-1]["reason"])
+
+    def test_act_echoed_in_an_earlier_calls_output_falls_to_disposition(self):
+        # 前の呼び出しの出力に同じコマンドの字が在る場合も、span は先の往復で見つかって観測の側に数えられる (§15.1)。
+        out = self._out(self._observe(observations=[
+            self._obs(command="cat run.sh", output="pytest tests/test_parse.py", is_error=False), self._obs()]))
+        (seed,) = self._seeds()
+        self.assertEqual(seed["kind"], "性向")
+        self.assertEqual(out["results"][0]["kind"], "性向")
+
+    def test_existing_fixtures_are_unchanged(self):
+        import hashlib
+        present = {f for f in os.listdir(FIXTURE_DIR) if not f.startswith("observe__")}
+        self.assertEqual(present, set(self.EXISTING_FIXTURE_SHA256))
+        for name, digest in self.EXISTING_FIXTURE_SHA256.items():
+            with open(os.path.join(FIXTURE_DIR, name), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest, msg=name)
+
+
 class TestNoBackendImport(unittest.TestCase):
     def test_raiya_hook_source_does_not_import_backend_anywhere(self):
         with open(HOOK_PATH, encoding="utf-8") as f:
@@ -1217,7 +1592,8 @@ class TestNoBackendImport(unittest.TestCase):
         )
         # compact は同じ state_dir に 3 往復を記録した後の ok case (窓が空だと rows_by_ids / 発芽の前に返るため)
         for verb, name in (("recall", "recall__normal"), ("record", "record__normal"), ("record", "record__paste"),
-                           ("record", "record__tool_refs"), ("compact", "compact__ok")):
+                           ("record", "record__tool_refs"), ("compact", "compact__ok"),
+                           ("observe", "observe__ok")):
             with self.subTest(verb=verb, name=name):
                 path = os.path.join(FIXTURE_DIR, name + ".stdin.json")
                 result = subprocess.run([sys.executable, "-c", code % path, verb], capture_output=True, text=True,

@@ -134,10 +134,15 @@ user の発話は無い。観測の本文は呼び手が組むもので、raiya 
   (圓成實 の種子で記録のみになるのは、target が同じ project・同じ kind で、superseded でも取り下げ中でもないときだけ。
   圓成實 の種子でそれ以外は `reinforce 不可: クラスが一致しない(越境)ため new として扱う` で、新しい種子が植わる)。観測の窓の提案は 依他起 なので、
   user が言った種子 (圓成實) を観測で書き換えたり強めたりはできない。
-- **今の入口**: 観測の窓を作れるのは、`MemoryEngine.imprint` を直に呼ぶライブラリの呼び手だけ。Claude Code の hooks・
-  `raiya-hook` (動詞は `recall` / `record` / `consolidate` / `session_end` / `compact` の 5 つ)・MCP の
+- **今の入口**: 観測の窓を作れるのは、`MemoryEngine.imprint` を直に呼ぶライブラリの呼び手と、`raiya-hook observe`
+  (bash の呼び出し 1 回 = 観測の往復 1 つにして `imprint` を 1 回呼ぶ。[API](api.md)) の 2 つ。Claude Code の hooks・
+  `raiya-hook` のほかの動詞 (`recall` / `record` / `consolidate` / `session_end` / `compact`)・MCP の
   `memory_imprint`・`raiya-cli` は観測の窓を作らない。観測の往復は台帳に入らない (往復の写しは種子の
-  `evidences` と `imprint_log` に残る。[state](state.md))。
+  `evidences` と `imprint_log` に残る。[state](state.md))。`raiya-hook observe` の提案は 試行 だけを受ける。
+  また新しい種子の提案だけを受け、`action` (`reinforce`・`supersede`) と `target_id` は受けない
+  (上の「試行 の見え方」の名指しの手は、`MemoryEngine.imprint` を直に呼ぶ呼び手のもの)。
+  出力がコマンドの字を繰り返す形 (`set -x`・make のエコー) では、行いの字が観測の側にも当たって対が立たず、
+  試行 でなく 性向 に下がる。
 
 ### 2. CLI として
 

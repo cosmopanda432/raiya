@@ -16,7 +16,7 @@ stdin キー = recall `session_id` `prompt` `cwd` `agent_id` / stop `stop_hook_a
 `RAIYA_HOOK_ACTIVE` / `RAIYA_HOOKS` のガード)。提案 (入力) のキー `content` `conditions` `kind` `polarity` `evidence`
 `action` `target_id` と「提案の `sansho` は誰も読まない」も凍結 (提案で受ける kind は閉じた列挙で、列挙の外は却下する。種子・索引・audit に出る kind は、表 `KINDS` の宣言でだけ増える (同じ state を読む版がすべて未知の kind を触らない版であることが条件)。2026-12 に 試行 を足した。利用者自身の「原因 → 回避」の言が 回避策 になる自述の入口 (#134 W1) は形の検査の拡張で、凍結の対象は動かさない)。`[project.scripts]` の 5 コマンド名と inspect /
 correct の exit code 0/1/2 も凍結。
-**`raiya-hook`** (汎用 hook の入口、#62。仕様の正本は pi 拡張設計書 §2): `raiya-hook <recall|record|consolidate|session_end|compact>` (`compact` は契約 v1.1 で追加・#63 スライス 4・読むだけ・仕様は pi 拡張設計書 §2.5.1 / §2.10)、
+**`raiya-hook`** (汎用 hook の入口、#62。仕様の正本は pi 拡張設計書 §2): `raiya-hook <recall|record|consolidate|session_end|compact|observe>` (`compact` は契約 v1.1 で追加・#63 スライス 4・読むだけ・仕様は pi 拡張設計書 §2.5.1 / §2.10。`observe` は raiya-hook v1.2 で追加・契約は v1 のまま・動詞の追加で既存の 5 動詞の入出力は変わらない)、
 stdin に JSON object 1 つ (閉じた形・`contract_version: 1` 必須・未知の欄は拒否)、stdout に JSON object 1 つ
 (`contract_version` と `outcome` = `ok` / `skip:<code>` / `fail:<例外クラス名>` を全動詞で持ち、`ok` のときだけ動詞ごとの欄)。
 exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`outcome: refused:<version|field|type|verb|stdin>` と `field`、
@@ -25,10 +25,15 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 `state_dir` (失われていれば `skip:state_dir_lost`) → 旧 JSON 版の state (`skip:legacy_state`) → verb → stdin →
 版 → 未知の欄 → 型 で、前の段で止まったときは何も書かない (不明な verb でも旧 state なら exit 2 ではなく skip)。
 例外は `<state_dir>/debug` フラグがあるときの `debug.log` で、再帰ガードで止まった経路も拒否の経路もそこには書く (再帰ガードの経路は設定ファイルを読む前なので、`RAIYA_STATE_DIR` か `./state` の `debug` だけを見る)。
-`compact` の必須欄 (`window_ledger_ids` / `prompt`) の欠けは、型の段の中で `refused:field` になる (`recall` / `record` の必須欄の欠けは `refused:type`)。
-`session_id` / `cwd` は null を受けるが、`tool_refs` / `grounding_text` の null は型違反 (exit 2)。`compact` の `window_ledger_ids` / `prompt` / `budget_chars` も null は型違反 (exit 2)。契約 fixture: `tests/fixtures/raiya_hook_contract_v1/`。
+`compact` の必須欄 (`window_ledger_ids` / `prompt`) と `observe` の必須欄 (`observations` / `proposals`) の欠けは、型の段の中で `refused:field` になる (`recall` / `record` の必須欄の欠けは `refused:type`)。
+`session_id` / `cwd` は null を受けるが、`tool_refs` / `grounding_text` の null は型違反 (exit 2)。`compact` の `window_ledger_ids` / `prompt` / `budget_chars` も、`observe` の `observations` / `proposals` も null は型違反 (exit 2)。契約 fixture: `tests/fixtures/raiya_hook_contract_v1/`。
 `compact` は `window_ledger_ids` (int[]・必須・1000 件まで) と `prompt` (必須・skippable でも skip にしない) と任意の `budget_chars` (int ≥ 0。null・bool・負は `refused:type`) を取り、
 `keep` / `elided` / `unknown_ids` / `narrative` / `cut` / `chars` / `budget_chars` / `window_sessions` / `project` / `warnings` を返す (何も書かない)。
+`observe` は観測の窓 (`ObservedTurn`) を作る口で、`observations` (1〜16 件。各要素は `tool` = `bash` だけ・`command` 1〜8000 字・`output` 1,000,000 字まで (空は可)・`is_error` bool で、鍵はこの 4 つだけ) と
+`proposals` (1〜8 件。各要素は `kind` = `試行` だけ・`content` (1〜2000 字)・`conditions` (1〜8 件・各 1〜256 字)・`evidence` (1〜8 件・各 `{"span"}` で `span` は 1〜2000 字) で、鍵はこの 4 つだけ。`action` / `target_id` / `source` / `polarity` / `sansho` は受けない = 新しい種子を植える提案だけ) を取る。
+観測 1 件が `ObservedTurn` 1 つ (行い = `command`、観測の本文 = `output`) になり、`<private>` を除いてから 8000 字に収めて (超えたら頭と末尾を残す) `engine.imprint` を 1 回呼ぶ。
+台帳は書かず、種子と `imprint_log` だけが増える。`project` は `record` と同じ決め方 (セッションの始まりの project) で、無ければ `skip:no_project` で何も植えない。
+ok のとき `project` / `results` (提案ごとの `decision` / `kind` / `seed_id` / `is_new`) / `planted` を返す。
 **内部** (凍結しない): `withdraw_seed` / `replace_seed` / `restore_seed`、`inspect_seeds` / `injection_log` /
 `seed_provenance` (assistant の span の `body_field` は `assistant_text` か、span がその欄に無く行の `prior_assistant_text` に在るとき
 `prior_assistant_text`。観測の窓で観測の本文に接地した span (台帳に無い往復の写し) では `turn.observation_text`。値を足すのは非破壊) / `explain_recall`、`begin_new_life`、engine の属性、注入文
@@ -44,8 +49,8 @@ str で `strip()` が空でないときだけ行にキーを書き、`<private>`
 (2026-12-21。使い方は[「観測の窓」](usage.md))。`Turn` との混在は `TypeError`、`user_text` が空でないときは `ValueError`。
 足したキーは 3 つで、種子の `evidences` の項の任意キー `observed` (観測の本文に接地した span だけ `true`)、
 台帳に無い往復の写し (`evidences` の項の `turn` と `imprint_log` の `turn`) の任意キー `observation_text` と
-`observation_ref` (観測の往復だけ)。追加だけで、`Turn` だけの入力の結果と既存の行は変わらない。`raiya-hook` と MCP は
-観測の窓を受けない (受ける欄は足していない)。
+`observation_ref` (観測の往復だけ)。追加だけで、`Turn` だけの入力の結果と既存の行は変わらない。MCP は観測の窓を
+受けない。`raiya-hook` は動詞 `observe` だけが受ける (上の `observe` の段落)。
 種子は上の「種子スキーマ」の欄 + `withdrawn`。台帳のカーソル `next_id` / `consolidated_upto` (`meta` 表の `ledger.next_id` / `ledger.consolidated_upto`)。
 
 **互換規則** (コンテキスト設計書 S2 の継承):

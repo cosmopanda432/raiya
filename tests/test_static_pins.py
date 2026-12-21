@@ -901,6 +901,7 @@ class TestImprintLogAndManasWritersAreFixed(unittest.TestCase):
             ("engine.py", "MemoryEngine.consolidate._write", "self.alaya"): 1,
             ("engine.py", "MemoryEngine.imprint._op", "self.alaya"): 1,
             ("engine.py", "MemoryEngine.replace_seed._op", "self.alaya"): 1,
+            ("hooks/raiya_hook.py", "_do_observe", "engine"): 1,
             ("mcp_server.py", "_handle_tool_call", "engine"): 1,
         })
         self.assertEqual(_writes_census(_is_key("quarantine")), {
@@ -1542,7 +1543,7 @@ class TestRaiyaHookExitsOnlyAtTheEndOfMain(unittest.TestCase):
 
 # --- 6d: hooks.log に書く文面は有界な事実だけ -------------------------------------------------------
 class TestHooksLogMessagesAreFixed(unittest.TestCase):
-    # `_log(state_dir, message)` は任意の文字列を受ける。何を渡すかは呼ぶ所の書き方に任されているので、hooks の中の 25 か所の
+    # `_log(state_dir, message)` は任意の文字列を受ける。何を渡すかは呼ぶ所の書き方に任されているので、hooks の中の 27 か所の
     # 呼び出しの (ファイル, 囲む関数, 文面の型, 差し込む式) を等号で固定する。差し込む式は、会話の本文を持たない値だけ:
     # 例外の要約 (`_exc_summary` = クラス名と長さ)・類別・件数・session id (`_safe_session_id` / `_log_session` を通したもの)・
     # 定数・停止の理由の定型句。この表に無い呼び出し・差し込みが足されたら、本文を書かないか人が読んでから表に足す。
@@ -1566,6 +1567,8 @@ class TestHooksLogMessagesAreFixed(unittest.TestCase):
         ("hooks/core.py", "_run_consolidation", "'session={} parse_notes: {}'", ("log_sid", "'; '.join(parse_notes)")): 1,
         ("hooks/core.py", "_run_consolidation", "line", ()): 1,
         ("hooks/raiya_hook.py", "_do_compact", "'session={} compact window={} keep={} elided={} unknown={} chars={}'", ("session_id", "counts['window_n']", "counts['keep']", "counts['elided']", "counts['unknown']", "counts['chars']")): 1,
+        ("hooks/raiya_hook.py", "_do_observe", "'session={} observe observations={} truncated={} proposals={} planted={} 遍計所執={} reject={}'", ("session_id", "counts['observations']", "counts['truncated']", "counts['proposals']", "counts['planted']", "counts['遍計所執']", "counts['reject']")): 1,
+        ("hooks/raiya_hook.py", "_do_observe", "'session={} observe skip:no_project'", ("session_id",)): 1,
         ("hooks/raiya_hook.py", "_do_record", "'session={} ledger_id={} pending={}'", ("session_id", "recorded['ledger_id']", "recorded['pending']")): 1,
         ("hooks/raiya_hook.py", "_do_record", "'session={} {}'", ("session_id", "prep.skip")): 1,
         ("hooks/raiya_hook.py", "_do_record", "'session={} 本文を{}字で切り詰めました'", ("session_id", "TRUNCATE_LIMIT")): 1,
@@ -1588,6 +1591,7 @@ class TestHooksLogMessagesAreFixed(unittest.TestCase):
         ),
         ("hooks/core.py", "_run_consolidation", "log_sid"): (("Assign", "_safe_session_id(session_id)"),),
         ("hooks/raiya_hook.py", "_do_compact", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
+        ("hooks/raiya_hook.py", "_do_observe", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
         ("hooks/raiya_hook.py", "_do_record", "TRUNCATE_LIMIT"): (),
         ("hooks/raiya_hook.py", "_do_record", "session_id"): (("Assign", "_log_session(args['session_id'])"),),
         ("hooks/raiya_hook.py", "_log_refusal", "field"): (("Assign", "refusal.field"), ("Assign", "field[:_LOG_NAME_MAX]")),
@@ -1638,7 +1642,7 @@ class TestHooksLogMessagesAreFixed(unittest.TestCase):
     def test_log_calls_are_exactly_these_messages(self):
         calls, _ = self._log_calls()
         self.assertEqual(dict(calls), self.EXPECTED_CALLS)
-        self.assertEqual(sum(calls.values()), 25)
+        self.assertEqual(sum(calls.values()), 27)
 
     def test_log_is_never_aliased_or_passed_as_a_value(self):
         # `_log` の名前は、定義・import・呼び出しの関数位置にだけ出る (`f = _log` や `map(_log, ...)` で上の表を迂回できない)。

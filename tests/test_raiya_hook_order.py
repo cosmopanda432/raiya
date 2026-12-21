@@ -21,7 +21,7 @@ from raiya.hooks import raiya_hook
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 API_MD = os.path.join(REPO_ROOT, "manual", "api.md")
 
-VERBS = ("recall", "record", "consolidate", "session_end", "compact")
+VERBS = ("recall", "record", "consolidate", "session_end", "compact", "observe")
 BITS = ("G", "C", "L", "V", "S", "R", "F", "T", "D", "K")
 BROKEN_CONFIG = "state_dir: [unclosed\n  : :\n"
 NEUTRAL_PAYLOAD = {"contract_version": 1, "session_id": "s1"}
@@ -33,6 +33,12 @@ BASE_PAYLOAD = {
     "session_end": {"contract_version": 1, "session_id": "s1"},
     "compact": {"contract_version": 1, "session_id": "s1", "cwd": None, "window_ledger_ids": [],
                 "prompt": "hello there"},
+    "observe": {"contract_version": 1, "session_id": "s1", "cwd": "/work",
+                "observations": [{"tool": "bash", "command": "pytest tests/test_parse.py",
+                                  "output": "1 failed: test_parse - KeyError: 'x'", "is_error": True}],
+                "proposals": [{"kind": "試行", "content": "pytest tests/test_parse.py → KeyError: 'x'",
+                               "conditions": ["test_parse", "pytest"],
+                               "evidence": [{"span": "pytest tests/test_parse.py"}, {"span": "KeyError: 'x'"}]}]},
 }
 
 Stage = collections.namedtuple("Stage", "key label exit outcome field")
@@ -264,15 +270,15 @@ class TestRaiyaHookCheckOrder(unittest.TestCase):
 
     def test_vector_counts(self):
         vs = vectors()
-        self.assertEqual(len(vs), 5120)
+        self.assertEqual(len(vs), 6144)
         reasons = collections.Counter(excluded_reason(bits) for _, bits in vs)
-        self.assertEqual(reasons["L_without_D"], 1280)
-        self.assertEqual(reasons["C_without_K"], 960)
+        self.assertEqual(reasons["L_without_D"], 1536)
+        self.assertEqual(reasons["C_without_K"], 1152)
         valid = [(v, b) for v, b in vs if excluded_reason(b) is None]
-        self.assertEqual(len(vs) - reasons["L_without_D"] - reasons["C_without_K"], 2880)
-        self.assertEqual(len(valid), 2880)
-        self.assertEqual(len({effective(v, b) for v, b in valid}), 864)
-        self.assertEqual(len(self.rows), 864)
+        self.assertEqual(len(vs) - reasons["L_without_D"] - reasons["C_without_K"], 3456)
+        self.assertEqual(len(valid), 3456)
+        self.assertEqual(len({effective(v, b) for v, b in valid}), 1026)
+        self.assertEqual(len(self.rows), 1026)
 
     def test_undefined_bits_never_change_the_expectation(self):
         for verb, bits in vectors():
