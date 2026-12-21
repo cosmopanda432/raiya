@@ -366,6 +366,8 @@ SELF_STATED_WORKAROUND_NOTE = "性向 の申告に 原因 → 回避 の形 (use
 PLACE_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 所在 は user の逐語に path か URL が要る"
 DISPOSITION_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 性向 は user の逐語に好みの印か縁が要る"
 CONDITION_FROM_OTHER_SESSION = "縁が span と別の座 (session) の往復にしか接地していないため、別々の座の言を貼り合わせた提案は植えない"
+OBSERVATION_SPAN_REQUIRED = "観測の窓: span のどれも観測の本文に逐語一致しないため却下"
+OBSERVED_NO_RESUME = "観測の窓: 再開点 は植えない (人のセッションの中断点を置き換えない)"
 
 
 def _is_locator_token(tok):
@@ -2683,20 +2685,30 @@ def _narrow_to_shared_seat(window, proposal, decision, rec, session_by_turn):
     return decision
 
 
+def _is_observed_window(window):
+    """観測の窓か: 窓に `ObservedTurn` が在る (型で見る。`observation_text` の属性だけを持つ別の型は数えない)。純関数。"""
+    return any(isinstance(t, sansho.ObservedTurn) for t in window)
+
+
 def _collect_evidence(window, decision, life, rec):
     """段 4: 接地した span から証拠 (`evidence_entries`)・加算する強度 (`gained`)・project を取る。
-    project が往復を跨げば却下を `rec` に書いて None。戻り値は `(evidence_entries, gained, project)`。"""
+    project が往復を跨げば却下を `rec` に書いて None。戻り値は `(evidence_entries, gained, project)`。
+    観測の窓 (`_is_observed_window`) では、`observed` の印を持つ span の evidence に `"observed": True` を足し、台帳外の往復の写しに
+    観測の本文と在処を足し、強度は `observed` の span が接地した往復の数で数える (O4)。印はゲートの出力 (`decision["spans"]`) だけから読む。"""
     # 提案内の重複 span を畳む。比較は三性ゲートと同じ正規化 (`sansho._n`) 済みの
     # 文字列 + 接地した往復で行う (空白差だけの重複も同じ引用とみなす)。
     evidence_entries = []
     seen_spans = set()
     grounded_turn_indexes = set()
+    observed_turn_indexes = set()
     for span_result in decision["spans"]:
         key = (sansho._n(span_result["span"]), span_result["turn_index"])
         if key in seen_spans:
             continue
         seen_spans.add(key)
         grounded_turn_indexes.add(span_result["turn_index"])
+        if span_result.get("observed"):
+            observed_turn_indexes.add(span_result["turn_index"])
         turn = window[span_result["turn_index"]]
         entry = {
             "life": life,
@@ -2706,13 +2718,18 @@ def _collect_evidence(window, decision, life, rec):
             "span": span_result["span"],
             "ledger_id": _ledger_id(turn),
         }
+        if span_result.get("observed"):
+            entry["observed"] = True
         if entry["ledger_id"] is None:
             entry["turn"] = {"user_text": turn.user_text, "assistant_text": turn.assistant_text}
+            if isinstance(turn, sansho.ObservedTurn):
+                entry["turn"]["observation_text"] = turn.observation_text
+                entry["turn"]["observation_ref"] = turn.observation_ref
         evidence_entries.append(entry)
     # 加算する強度 = 接地した往復の数 (台帳の窓なら「別々の往復で裏付けられた件数」)。
     # span の本数で数えると、同じ一往復から同趣旨の引用を 2 本並べるだけで依他起が
     # 発芽閾値 2 に届いてしまう = 裏付けの厚みを提案側 (LLM) が決められてしまう。
-    gained = len(grounded_turn_indexes)
+    gained = len(observed_turn_indexes) if _is_observed_window(window) else len(grounded_turn_indexes)
 
     # 種子の project = 接地した往復の project 集合 (改修5 §4.2)。跨いでいれば却下。
     status, project = _window_project(window, grounded_turn_indexes)
@@ -2756,6 +2773,11 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
     """段 2〜5: ゲートを通った (遍計所執でない) 提案を読む。別の座の貼り合わせ・種類の形と承認の付け替え・証拠と project・形の検査を
     この順に行い、`_Reading` を返す。却下するときは理由を `rec` に書いて None。`_Reading` を作るのはここだけ。"""
     content, polarity = _content_and_polarity(proposal)
+    observed_window = _is_observed_window(window)
+    # O1: 観測の窓では、span のどれかがゲートの判定で観測の本文に接地 (`observed`) していなければ却下 (提案の自称は読まない)。
+    if observed_window and not any(r.get("observed") for r in decision["spans"]):
+        rec.reject(OBSERVATION_SPAN_REQUIRED)
+        return None
     if session_by_turn is not None and replacement_for is None:
         decision = _narrow_to_shared_seat(window, proposal, decision, rec, session_by_turn)
         if decision is None:
@@ -2772,6 +2794,10 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
         return None
     if kind_note:
         rec.note(kind_note)
+    # O2: 観測の窓では 再開点 を植えない (人のセッションの中断点を置き換えない)。
+    if observed_window and kind == "再開点":
+        rec.reject(OBSERVED_NO_RESUME)
+        return None
     # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
     # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
     approval_pair_only = kind_note == APPROVAL_PAIR_NOTE
@@ -3604,11 +3630,18 @@ class AlayaStore:
         """imprint_log の turn 欄: plain Turn 1 件=従来スナップショット / 全て台帳の往復=ledger_ids /
         それ以外=スナップショットの list。"""
         ids = [_ledger_id(t) for t in window]
+        snapshots = []
+        for t in window:
+            snapshot = {"user_text": t.user_text, "assistant_text": t.assistant_text}
+            if isinstance(t, sansho.ObservedTurn):   # 観測の往復は観測の本文と在処も写す (台帳外の往復の evidence の写しと同じ 2 鍵)
+                snapshot["observation_text"] = t.observation_text
+                snapshot["observation_ref"] = t.observation_ref
+            snapshots.append(snapshot)
         if len(window) == 1 and ids[0] is None:
-            return {"user_text": window[0].user_text, "assistant_text": window[0].assistant_text}
+            return snapshots[0]
         if all(i is not None for i in ids):
             return {"ledger_ids": ids}
-        return {"turns": [{"user_text": t.user_text, "assistant_text": t.assistant_text} for t in window]}
+        return {"turns": snapshots}
 
     def _find_seed(self, seed_id):
         """target_id で種子を引く (無ければ None)。bool は int の派生型で `True == 1` が
@@ -3721,6 +3754,9 @@ class AlayaStore:
         却下 (decision "reject") のときは kind/project が無いことがある)。
         """
         window = sansho.as_window(turns)
+        # O0: 観測の窓に座を渡さない (座の経路は user・assistant の本文だけで当て直すので観測の span で外れる)。imprint_log に書く前に上げる。
+        if session_by_turn is not None and _is_observed_window(window):
+            raise TypeError("観測の窓 (ObservedTurn) には session_by_turn を渡せません (座の経路は観測の本文を見ません)")
         decision = sansho.evaluate_proposal(proposal, window)
         life = self.state["life"]
         rec = _ImprintRecord(life, self._turn_record(window), proposal, decision)

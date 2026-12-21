@@ -456,6 +456,7 @@ _KIND_LITERAL_SITE_ROWS = (
     ("alaya.py", "_germination_verdicts", "再開点", 1, "§5.5 再開点: 発芽しない"),
     ("alaya.py", "resume_point", "再開点", 1, "§5.5 再開点: resume_point"),
     ("alaya.py", "_form_rejection", "再開点", 1, "§5.5 再開点: RP2b"),
+    ("alaya.py", "_read_proposal", "再開点", 1, "入口書 §5.3 O2: 観測の窓では 再開点 を植えない"),
     ("alaya.py", "_twin_applies", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (双子照合)"),
     ("alaya.py", "_choose_target", "再開点", 1, "§5.5 再開点: 1 件の特則"),
     ("alaya.py", "_supersede_target", "再開点", 3, "§5.5 再開点: §3.2 (ii) の否定 (supersede の守り 3)"),

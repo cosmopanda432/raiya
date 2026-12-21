@@ -367,7 +367,10 @@ class MemoryEngine:
         if isinstance(project, str):
             window = sansho.as_window(turns)
             turns = [
-                t if hasattr(t, "project") else LedgerTurn(user_text=t.user_text, assistant_text=t.assistant_text, project=project)
+                # 観測の往復は `project` 欄を持つので包み直さない。欄が None のときだけ引数の project で埋める (str ならそのまま)。
+                dataclasses.replace(t, project=project) if isinstance(t, sansho.ObservedTurn) and t.project is None
+                else t if hasattr(t, "project")
+                else LedgerTurn(user_text=t.user_text, assistant_text=t.assistant_text, project=project)
                 for t in window
             ]
 
@@ -1249,8 +1252,12 @@ def _provenance_evidence(evidence, rows):
         if turn is None:
             out["problem"] = "台帳の行もスナップショットも無い"
             return out
-        out["body_field"] = "turn.user_text" if source == "user" else "turn.assistant_text"
-        body = turn.get("user_text") if source == "user" else turn.get("assistant_text")
+        if evidence.get("observed") is True and "observation_text" in turn:   # 観測の本文に接地した根拠は、その写しで探す
+            out["body_field"] = "turn.observation_text"
+            body = turn.get("observation_text")
+        else:
+            out["body_field"] = "turn.user_text" if source == "user" else "turn.assistant_text"
+            body = turn.get("user_text") if source == "user" else turn.get("assistant_text")
     body_n = sansho._n(body if isinstance(body, str) else "")
     span_n = sansho._n(span)
     position = body_n.find(span_n) if span_n else -1
@@ -1477,6 +1484,8 @@ def _imprint_gate_turn(t):
         user = strip_pasted(strip_private(t.user_text))
     user = gate_text(user)
     changes = {"user_text": user, "assistant_text": assistant}
+    if isinstance(t, sansho.ObservedTurn):  # 観測の本文にも `<private>` 除去と GATE_CUT を当てる (貼り付けの除去は user の根拠だけの規則)
+        changes["observation_text"] = gate_text(strip_private(t.observation_text))
     if hasattr(t, "grounding_text"):
         changes["grounding_text"] = user
     if _prior_of(t):  # 欄にも `<private>` 除去を掛け、同じ継ぎ方 (private だけの欄は空 = 付けない)
@@ -1516,6 +1525,8 @@ def _blank_window(window):
         changes = {"user_text": "", "assistant_text": ""}
         if hasattr(t, "prior_assistant_text"):  # 欄も空にする (写しの継ぎ目だけでなく属性も読ませない)
             changes["prior_assistant_text"] = None
+        if isinstance(t, sansho.ObservedTurn):  # 観測の本文も空にする (GATE_CUT を当てた観測に接地させない)
+            changes["observation_text"] = ""
         blank.append(dataclasses.replace(t, **changes))
     return blank
 

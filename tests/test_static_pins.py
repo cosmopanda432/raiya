@@ -487,7 +487,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         "AlayaStore._merge_similar", "AlayaStore._match_settled", "AlayaStore._match_echo", "AlayaStore._match_request_echo",
         "AlayaStore._plant_seed",
         "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
-        "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection",
+        "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection", "_is_observed_window",
     )
     # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。
     PROPOSAL_NAMES = ("proposal", "narrowed")

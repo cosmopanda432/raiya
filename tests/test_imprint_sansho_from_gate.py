@@ -115,6 +115,18 @@ def _scene_horizontal_supersede(store, imprint):
             _prop([("user", "猫は外に出す 犬は中")], content="qqqqqqqqqq", conds=("猫", "外", "犬", "中"), action="supersede", target_id=a["seed"]["id"]))
 
 
+def _scene_observed_place(store, imprint):
+    # 観測の窓 (O0〜O4): span が観測の本文に在れば 依他起 (観測の印つき) で植わる。身分は提案の自称でなくゲートの出力。
+    window = [sansho.ObservedTurn("", "出力を書いた", "wrote /tmp/x/out.csv", observation_ref="argv=[ls] exit=0")]
+    imprint(window, _prop([("assistant", "/tmp/x/out.csv")], content="出力は /tmp/x/out.csv にある", conds=("out.csv", "出力"), kind="所在"))
+
+
+def _scene_observed_without_observed_span(store, imprint):
+    # 観測の窓 O1: span が assistant の本文にだけ在る提案は却下 (記録のみ)。
+    window = [sansho.ObservedTurn("", "出力を書いた", "wrote /tmp/x/out.csv")]
+    imprint(window, _prop([("assistant", "出力を書いた")], content="出力は書いた", conds=("出力",), kind="所在"))
+
+
 _APPROVAL_PROJ = "/proj/gate"
 
 
@@ -242,6 +254,8 @@ SCENES = (
     _scene_withdrawn_match,
     _scene_resume_point_special,
     _scene_echo_match_two_injected,
+    _scene_observed_place,
+    _scene_observed_without_observed_span,
 )
 
 
