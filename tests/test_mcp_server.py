@@ -29,6 +29,7 @@ from mcp_wire import (  # noqa: E402
     make_env,
 )
 from raiya import sansho  # noqa: E402
+from raiya.alaya import KIND_WINDOW_REFUSED, VALID_KINDS  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
 from tests._state_fixture import add_ledger_body, meta_value, mutate, table_digest  # noqa: E402
 
@@ -374,6 +375,102 @@ class TestMcpServerStdioWire(_StdioTestCase):
         # 否定形 (「逐語である必要はなく…reject にはならない」) を通さない (QA m10)
         self.assertIn("逐語で現れる語でなければならず", desc)
         self.assertIn("熏習しない", desc)
+        self.close_ok(server)
+
+
+_TRIAL_ACT = "pytest tests/test_parse.py を走らせた"
+_TRIAL_RES = "KeyError: 'x'"
+
+
+def _trial_proposal(spans):
+    return {
+        "content": "pytest tests/test_parse.py → KeyError: 'x' で落ちる",
+        "conditions": ["test_parse", "pytest"],
+        "polarity": "無記",
+        "kind": "試行",
+        "action": "new",
+        "evidence": [{"source": "assistant", "span": s} for s in spans],
+    }
+
+
+@requires_mcp
+class TestMcpTrialKindOverWire(_StdioTestCase):
+    """種類「試行」・観測の窓が MCP の面でどう見えるかを、stdio の線を通して固定する (実 LLM なし・state は自作 tmp)。"""
+
+    def setUp(self):
+        super().setUp()
+        self.env["RAIYA_CONFIG"] = ""
+
+    def _server(self):
+        server = self.start_server()
+        server.initialize()
+        return server
+
+    def test_trial_proposal_grounded_in_human_turn_is_rejected_and_plants_nothing(self):
+        server = self._server()
+        args = {
+            "turn": {"user_text": "テストは通った", "assistant_text": _TRIAL_ACT + " " + _TRIAL_RES},
+            "proposals": [_trial_proposal([_TRIAL_ACT, _TRIAL_RES])],
+        }
+        response = server.call_tool(1, "memory_imprint", args)
+        self.assertFalse(response["result"]["isError"])
+        decision = _tool_text(response)[0]
+        self.assertEqual(decision["decision"], "reject", decision)
+        self.assertIn(KIND_WINDOW_REFUSED.format("試行", "人との往復"), decision["reason"])
+        audit = _tool_text(server.call_tool(2, "memory_audit"))
+        self.assertEqual(audit["seed_count"], 0)
+        self.assertEqual(audit["kind_counts"]["試行"], 0)
+        self.close_ok(server)
+
+    def test_ungrounded_trial_proposal_is_quarantined(self):
+        server = self._server()
+        args = {
+            "turn": {"user_text": "テストは通った", "assistant_text": "了解"},
+            "proposals": [_trial_proposal(["往復に無い字 A", "往復に無い字 B"])],
+        }
+        decision = _tool_text(server.call_tool(1, "memory_imprint", args))[0]
+        self.assertEqual(decision["decision"], "遍計所執", decision)
+        audit = _tool_text(server.call_tool(2, "memory_audit"))
+        self.assertEqual(audit["quarantine_retained"], 1)
+        self.assertEqual(audit["seed_count"], 0)
+        self.close_ok(server)
+
+    def test_turn_observation_keys_are_ignored_not_read_as_observation_window(self):
+        server = self._server()
+        args = {
+            "turn": {
+                "user_text": "了解",
+                "assistant_text": "pytest を走らせると落ちる/ pytest",
+                "observation_text": "1 failed: test_parse - KeyError: 'x'",
+                "observation_ref": "tool_result:1",
+            },
+            "proposals": [
+                _trial_proposal(["KeyError: 'x'"]),
+                {
+                    "content": "pytest を走らせる", "conditions": ["pytest"], "polarity": "無記",
+                    "kind": "性向", "evidence": {"source": "assistant", "span": "pytest を走らせると落ちる/"},
+                },
+            ],
+        }
+        response = server.call_tool(1, "memory_imprint", args)
+        self.assertFalse(response["result"]["isError"], response)
+        decisions = _tool_text(response)
+        self.assertEqual(decisions[0]["decision"], "遍計所執", decisions[0])
+        self.assertEqual(decisions[1]["decision"], "依他起", decisions[1])
+        audit = _tool_text(server.call_tool(2, "memory_audit"))
+        self.assertEqual(audit["quarantine_retained"], 1)
+        self.assertEqual(audit["seed_count"], 1)
+        self.assertEqual(audit["kind_counts"]["性向"], 1)
+        self.assertEqual(audit["kind_counts"]["試行"], 0)
+        self.close_ok(server)
+
+    def test_audit_kind_counts_has_all_valid_kinds_including_trial_at_zero(self):
+        server = self._server()
+        audit = _tool_text(server.call_tool(1, "memory_audit"))
+        self.assertEqual(set(audit["kind_counts"]), set(VALID_KINDS))
+        self.assertEqual(len(audit["kind_counts"]), 6)
+        self.assertEqual(audit["kind_counts"]["試行"], 0)
+        self.assertEqual(sum(audit["kind_counts"].values()), 0)
         self.close_ok(server)
 
 

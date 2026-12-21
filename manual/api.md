@@ -31,7 +31,7 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 `keep` / `elided` / `unknown_ids` / `narrative` / `cut` / `chars` / `budget_chars` / `window_sessions` / `project` / `warnings` を返す (何も書かない)。
 **内部** (凍結しない): `withdraw_seed` / `replace_seed` / `restore_seed`、`inspect_seeds` / `injection_log` /
 `seed_provenance` (assistant の span の `body_field` は `assistant_text` か、span がその欄に無く行の `prior_assistant_text` に在るとき
-`prior_assistant_text`。値を足すのは非破壊) / `explain_recall`、`begin_new_life`、engine の属性、注入文
+`prior_assistant_text`。観測の窓で観測の本文に接地した span (台帳に無い往復の写し) では `turn.observation_text`。値を足すのは非破壊) / `explain_recall`、`begin_new_life`、engine の属性、注入文
 (`narrative` / `additionalContext`) の文面、`reason` と `*_warning` の文面、`circles` の要素の形、`hooks.log` /
 `debug.log` の行、tool の description、数値の定数 (3200 字・5 件 …)。
 
@@ -40,6 +40,12 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 `record_turn` の署名は末尾に任意引数 `prior_assistant_text=None` を足した (利用者の発話のすぐ前に出て台帳に書かれなかった assistant の言。
 str で `strip()` が空でないときだけ行にキーを書き、`<private>` は除く。引数を渡さなければ保存される行は変わらない。Issue #23。
 署名と行のキーを足す裁定は 2026-12-15、`tool_refs` を足したときと同じ形)。`raiya-hook record` はこの欄を受けない (受ける欄を足すのは版を上げる変更で、今回は足していない)。
+`imprint` は `raiya.sansho.ObservedTurn` (観測つきの往復。`raiya` の直下からは export していない) の列も窓として受ける
+(2026-12-21。使い方は[「観測の窓」](usage.md))。`Turn` との混在は `TypeError`、`user_text` が空でないときは `ValueError`。
+足したキーは 3 つで、種子の `evidences` の項の任意キー `observed` (観測の本文に接地した span だけ `true`)、
+台帳に無い往復の写し (`evidences` の項の `turn` と `imprint_log` の `turn`) の任意キー `observation_text` と
+`observation_ref` (観測の往復だけ)。追加だけで、`Turn` だけの入力の結果と既存の行は変わらない。`raiya-hook` と MCP は
+観測の窓を受けない (受ける欄は足していない)。
 種子は上の「種子スキーマ」の欄 + `withdrawn`。台帳のカーソル `next_id` / `consolidated_upto` (`meta` 表の `ledger.next_id` / `ledger.consolidated_upto`)。
 
 **互換規則** (コンテキスト設計書 S2 の継承):

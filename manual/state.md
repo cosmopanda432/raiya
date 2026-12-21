@@ -97,6 +97,11 @@ DB 単位の異常 (SQLite として開けない・`application_id` が違う・
   raiya はファイルの寿命について何も面倒を見ない。`raiya.db` と `raiya.db.bak` の両方に本文が入る。
   `ledger` 表は UPDATE / DELETE がトリガで拒まれるので、行を消すには `raiya.db` ごと脇に退けて新規に始めるしかない。
 
+- **観測の往復は台帳に入らない**: `ObservedTurn` は `engine.imprint` を直に呼ぶ道でだけ渡り、`record_turn` を通らない
+  ので `ledger` 表に行は付かない (往復の写しは種子の `evidences` と `imprint_log` に残る)。`<private>…</private>` は
+  観測の本文からも除かれ、`<elided N chars>` の印は観測の本文でも引用も跨ぎもできない区切りに置き換わる
+  (貼り付けブロックの除去は user の根拠だけ)。使い方は[「観測の窓」](usage.md)。
+
 - **tool 出力の本文は入らない** (#61、公開 API 設計書 §3): Claude Code 以外のホスト (#62) が tool の結果を
   報告するときも、台帳の行に入るのは任意キー `tool_refs` の**所在だけ** (`{"kind": "file", "path": <絶対 path>,
   "line_start"?, "line_end"?}` / `{"kind": "command", "name": <プログラム名のみ>}` の list)。tool 出力は発芽の縁には
@@ -148,6 +153,10 @@ sansho       圓成實 / 依他起 のいずれか。熏習時に sansho.py が�
 evidences    [{life, source: "user"|"assistant", span, ledger_id}] の追記専用リスト。
              source は三性判定から導出する (提案の自称は読まない=EXE-15)。ledger_id が
              None (台帳に無い往復) のときだけ turn スナップショットを併せ持つ
+             観測の窓 (`ObservedTurn`) で観測の本文に接地した span の項は、任意キー `observed: true` を持つ
+             (キーが無い項は観測でない)。台帳に無い観測の往復の turn スナップショットは、`user_text` /
+             `assistant_text` に加えて `observation_text` / `observation_ref` (str) を持つ (`imprint_log` の
+             turn 欄の写しも同じ)。キーはその往復が観測の往復のときだけ付く
 history      [{life, content, conditions, sansho, polarity, reason}] の追記専用リスト。
              supersede で置換される直前の旧値を積む (改修4 §5)。reason="superseded" の項は
              任意キー `strength` (置き換える直前の強度) を持つ。キーが無い項は「記録なし」。

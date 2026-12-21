@@ -16,6 +16,8 @@ LLM は記憶の「提案」しかできない。提案の身分 (圓成實=ユ�
 読み、そこから抽出した記録 (改修5 から決定/回避策/所在/再開点/性向の 5 kind。観測の窓だけで植わる 試行 を別に持つ) を種子として熏習する。
 台帳も種子も削除しない (減衰も枯死も無い = 業力保存・KUN-3 恒隨轉)。注入される索引は既定では
 決定/回避策/所在 (と観測の窓だけの 試行) で、性向は `RAIYA_INJECT_DISPOSITIONS=1` のときだけ載る (索引の上限は kind 別)。
+ライブラリの呼び手は、自分で走らせたコマンドの出力を観測つきの往復 (`ObservedTurn`) として渡して熏習できる。観測の本文に
+接地した記録は 依他起 止まりで、圓成實 にはならない ([観測の窓](https://github.com/cosmopanda432/raiya/blob/master/manual/usage.md#観測の窓-観測つきの往復))。
 
 出自: `cosmicanalysis/src/Eight_Consciousness` (波1〜2、2026-08-25) からの独立リポ切り出し
 (波3・記憶機能設計書§4「ライブラリ化+MCP」・裁定枠a)。「機構は持ち出す、語彙と統治は
@@ -90,7 +92,7 @@ result = engine.consolidate()  # {"window": [1, 2, ...], "proposals": [...], "de
 
 ## 詳しい説明 (manual/)
 
-- [使い方](https://github.com/cosmopanda432/raiya/blob/master/manual/usage.md): ライブラリ・CLI・MCP サーバとしての使い方と、Claude Code への登録例
+- [使い方](https://github.com/cosmopanda432/raiya/blob/master/manual/usage.md): ライブラリ・CLI・MCP サーバとしての使い方と、Claude Code への登録例、観測の窓 (観測つきの往復) の使い方
 - [Claude Code hooks](https://github.com/cosmopanda432/raiya/blob/master/manual/hooks.md): 自動想起・自動熏習の仕組み、設定手順、コストへの注意
 - [state](https://github.com/cosmopanda432/raiya/blob/master/manual/state.md): `raiya.db` の中身、台帳・種子スキーマ、復旧、多重書き手対策
 - [公開 API・環境変数・設定ファイル](https://github.com/cosmopanda432/raiya/blob/master/manual/api.md): 凍結した契約、環境変数、`config.yaml`
@@ -102,6 +104,7 @@ result = engine.consolidate()  # {"window": [1, 2, ...], "proposals": [...], "de
 raiya は、誤った記憶や改ざんを 100% は防げない。
 
 - ゲートは「ユーザーがそう言ったか」を字で確かめるだけで、言ったことが正しいかは分からない。間違った発言も 圓成實 として残る。
+- 観測の窓では、観測の本文が本当にそのコマンドの出力かを raiya は確かめない。本文は呼び手が組むもので、ゲートは観測の本文との字の一致だけを見る。
 - 同じことを別の言葉で言い直すと、別の記録として残ることがある。
 - 印の無い短い貼り付けは、ユーザーの発言と区別できない。`<private>` はタグを書いた所にしか効かない。
 - hooks が失敗しても会話は止まらない。その往復は記録されず、`hooks.log` に 1 行残るだけ。

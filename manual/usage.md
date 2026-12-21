@@ -28,6 +28,24 @@ proposals = [
 ]
 decisions = engine.imprint(turn, proposals)  # [{"decision": "圓成實", ...}]
 
+# 観測つきの往復: ハーネスが自分で走らせたコマンドの出力を、第三の本文として渡す (user の発話は無い)
+from raiya.sansho import ObservedTurn
+
+observed = ObservedTurn("", "pytest tests/test_parse.py を走らせた", "1 failed: test_parse - KeyError: 'x'")
+trial = [
+    {
+        "content": "pytest tests/test_parse.py → KeyError: 'x' で落ちる",
+        "conditions": ["test_parse", "pytest"],
+        "polarity": "無記",
+        "kind": "試行",
+        "evidence": [  # 行い (assistant の本文) と結果 (観測の本文) の 2 本
+            {"source": "assistant", "span": "pytest tests/test_parse.py"},
+            {"source": "assistant", "span": "KeyError: 'x'"},
+        ],
+    },
+]
+decisions = engine.imprint([observed], trial, project="/path/to/repo")  # [{"decision": "依他起", "kind": "試行", ...}]
+
 # 記帳: 往復を追記専用の台帳へ (決定論・LLM 不使用)。統合の材料になる
 recorded = engine.record_turn("私はコーヒーが好きです", "いいですね")  # {"ledger_id": 1, "pending": 1}
 
@@ -50,7 +68,7 @@ facade (`raiya.engine.MemoryEngine`) の中核の動詞は次の9つ (記憶機�
 | 動詞 | 入力 | 出力 | LLM |
 |---|---|---|---|
 | `recall(text, context=None, project=None, session_start=False, session_id=None)` | 文字列 + 文脈窓 (文字列リスト) + project (`None` は全域の種子だけ) + 最初の想起か | `{"seeds": [...], "narrative": str, "index": [...], "resume": ..., "circles": {...}, "alaya_warning": str\|None, "manas_warning": str\|None}` (`resume` = 再開点。`circles` = `siblings`/`groups`/`global` は各円の項目のリスト、`cut`/`chars`/`max_chars` は容量で落とした件数・字数・上限の数値、`shortened` は ① で縮めて描いた種子の id = `no_summary` (要約を外した) / `name_only` (名だけ)) | 不使用 |
-| `imprint(turns, proposals, project=None)` | `Turn` または `Turn` の列 + 提案リスト | 決定リスト (`decision` = 圓成實/依他起/遍計所執/reject/取り下げ照合/双子照合) | 不使用 |
+| `imprint(turns, proposals, project=None)` | `Turn` または `Turn` の列 (`ObservedTurn` の列も受ける。下記[「観測の窓」](#観測の窓-観測つきの往復)) + 提案リスト | 決定リスト (`decision` = 圓成實/依他起/遍計所執/reject/取り下げ照合/双子照合) | 不使用 |
 | `record_turn(user_text, assistant_text, session_id=None, grounding_text=None, project=None, tool_refs=None, prior_assistant_text=None)` | 往復本文 | `{"ledger_id": int, "pending": int}` | 不使用 |
 | `consolidate(notes=None, debug=None)` | なし (台帳の未統合窓を読む) | `{"window": [台帳id], "window_sessions": int, "proposals": [...], "decisions": [...], "skipped": None/"empty"/"already_consolidated"/"partial_overlap"/"unparseable"}` | **使用** (CLI/hooks 専用) |
 | `propose(turn, notes=None)` | `Turn` | 提案リスト (evidence 付き) | **使用** (CLI モード専用) |
@@ -63,6 +81,63 @@ facade (`raiya.engine.MemoryEngine`) の中核の動詞は次の9つ (記憶機�
 (種子の取り下げ・置換・復帰。`raiya-correct` 経由で、MCP には出さない) と、読むだけの観測の動詞
 `inspect_seeds` / `injection_log` / `seed_provenance` / `explain_recall` (`raiya-inspect` 用。
 何も書かない) がある。
+
+#### 観測の窓 (観測つきの往復)
+
+呼び手 (ハーネス・自分のループ) が自分で走らせたコマンドの出力などを、往復の第三の本文として
+`imprint` に渡す入口。型は `raiya.sansho.ObservedTurn` (`raiya` の直下からは export していない)。
+user の発話は無い。観測の本文は呼び手が組むもので、raiya はコマンドを走らせず、本文が本当にその
+出力かも確かめない (それは呼び手の責任)。
+
+- **型の欄**: `ObservedTurn(user_text, assistant_text, observation_text="", observation_ref="", project=None)`
+  の 5 欄。`user_text` は空文字でなければならず、空でなければ `ValueError`。`observation_text` は
+  8000 字まで (`OBSERVATION_MAX_CHARS`。超えると `ValueError`。切るのは呼び手)。`observation_text` /
+  `observation_ref` が `str` でない、`project` が `str` でも `None` でもないときは `TypeError`。
+  `observation_ref` は在処の記録で、判定は読まない。`project` を持つ往復は `imprint(project=…)` の引数で
+  上書きされない (欄が `None` のときだけ引数で埋める)。`Turn` と `ObservedTurn` を 1 つの窓に混ぜると
+  `TypeError` (人の span と観測の span の貼り合わせを防ぐため)。
+- **門の規則** (どれも決定論。判定に提案の自称は読まれない):
+  - 観測の本文にだけ在る span は 依他起 で、圓成實 にはならない (user の本文が空なので)。
+  - 接地した提案でも、span のどれも観測の本文に逐語で無ければ却下する。観測の本文が空だと、接地した提案は全部却下になる。
+  - 再開点 は植えない (却下)。決定 は形を担う user の span が無いので 性向 に下がる。
+  - 回避策 と 試行 は「行い → 結果」の対が要る。結果 = その span が見つかった往復の観測の本文にも在る span、
+    行い = assistant の本文にだけ在る span (その往復の観測の本文には無い)。span は窓の先頭から順に往復を見て、最初に見つかった往復で
+    判定する。行いの往復が結果の往復より後でなく、互いの字が他方に含まれないこと。対が無ければ 性向 として受理される。
+    回避策 の原因の印の要件は人の窓と同じ。
+    出力がコマンドの字を繰り返す形 (`$ pytest a.py` の次に出力が続く等) だと、行いに取ったつもりの span が観測の本文にも
+    在って結果に数えられ、対が立たず 性向 に下がる。行いの span は、観測の本文に現れない字で取る。
+  - 強度は、観測の span が接地した別々の往復の数で数える。行いの span の往復や span の本数は数えない。
+    観測の窓の種子は 依他起 なので、発芽は強度 2 から (圓成實 は 1)。
+  - `<private>…</private>` は観測の本文からも除かれ、`<elided N chars>` は引用も跨ぎもできない印に置き換わる
+    (貼り付けブロックの除去は user の根拠だけの規則)。
+- **種類ごとの窓** (現物は `raiya.alaya.KINDS` の `windows` 欄):
+
+| 種類 | 人の窓 | 観測の窓 |
+|---|---|---|
+| 決定 | 植わる | 植わる (形を担う user の span が無いので 性向 に下がる) |
+| 回避策 | 植わる | 植わる (対が要る) |
+| 所在 | 植わる | 植わる |
+| 再開点 | 植わる | 植わらない |
+| 性向 | 植わる | 植わる |
+| 試行 | 植わらない | 植わる (対が要る) |
+
+- **試行 の見え方**: 索引に `(推定)` 付きで載る (上限 10 件。全体の上限 30 件に空きがあるときだけ)。発芽は強度 2 から。
+  類似の併合はしないので、同じ試行を強めるには `action: "reinforce"` と `target_id` で種子を名指しする。
+  結果が変わったときも `target_id` を名指しした `supersede` で、同じ id の `content` が書き換わり、前の値は
+  `history` に残る (名指しの無い提案は、同じ内容でも別の種子になる)。人の窓の指示文・スキーマには 試行 は出ない
+  (LLM に提案させる 5 種類のまま)。`audit()` の `kind_counts` には 試行 の鍵が出る (種子が 0 件でも `0` で在る)。
+  `raiya-inspect show --kind 試行` で絞れる。`raiya-correct replace --new-kind` で選べるのは人の窓の 5 種類で、
+  試行 は選べない。
+- **既存の種子を名指しするときの守り**: 観測の窓から `target_id` で既存の種子を名指ししても、人の窓と同じ守りが窓に関係なく
+  効く。圓成實 の種子への `supersede` は越境として new に倒れ (`supersede 不可: 依他起は圓成實を置換できない(越境)`)、
+  user の逐語を持つ種子への `reinforce` は「記録のみ」になって強度は変わらない
+  (圓成實 の種子で記録のみになるのは、target が同じ project・同じ kind で、superseded でも取り下げ中でもないときだけ。
+  圓成實 の種子でそれ以外は `reinforce 不可: クラスが一致しない(越境)ため new として扱う` で、新しい種子が植わる)。観測の窓の提案は 依他起 なので、
+  user が言った種子 (圓成實) を観測で書き換えたり強めたりはできない。
+- **今の入口**: 観測の窓を作れるのは、`MemoryEngine.imprint` を直に呼ぶライブラリの呼び手だけ。Claude Code の hooks・
+  `raiya-hook` (動詞は `recall` / `record` / `consolidate` / `session_end` / `compact` の 5 つ)・MCP の
+  `memory_imprint`・`raiya-cli` は観測の窓を作らない。観測の往復は台帳に入らない (往復の写しは種子の
+  `evidences` と `imprint_log` に残る。[state](state.md))。
 
 ### 2. CLI として
 
@@ -109,6 +184,10 @@ initialize/initialized のハンドシェイク・`protocolVersion` の交渉・
 省略時、stdio はサーバを起動した cwd から `resolve_project` した値を既定にし、HTTP は無し = 全域
 (`project=null`) の種子のみを返す (§12.3: 絞り込み無しにはしない)。`memory_imprint` の提案は任意の
 `kind` を持てる (欄が無ければ 性向)。
+`memory_imprint` は `Turn` だけを受ける (`turn` は `user_text` と `assistant_text`) ので、観測の窓だけの 試行 は植えられない
+(人の窓の提案に 試行 を付けると却下される。接地した提案の場合で、接地しない提案は他の種類と同じく 遍計所執 として隔離に入る)。
+`turn` に `user_text`・`assistant_text` 以外の欄 (たとえば `observation_text`) を入れても、エラーにならず無視される
+(観測の窓にはならない。その欄にだけ在る span は接地しない)。
 `raiya/mcp_server.py` が持つのはツール定義 (`TOOLS`)・ツール名から `MemoryEngine` の動詞への
 ディスパッチ・transport の起動だけで、一般的な MCP クライアント (Claude Code / Claude Desktop /
 Cursor / Codex CLI / 公式 `mcp` クライアント等) がそのまま接続できる。ツール実行時のエラー
