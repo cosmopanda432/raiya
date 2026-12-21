@@ -104,6 +104,14 @@ class KindSpec(typing.NamedTuple):
     windows: typing.FrozenSet[str]               # 植えてよい窓 (WINDOW_HUMAN = 人との往復・WINDOW_OBSERVED = 観測の往復)
 
 
+def _trial_form_note(grounded_spans, window):
+    """試行 の形 (設計書 2026-12-14-seed-kind-registry-design §8.4 の 3)。行い → 結果 の対 (`_observed_pair`) が無ければ 性向 への注記。
+    窓の検査は表の `windows` が先に済ませる (この関数は窓を読まない)。"""
+    if _observed_pair(grounded_spans):
+        return None
+    return TRIAL_NEEDS_PAIR
+
+
 # 記憶の単位 (spec §3.2)。並びは索引の並び順にもなる (kind → クラス → 強度降順)。
 # 可熏性: 新しい kind はこの表への 1 行で足せる (種類は宣言でだけ足す。実行のときに作らせない)。
 KINDS = (
@@ -158,6 +166,13 @@ KINDS = (
         similarity_merge=True, form_rule=None,
         windows=frozenset({"human", "observed"}),
     ),
+    KindSpec(
+        name="試行", guide=None,
+        index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
+        user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
+        similarity_merge=False, form_rule=_trial_form_note,
+        windows=frozenset({"observed"}),
+    ),
 )
 
 
@@ -204,7 +219,8 @@ APPROVAL_CONDITION_MARKERS = markers.union("approval_condition")   # 「、」�
 HOLD_MARKERS = markers.union("hold")   # 引用に在れば題を前の本文から借りない保留の語 (題の規則・spec 2026-12-16-topic-rule-design §7.5 の 1)
 APPROVAL_TURN_MAX_CHARS = 25   # 短い承認の往復の字数の上限 (工学の定数・測定書 §2.2。原典は決めない)
 CONJECTURE_IN_SENTENCE_MARKERS = markers.union("conjecture_in_sentence")   # 推量の印の文中一致の対の役 (R3b・描画のみ)
-# 注入索引の kind 別上限 (spec §6.3)。合計 30 = INDEX_MAX。再開点は索引に入れずセッション先頭で
+# 注入索引の kind 別上限 (spec §6.3)。人の窓の種類 (GUIDED_KINDS) の上限の和が 30 = INDEX_MAX、観測の窓だけの
+# 種類 (試行) は並びの末尾で残りの枠を使う。再開点は索引に入れずセッション先頭で
 # 1 件だけ出す (`resume_point`)。性向は既定で注入しない (§7・§11.2)。
 INDEX_KIND_LIMITS = {k.name: k.index_limit for k in KINDS}
 # 注入索引に載せるクラス (kind 別・§12.5): 決定系はアシスタントが文にすることが多く依他起に
@@ -382,6 +398,7 @@ CONDITION_FROM_OTHER_SESSION = "縁が span と別の座 (session) の往復に�
 OBSERVATION_SPAN_REQUIRED = "観測の窓: span のどれも観測の本文に逐語一致しないため却下"
 OBSERVED_NO_RESUME = "kind 再開点 は観測の往復の窓では植えない"   # = KIND_WINDOW_REFUSED.format("再開点", "観測の往復") (等しさは tests/test_kind_registry.py が見る)
 OBSERVED_WORKAROUND_NEEDS_PAIR = "観測の窓の 回避策 は assistant の span (行い) と観測の span (結果) の対が要る: 性向 として受理"
+TRIAL_NEEDS_PAIR = "試行 は assistant の span (行い) と観測の span (結果) の対が要る: 性向 として受理"
 
 
 def _is_locator_token(tok):
@@ -964,6 +981,30 @@ def _self_stated_workaround(grounded_spans, window=None):
     return False
 
 
+def _observed_pair(grounded_spans):
+    """観測の窓の「行い → 結果」の対 (入口書 §5.3 の O3 の 4 条件)。純関数。回避策 と 試行 が使う。
+    行い X = 判定が 依他起 で `observed` が真でない span、結果 Y = `observed` が真の span。X・Y の正規化した字が互いに含まず、
+    X の往復 <= Y の往復 (どちらも int) の対があれば True。読むのはゲートの出力だけ (content・source・kind の自己申告は読まない)。"""
+    acts = []
+    results = []
+    for item in grounded_spans:
+        text = _span_text(item)
+        if text is None or not isinstance(item, dict):
+            continue
+        entry = (sansho._n(text), item.get("turn_index"))
+        if item.get("observed"):
+            results.append(entry)
+        elif item.get("sansho") == "依他起":
+            acts.append(entry)
+    for x_text, x_idx in acts:
+        for y_text, y_idx in results:
+            if x_text == y_text or x_text in y_text or y_text in x_text:
+                continue
+            if isinstance(x_idx, int) and isinstance(y_idx, int) and x_idx <= y_idx:
+                return True
+    return False
+
+
 def _workaround_form_note(span_results, window=None):
     """回避策 の形 (入口 = ユーザーの逐語の訂正・対 = 行為 X → 結果 Y)。純関数。
     spec 2026-10-29-workaround-entry-and-pair-design §1・§2。満たせば None、満たさなければ 性向 への注記。
@@ -971,26 +1012,11 @@ def _workaround_form_note(span_results, window=None):
     自己申告は読まない。span の判定 (`sansho` 欄) が無い項目 (str) は 圓成實 と見なさない。
     #134 W1: 入口は「訂正の入口 (対つき) **または** 自述の形 (`_self_stated_workaround`・`window` = ゲートの窓)」。自述の形を満たせば None。
     O3 (設計書 2026-12-14-loop-seed-entry-design §5.3): 観測の窓 (`_is_observed_window`) では、入口は対だけ (自述の形・訂正の入口は見ない)。
-    行い X = 判定が 依他起 で `observed` の鍵が無い span、結果 Y = `observed` が真の span。X・Y の正規化した字が互いに含まず、
+    行い X = 判定が 依他起 で `observed` が真でない span、結果 Y = `observed` が真の span。X・Y の正規化した字が互いに含まず、
     X の往復 <= Y の往復 (どちらも int) の対があれば None、無ければ `OBSERVED_WORKAROUND_NEEDS_PAIR`。読むのはゲートの出力だけ。"""
     if window is not None and _is_observed_window(window):
-        acts = []
-        results = []
-        for item in span_results:
-            text = _span_text(item)
-            if text is None or not isinstance(item, dict):
-                continue
-            entry = (sansho._n(text), item.get("turn_index"))
-            if item.get("observed"):
-                results.append(entry)
-            elif item.get("sansho") == "依他起":
-                acts.append(entry)
-        for x_text, x_idx in acts:
-            for y_text, y_idx in results:
-                if x_text == y_text or x_text in y_text or y_text in x_text:
-                    continue
-                if isinstance(x_idx, int) and isinstance(y_idx, int) and x_idx <= y_idx:
-                    return None
+        if _observed_pair(span_results):
+            return None
         return OBSERVED_WORKAROUND_NEEDS_PAIR
     if _self_stated_workaround(span_results, window):
         return None

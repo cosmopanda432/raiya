@@ -14,7 +14,7 @@
 stdin キー = recall `session_id` `prompt` `cwd` `agent_id` / stop `stop_hook_active` `session_id` `agent_id`
 `transcript_path` `last_assistant_message` `cwd` / session_end `session_id`、`additionalContext` の封筒、常に exit 0、
 `RAIYA_HOOK_ACTIVE` / `RAIYA_HOOKS` のガード)。提案 (入力) のキー `content` `conditions` `kind` `polarity` `evidence`
-`action` `target_id` と「提案の `sansho` は誰も読まない」も凍結 (kind の集合は不変。利用者自身の「原因 → 回避」の言が 回避策 になる自述の入口 (#134 W1) は形の検査の拡張で、凍結の対象は動かさない)。`[project.scripts]` の 5 コマンド名と inspect /
+`action` `target_id` と「提案の `sansho` は誰も読まない」も凍結 (提案で受ける kind は閉じた列挙で、列挙の外は却下する。種子・索引・audit に出る kind は、表 `KINDS` の宣言でだけ増える (同じ state を読む版がすべて未知の kind を触らない版であることが条件)。2026-12 に 試行 を足した。利用者自身の「原因 → 回避」の言が 回避策 になる自述の入口 (#134 W1) は形の検査の拡張で、凍結の対象は動かさない)。`[project.scripts]` の 5 コマンド名と inspect /
 correct の exit code 0/1/2 も凍結。
 **`raiya-hook`** (汎用 hook の入口、#62。仕様の正本は pi 拡張設計書 §2): `raiya-hook <recall|record|consolidate|session_end|compact>` (`compact` は契約 v1.1 で追加・#63 スライス 4・読むだけ・仕様は pi 拡張設計書 §2.5.1 / §2.10)、
 stdin に JSON object 1 つ (閉じた形・`contract_version: 1` 必須・未知の欄は拒否)、stdout に JSON object 1 つ
@@ -49,7 +49,8 @@ str で `strip()` が空でないときだけ行にキーを書き、`<private>`
 - raiya が**受ける**もの (`config.yaml`、`raiya-hook` の stdin) は閉じた形で受けて未知の欄を拒むので、欄を足すことは
   その入力の版を上げる変更になる。
 - 開いた列挙 (足すのは非破壊): `decision`、`skipped`、hooks の outcome。閉じた列挙 (足すのは破壊的): `sansho` の値、
-  `VALID_KINDS`。
+  提案で受ける `kind` (列挙の外は却下)。種子・索引・audit に出る `kind` (`VALID_KINDS` = 人の窓の 5 種類
+  決定/回避策/所在/再開点/性向 と、観測の窓だけの 試行) は、表 `KINDS` の宣言でだけ増える (条件は上の凍結の項のとおり)。
 - 版番号は既存のものだけ: パッケージ `0.1.0b1` (`pyproject.toml` / `raiya.__version__` / `SERVER_VERSION`)、
   `config.yaml` の `version: 1`、`raiya-hook` の `contract_version: 1`。台帳の行・種子に版キーは置かない。
 

@@ -517,7 +517,7 @@ class TestKindFormCheck(_StoreCase):
         self.assertIsNone(r["quarantine_entry"]["project"])
 
     def test_valid_kinds_enumeration_is_the_spec_list(self):
-        self.assertEqual(VALID_KINDS, ("決定", "回避策", "所在", "再開点", "性向"))
+        self.assertEqual(VALID_KINDS, ("決定", "回避策", "所在", "再開点", "性向", "試行"))
 
 
 class TestDecisionWithoutRejection(_StoreCase):
@@ -1566,7 +1566,7 @@ class TestIndexByKind(_StoreCase):
         index = self.store.index()
         kinds = [s["kind"] for s in index]
         self.assertEqual(kinds, ["決定"] + ["回避策"] * 3 + ["所在"] * INDEX_KIND_LIMITS["所在"])  # kind 順
-        self.assertEqual(sum(INDEX_KIND_LIMITS.values()), INDEX_MAX)
+        self.assertEqual(sum(INDEX_KIND_LIMITS[k] for k in GUIDED_KINDS), INDEX_MAX)
         self.assertEqual(len(self.store.index(limit=2)), 2)
 
 
@@ -1776,7 +1776,7 @@ class TestConsolidationPromptParseAuditAndImprintProject(unittest.TestCase):
                     [_proposal("沼矛は資材であって神器ではなく", ["沼矛", "神器"], "沼矛は資材であって神器ではなく",
                                kind="決定", action="supersede", target_id=id20)])
         audit = eng.audit()
-        self.assertEqual(audit["kind_counts"], {"決定": 2, "回避策": 0, "所在": 0, "再開点": 0, "性向": 1})
+        self.assertEqual(audit["kind_counts"], {"決定": 2, "回避策": 0, "所在": 0, "再開点": 0, "性向": 1, "試行": 0})
         self.assertEqual(audit["project_counts"], {"(全域)": 1, KOJIKI: 2})
         self.assertEqual(audit["superseded_count"], 1)
 

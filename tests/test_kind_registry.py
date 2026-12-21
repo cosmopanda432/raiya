@@ -107,14 +107,15 @@ class TestHeadIdentity(unittest.TestCase):
         self.assertEqual(engine._consolidation_schema(), HEAD_SCHEMA)
 
     def test_derived_tables_are_identical(self):
-        self.assertEqual(alaya.VALID_KINDS, NAMES)
-        self.assertEqual(alaya.INDEX_KIND_LIMITS, {"決定": 10, "回避策": 10, "所在": 10, "再開点": 0, "性向": 0})
+        self.assertEqual(alaya.VALID_KINDS, NAMES + ("試行",))
+        self.assertEqual(alaya.INDEX_KIND_LIMITS, {"決定": 10, "回避策": 10, "所在": 10, "再開点": 0, "性向": 0, "試行": 10})
         self.assertEqual(
             alaya.INJECTION_INDEX_CLASSES_BY_KIND,
-            {"決定": BOTH, "回避策": BOTH, "所在": BOTH, "再開点": BOTH, "性向": ("圓成實",)},
+            {"決定": BOTH, "回避策": BOTH, "所在": BOTH, "再開点": BOTH, "性向": ("圓成實",), "試行": BOTH},
         )
         self.assertEqual(alaya.DISPOSITION_GERMINATION_CONDITIONS, 2)
-        self.assertEqual([alaya._needed_conditions(k) for k in alaya.VALID_KINDS], [1, 1, 1, 1, 2])
+        self.assertEqual([alaya._needed_conditions(k) for k in alaya.VALID_KINDS], [1, 1, 1, 1, 2, 1])
+        self.assertEqual(alaya._needed_conditions("試行"), 1)
         self.assertEqual(alaya._needed_conditions("x"), 1)
 
     def test_mcp_description_lists_the_guided_kinds(self):
@@ -153,10 +154,11 @@ class TestKindTable(unittest.TestCase):
                 ("所在", 10, BOTH, 1, False, True, False, False, True, None, HUMAN_AND_OBSERVED),
                 ("再開点", 0, BOTH, 1, False, False, False, False, True, None, frozenset({"human"})),
                 ("性向", 0, ("圓成實",), 2, False, True, True, False, True, None, HUMAN_AND_OBSERVED),
+                ("試行", 10, BOTH, 1, False, False, False, False, False, alaya._trial_form_note, frozenset({"observed"})),
             ],
         )
         guides = _head_guides()
-        self.assertEqual({k.name: k.guide for k in KINDS}, guides)
+        self.assertEqual({k.name: k.guide for k in KINDS}, {**guides, "試行": None})
         self.assertTrue(all(type(k) is KindSpec for k in KINDS))
         self.assertIs(type(KINDS), tuple)
 
@@ -172,8 +174,8 @@ class TestKindTable(unittest.TestCase):
             value = getattr(alaya, name)
             self.assertIs(type(value), tuple, name)
             self.assertEqual(value, expected, name)
-        self.assertEqual(alaya.SIMILARITY_MERGE_KINDS, alaya.VALID_KINDS)
-        self.assertEqual(alaya.GUIDED_KINDS, alaya.VALID_KINDS)
+        self.assertEqual(alaya.SIMILARITY_MERGE_KINDS, NAMES)
+        self.assertEqual(alaya.GUIDED_KINDS, NAMES)
 
     def test_membership_tests_do_not_raise_on_unhashable(self):
         # 今の `kind in ("所在", "性向")` は hash できない値でも False。tuple のまま (frozenset にしない)。
@@ -315,13 +317,13 @@ class TestKindTable(unittest.TestCase):
         self.assertEqual(out["enum"], list(NAMES) + ["仮種"])
         # 既存の 5 つの導出は HEAD の写しと等しい (6 つ目が足されるだけ)。
         self.assertEqual(out["valid"], list(NAMES))
-        self.assertEqual(out["limits"], {"決定": 10, "回避策": 10, "所在": 10, "再開点": 0, "性向": 0, "仮種": 1})
+        self.assertEqual(out["limits"], {"決定": 10, "回避策": 10, "所在": 10, "再開点": 0, "性向": 0, "試行": 10, "仮種": 1})
         self.assertEqual(
             out["classes"],
             {"決定": list(BOTH), "回避策": list(BOTH), "所在": list(BOTH), "再開点": list(BOTH),
-             "性向": ["圓成實"], "仮種": list(BOTH)},
+             "性向": ["圓成實"], "試行": list(BOTH), "仮種": list(BOTH)},
         )
-        self.assertEqual(out["needed"], [1, 1, 1, 1, 2, 1])
+        self.assertEqual(out["needed"], [1, 1, 1, 1, 2, 1, 1])
         self.assertEqual(out["decision"], "圓成實")
         self.assertEqual(out["seed_kinds"], ["仮種"])
         seed_id = out["seed_ids"][0]
@@ -485,7 +487,7 @@ class TestKindWindows(unittest.TestCase):
         self.assertEqual(
             got,
             {"決定": HUMAN_AND_OBSERVED, "回避策": HUMAN_AND_OBSERVED, "所在": HUMAN_AND_OBSERVED,
-             "再開点": frozenset({"human"}), "性向": HUMAN_AND_OBSERVED},
+             "再開点": frozenset({"human"}), "性向": HUMAN_AND_OBSERVED, "試行": frozenset({"observed"})},
         )
         for k in alaya.KINDS:
             self.assertIs(type(k.windows), frozenset, k.name)

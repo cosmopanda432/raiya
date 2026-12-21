@@ -843,7 +843,7 @@ class TestConsolidatedMemoryFacade(unittest.TestCase):
         self.assertEqual(list(items["properties"]), order)
         self.assertEqual(items["required"], order)
         props = items["properties"]
-        self.assertEqual(props["kind"]["enum"], list(alaya.VALID_KINDS))
+        self.assertEqual(props["kind"]["enum"], ["決定", "回避策", "所在", "再開点", "性向"])
         self.assertEqual(props["action"]["enum"], list(alaya.VALID_ACTIONS))
         self.assertEqual(props["polarity"]["enum"], list(alaya.VALID_POLARITIES))
         self.assertEqual(props["target_id"]["type"], ["integer", "null"])
