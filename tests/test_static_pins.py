@@ -488,6 +488,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         "AlayaStore._plant_seed",
         "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
         "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection", "_is_observed_window",
+        "_kind_window_refusal",
     )
     # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。
     PROPOSAL_NAMES = ("proposal", "narrowed")
@@ -4469,7 +4470,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
             ("KindSpec", "germination_conditions", ": int"), ("KindSpec", "guide", ": typing.Optional[str]"),
             ("KindSpec", "index_classes", ": typing.Tuple[str, ...]"), ("KindSpec", "index_limit", ": int"),
             ("KindSpec", "name", ": str"), ("KindSpec", "settled_match", ": bool"), ("KindSpec", "similarity_merge", ": bool"),
-            ("KindSpec", "user_form", ": bool"), ("KindSpec", "user_span_form", ": bool"),
+            ("KindSpec", "user_form", ": bool"), ("KindSpec", "user_span_form", ": bool"), ("KindSpec", "windows", ": typing.FrozenSet[str]"),
         ],
         # Settings: NamedTuple の欄 (注釈だけ)。呼び出し 1 回ぶんの設定で、`_settings` が毎回作る。
         "backend.py": [

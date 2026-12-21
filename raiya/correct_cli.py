@@ -23,7 +23,7 @@ import os
 import sys
 
 from . import config
-from .alaya import VALID_KINDS, VALID_POLARITIES
+from .alaya import HUMAN_KINDS, VALID_POLARITIES
 from .engine import MemoryEngine, StateNeedsMigration, StateUnreadable, WithdrawalRefused, resolve_state_dir
 from .storage import state_status
 from .inspect_cli import _esc, _print_ledger_warning  # 記録された文字列の端末出力用 (inspect と同じ。inspect_cli は backend を読まない)
@@ -59,7 +59,7 @@ def _build_parser():
     replace = sub.add_parser("replace", help="種子を取り下げ、代わりの種子を植える")
     _common(replace, True)
     replace.add_argument("--new-content", required=True)
-    replace.add_argument("--new-kind", required=True, choices=VALID_KINDS)
+    replace.add_argument("--new-kind", required=True, choices=HUMAN_KINDS)
     replace.add_argument("--new-condition", dest="new_conditions", action="append", required=True, default=[], metavar="W")
     replace.add_argument("--new-span", dest="new_spans", action="append", required=True, default=[], metavar="S")
     replace.add_argument("--window-ledger-id", dest="window_ledger_ids", action="append", type=int, default=None, metavar="N",

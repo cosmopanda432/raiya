@@ -101,6 +101,7 @@ class KindSpec(typing.NamedTuple):
     echo_new_guard: bool                         # R'-new の対象
     similarity_merge: bool                       # target の無い提案を類似で既存の種子へ併合するか
     form_rule: typing.Optional[typing.Callable]  # 種類だけの門の関数 (grounded_spans, window) -> Optional[str]。None = 無し
+    windows: typing.FrozenSet[str]               # 植えてよい窓 (WINDOW_HUMAN = 人との往復・WINDOW_OBSERVED = 観測の往復)
 
 
 # 記憶の単位 (spec §3.2)。並びは索引の並び順にもなる (kind → クラス → 強度降順)。
@@ -121,6 +122,7 @@ KINDS = (
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
         similarity_merge=True, form_rule=None,
+        windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="回避策",
@@ -132,18 +134,21 @@ KINDS = (
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
         similarity_merge=True, form_rule=None,
+        windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="所在", guide="何がどこにあるか (リポジトリの外にある・探しにくいもの)。",
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=False, user_span_form=True, settled_match=False, echo_new_guard=False,
         similarity_merge=True, form_rule=None,
+        windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="再開点", guide="中断時点と次の一手。",
         index_limit=0, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
         similarity_merge=True, form_rule=None,
+        windows=frozenset({"human"}),
     ),
     KindSpec(
         name="性向", guide="持続する好み・方針。",
@@ -151,6 +156,7 @@ KINDS = (
         germination_conditions=DISPOSITION_GERMINATION_CONDITIONS,
         user_form=False, user_span_form=True, settled_match=True, echo_new_guard=False,
         similarity_merge=True, form_rule=None,
+        windows=frozenset({"human", "observed"}),
     ),
 )
 
@@ -163,6 +169,12 @@ def kind_spec(name):
     return None
 
 
+# 窓の名 (`KindSpec.windows` の要素) と、その窓を理由の文で言う名 (組の組。dict にしない)。
+WINDOW_HUMAN = "human"
+WINDOW_OBSERVED = "observed"
+WINDOW_NAMES = ((WINDOW_HUMAN, "人との往復"), (WINDOW_OBSERVED, "観測の往復"))
+KIND_WINDOW_REFUSED = "kind {} は{}の窓では植えない"
+
 # 表から導く眺め (名前は今までどおり)。所属の集合は tuple (list など hash できない値でも `in` が False を返す)。
 VALID_KINDS = tuple(k.name for k in KINDS)
 GUIDED_KINDS = tuple(k.name for k in KINDS if k.guide is not None)   # 人の窓の指示文・スキーマの enum に出す kind
@@ -171,6 +183,7 @@ USER_SPAN_FORM_KINDS = tuple(k.name for k in KINDS if k.user_span_form)
 SETTLED_MATCH_KINDS = tuple(k.name for k in KINDS if k.settled_match)
 ECHO_NEW_GUARD_KINDS = tuple(k.name for k in KINDS if k.echo_new_guard)
 SIMILARITY_MERGE_KINDS = tuple(k.name for k in KINDS if k.similarity_merge)
+HUMAN_KINDS = tuple(k.name for k in KINDS if WINDOW_HUMAN in k.windows)   # 人との往復の窓で植えてよい kind (raiya-correct の --new-kind の選択肢)
 # 形の検査 (spec §4.3): 価値の判定も LLM に任せず、決定論の文字列検査で切る。
 # 決定 の形 (却下側の印 or 断定の形) の検査は `_resolve_kind`。却下側の印は「必須」ではなく (i) の一方
 # (旧「両側必須」§11.6 は 2026-10-30-decision-without-rejection §7 U で改訂)。全言語の和集合 (marker-table spec)
@@ -367,7 +380,7 @@ PLACE_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 所在 は user の逐語に path
 DISPOSITION_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 性向 は user の逐語に好みの印か縁が要る"
 CONDITION_FROM_OTHER_SESSION = "縁が span と別の座 (session) の往復にしか接地していないため、別々の座の言を貼り合わせた提案は植えない"
 OBSERVATION_SPAN_REQUIRED = "観測の窓: span のどれも観測の本文に逐語一致しないため却下"
-OBSERVED_NO_RESUME = "観測の窓: 再開点 は植えない (人のセッションの中断点を置き換えない)"
+OBSERVED_NO_RESUME = "kind 再開点 は観測の往復の窓では植えない"   # = KIND_WINDOW_REFUSED.format("再開点", "観測の往復") (等しさは tests/test_kind_registry.py が見る)
 OBSERVED_WORKAROUND_NEEDS_PAIR = "観測の窓の 回避策 は assistant の span (行い) と観測の span (結果) の対が要る: 性向 として受理"
 
 
@@ -516,13 +529,15 @@ def plant_precheck(window, proposal, seeds=None, exclude_id=None):
     """提案が `imprint` で植わる (新規 / 併合 / 再開点の置換) かの事前検査。純関数・何も書かない。
 
     `imprint` と同じ規則だけを同じ順に再利用する (新しい規則は足さない): 三性ゲート
-    (`sansho.evaluate_proposal`) -> kind の形の検査 (`_resolve_kind`) -> project (`_window_project`)
+    (`sansho.evaluate_proposal`) -> 窓の検査 (生の kind を `_kind_window_refusal` で見る・`_resolve_kind` の前)
+    -> kind の形の検査 (`_resolve_kind`) -> project (`_window_project`)
     -> (`seeds` が渡されたとき) 再開点 の新規は 圓成實 のみ (#101 B)。
     `seeds` = 現在の種子の列 (読むだけ)。`exclude_id` = この呼び出しの直後に取り下げる種子 id
     (取り下げ後の状態で判定するため生きた種子から除く)。`seeds` が None なら B は検査しない (状態を見ない)。
     題の借用 (`TOPIC_BORROWED_NOTE`) も `_resolve_kind` が見る (人の置き換えの窓には `session_by_turn` が無く、`imprint` も渡さないので、両者の判定は同じ)。
     RP2b (#115) は写さない: この関数は人の置き換え (`replacement_for`) からしか呼ばれず、imprint 側が人の置き換えを除外するため
     (写すと「precheck が None ⇔ imprint が植える」が崩れる)。L も写さない。`_resolve_kind` は `allow_promotion=False` (imprint も置き換えでは昇格しない)。
+    窓の検査は生の kind だけを見て、読み替えた後の kind は見ない (imprint は見る)。人の窓で許さない種類へ読み替わる行を表に足すときは、ここにも後の検査を足す。
     植わるなら None、植わらないなら理由の日本語文。窓は呼び出し側がゲート用に整えたもの。"""
     window = sansho.as_window(window)
     decision = sansho.evaluate_proposal(proposal, window)
@@ -530,6 +545,9 @@ def plant_precheck(window, proposal, seeds=None, exclude_id=None):
         return decision["reason"]
     if decision["decision"] == "遍計所執":
         return "遍計所執 (接地しない提案): {}".format(decision["reason"])
+    refusal = _kind_window_refusal(proposal.get("kind") if isinstance(proposal, dict) else None, window)
+    if refusal is not None:
+        return refusal
     kind, kind_note = _resolve_kind(proposal, decision["spans"], decision["grounded_conditions"], window, allow_promotion=False)
     if kind is None:
         return kind_note
@@ -2713,6 +2731,20 @@ def _is_observed_window(window):
     return any(isinstance(t, sansho.ObservedTurn) for t in window)
 
 
+def _kind_window_refusal(kind, window):
+    """kind が窓で植えてよい種類か (C1)。植えてよければ None、いけなければ理由の文 (`KIND_WINDOW_REFUSED`)。純関数。
+    kind が None (欄なし) は `DEFAULT_KIND` として見る。表に無い kind・str でない kind は None (列挙の外の理由は `_resolve_kind` が言う)。
+    窓は `_is_observed_window` が真なら観測の往復、偽なら人との往復。"""
+    spec = kind_spec(DEFAULT_KIND if kind is None else kind)
+    if spec is None:
+        return None
+    key = WINDOW_OBSERVED if _is_observed_window(window) else WINDOW_HUMAN
+    if key in spec.windows:
+        return None
+    label = [text for name, text in WINDOW_NAMES if name == key][0]
+    return KIND_WINDOW_REFUSED.format(spec.name, label)
+
+
 def _collect_evidence(window, decision, life, rec):
     """段 4: 接地した span から証拠 (`evidence_entries`)・加算する強度 (`gained`)・project を取る。
     project が往復を跨げば却下を `rec` に書いて None。戻り値は `(evidence_entries, gained, project)`。
@@ -2806,6 +2838,11 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
         if decision is None:
             return None
 
+    # C1: 窓の検査。読み替えの前の字 (生の kind) で見る (読み替えると 性向 になって植わる提案を、観測の窓で通さない)。
+    refusal = _kind_window_refusal(proposal.get("kind") if isinstance(proposal, dict) else None, window)
+    if refusal is not None:
+        rec.reject(refusal)
+        return None
     # 形の検査 (改修5 §4.3): kind の読み替え/却下は決定論の文字列検査。身分 (sansho) の判定の後、
     # 接地した提案にだけ効く (列挙に無い kind は却下、決定/回避策/好みの形は 性向 に読み替え)。
     kind, kind_note = _resolve_kind(
@@ -2817,9 +2854,10 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
         return None
     if kind_note:
         rec.note(kind_note)
-    # O2: 観測の窓では 再開点 を植えない (人のセッションの中断点を置き換えない)。
-    if observed_window and kind == "再開点":
-        rec.reject(OBSERVED_NO_RESUME)
+    # C1: 読み替えた後の kind でも窓を見る (形の関数が別の種類に下げたとき、その種類が窓で許されるか)。
+    refusal = _kind_window_refusal(kind, window)
+    if refusal is not None:
+        rec.reject(refusal)
         return None
     # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
     # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。

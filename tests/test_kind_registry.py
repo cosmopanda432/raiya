@@ -21,6 +21,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)
 
 from raiya import alaya, engine, mcp_server  # noqa: E402
+from raiya.sansho import ObservedTurn, Turn  # noqa: E402
 
 # HEAD a602e92 の engine.KIND_GUIDE の字 (一字も変えない。x75・x76 が測った字)。
 HEAD_KIND_GUIDE = (
@@ -81,6 +82,7 @@ HEAD_SCHEMA = {
 
 NAMES = ("決定", "回避策", "所在", "再開点", "性向")
 BOTH = ("圓成實", "依他起")
+HUMAN_AND_OBSERVED = frozenset({"human", "observed"})
 
 
 def _head_guides():
@@ -135,22 +137,22 @@ class TestKindTable(unittest.TestCase):
             KindSpec._fields,
             (
                 "name", "guide", "index_limit", "index_classes", "germination_conditions", "user_form",
-                "user_span_form", "settled_match", "echo_new_guard", "similarity_merge", "form_rule",
+                "user_span_form", "settled_match", "echo_new_guard", "similarity_merge", "form_rule", "windows",
             ),
         )
         rows = [
             (k.name, k.index_limit, k.index_classes, k.germination_conditions, k.user_form, k.user_span_form,
-             k.settled_match, k.echo_new_guard, k.similarity_merge, k.form_rule)
+             k.settled_match, k.echo_new_guard, k.similarity_merge, k.form_rule, k.windows)
             for k in KINDS
         ]
         self.assertEqual(
             rows,
             [
-                ("決定", 10, BOTH, 1, True, False, True, True, True, None),
-                ("回避策", 10, BOTH, 1, True, False, True, True, True, None),
-                ("所在", 10, BOTH, 1, False, True, False, False, True, None),
-                ("再開点", 0, BOTH, 1, False, False, False, False, True, None),
-                ("性向", 0, ("圓成實",), 2, False, True, True, False, True, None),
+                ("決定", 10, BOTH, 1, True, False, True, True, True, None, HUMAN_AND_OBSERVED),
+                ("回避策", 10, BOTH, 1, True, False, True, True, True, None, HUMAN_AND_OBSERVED),
+                ("所在", 10, BOTH, 1, False, True, False, False, True, None, HUMAN_AND_OBSERVED),
+                ("再開点", 0, BOTH, 1, False, False, False, False, True, None, frozenset({"human"})),
+                ("性向", 0, ("圓成實",), 2, False, True, True, False, True, None, HUMAN_AND_OBSERVED),
             ],
         )
         guides = _head_guides()
@@ -198,7 +200,7 @@ class TestKindTable(unittest.TestCase):
         full = dict(
             name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=None,
+            similarity_merge=False, form_rule=None, windows=HUMAN_AND_OBSERVED,
         )
         KindSpec(**full)
         for field in full:
@@ -212,7 +214,7 @@ class TestKindTable(unittest.TestCase):
         return KindSpec(
             name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=rule,
+            similarity_merge=False, form_rule=rule, windows=HUMAN_AND_OBSERVED,
         )
 
     def test_form_rule_hook_demotes_a_fake_kind(self):
@@ -262,7 +264,7 @@ class TestKindTable(unittest.TestCase):
         row = (
             'KindSpec(name="仮種", guide="仮の説明。", index_limit=1, index_classes=("圓成實", "依他起"), '
             "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
-            "echo_new_guard=False, similarity_merge=True, form_rule=None),"
+            "echo_new_guard=False, similarity_merge=True, form_rule=None, windows=frozenset({'human', 'observed'})),"
         )
         lines.insert(end - 1, row)
         with open(path, "w", encoding="utf-8") as f:
@@ -362,7 +364,7 @@ class TestKindTable(unittest.TestCase):
                 end - 1,
                 'KindSpec(name="%s", guide=None, index_limit=1, index_classes=("圓成實", "依他起"), '
                 "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
-                "echo_new_guard=False, similarity_merge=%s, form_rule=None)," % (name, merge),
+                "echo_new_guard=False, similarity_merge=%s, form_rule=None, windows=frozenset({'human', 'observed'}))," % (name, merge),
             )
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -414,6 +416,211 @@ class TestKindTable(unittest.TestCase):
         self.assertEqual(sorted(s[1] for s in out["seeds_after"]), ["仮種A", "仮種B"])
 
 
+class TestKindWindows(unittest.TestCase):
+    """種類の表の `windows` 欄 (C1): 植えてよい窓。人の窓は今までどおり、観測の窓だけを欄で絞る。"""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"RAIYA_CONFIG": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_human_kinds_drops_an_observed_only_row(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        dst = os.path.join(tmp, "raiya")
+        shutil.copytree(os.path.join(REPO_ROOT, "raiya"), dst, ignore=shutil.ignore_patterns("__pycache__"))
+        path = os.path.join(dst, "alaya.py")
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        end = None
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KINDS" for t in node.targets):
+                end = node.value.end_lineno
+        self.assertIsNotNone(end, "KINDS の代入が見つからない")
+        lines = source.split("\n")
+        self.assertEqual(lines[end - 1].strip(), ")")
+        row = (
+            'KindSpec(name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), '
+            "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
+            "echo_new_guard=False, similarity_merge=False, form_rule=None, windows=frozenset({'observed'})),"
+        )
+        lines.insert(end - 1, row)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        code = "\n".join([
+            "import os, sys, json",
+            "sys.path.insert(0, %r)" % tmp,
+            "os.environ['RAIYA_CONFIG'] = ''",
+            "from raiya import alaya, correct_cli",
+            "out = {'in_kinds': [k.name for k in alaya.KINDS], 'human': list(alaya.HUMAN_KINDS)}",
+            "parser = correct_cli._build_parser()",
+            "sub = [a for a in parser._actions if hasattr(a, 'choices') and isinstance(a.choices, dict)][0]",
+            "act = [a for a in sub.choices['replace']._actions if '--new-kind' in a.option_strings][0]",
+            "out['choices'] = list(act.choices)",
+            "print(json.dumps(out, ensure_ascii=False))",
+        ])
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIn("仮種", out["in_kinds"])
+        self.assertEqual(out["human"], list(NAMES))
+        self.assertEqual(out["choices"], list(NAMES))
+
+    def _fake_only_observed(self, name="仮種", rule=None):
+        from raiya.alaya import KindSpec
+
+        return KindSpec(
+            name=name, guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
+            user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
+            similarity_merge=False, form_rule=rule, windows=frozenset({"observed"}),
+        )
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        return engine.MemoryEngine(state_dir=tmp, new_life=False)
+
+    def test_windows_of_the_five(self):
+        got = {k.name: k.windows for k in alaya.KINDS}
+        self.assertEqual(
+            got,
+            {"決定": HUMAN_AND_OBSERVED, "回避策": HUMAN_AND_OBSERVED, "所在": HUMAN_AND_OBSERVED,
+             "再開点": frozenset({"human"}), "性向": HUMAN_AND_OBSERVED},
+        )
+        for k in alaya.KINDS:
+            self.assertIs(type(k.windows), frozenset, k.name)
+
+    def test_guided_kinds_are_human_kinds(self):
+        for k in alaya.KINDS:
+            if k.guide is not None:
+                self.assertIn("human", k.windows, k.name)
+        for name in alaya.GUIDED_KINDS:
+            self.assertIn(name, alaya.HUMAN_KINDS)
+        self.assertIs(type(alaya.HUMAN_KINDS), tuple)
+        self.assertEqual(alaya.HUMAN_KINDS, NAMES)
+
+    def test_refusal_text_and_window_names(self):
+        self.assertEqual(alaya.WINDOW_HUMAN, "human")
+        self.assertEqual(alaya.WINDOW_OBSERVED, "observed")
+        self.assertEqual(alaya.KIND_WINDOW_REFUSED.format("再開点", "観測の往復"), "kind 再開点 は観測の往復の窓では植えない")
+        self.assertEqual(alaya.OBSERVED_NO_RESUME, alaya.KIND_WINDOW_REFUSED.format("再開点", "観測の往復"))
+        obs = [ObservedTurn("", "a", "b")]
+        self.assertEqual(alaya._kind_window_refusal("再開点", obs), alaya.OBSERVED_NO_RESUME)
+        self.assertIsNone(alaya._kind_window_refusal("再開点", [Turn("x", "")]))
+        for name in NAMES:
+            self.assertIsNone(alaya._kind_window_refusal(name, [Turn("x", "")]), name)
+        for name in ("決定", "回避策", "所在", "性向"):
+            self.assertIsNone(alaya._kind_window_refusal(name, obs), name)
+        with mock.patch.object(alaya, "KINDS", alaya.KINDS + (self._fake_only_observed(),)):
+            self.assertEqual(
+                alaya._kind_window_refusal("仮種", [Turn("x", "")]),
+                alaya.KIND_WINDOW_REFUSED.format("仮種", "人との往復"),
+            )
+            self.assertIsNone(alaya._kind_window_refusal("仮種", obs))
+
+    def test_fake_observed_only_kind_refused_in_human_window(self):
+        eng = self._engine()
+        prop = {"kind": "仮種", "action": "new", "content": "仮種 の話", "conditions": ["仮種"], "polarity": "無記",
+                "evidence": [{"source": "user", "span": "仮種 の話"}]}
+        with mock.patch.object(alaya, "KINDS", alaya.KINDS + (self._fake_only_observed(),)):
+            before = len(eng.alaya.list_seeds())
+            r = eng.imprint([Turn("仮種 の話 /tmp/a", "")], [prop], project="/tmp/proj")[0]
+            self.assertEqual(r["decision"], "reject", r)
+            self.assertIn(alaya.KIND_WINDOW_REFUSED.format("仮種", "人との往復"), r["reason"])
+            self.assertEqual(len(eng.alaya.list_seeds()), before)
+
+    def test_unknown_kind_still_gets_valid_kinds_reason(self):
+        human = [Turn("x", "")]
+        self.assertIsNone(alaya._kind_window_refusal("無い", human))
+        self.assertIsNone(alaya._kind_window_refusal(["決定"], human))
+        self.assertIsNone(alaya._kind_window_refusal(["決定"], [ObservedTurn("", "a", "b")]))
+        eng = self._engine()
+        prop = {"kind": "無い", "action": "new", "content": "x の話", "conditions": ["x"], "polarity": "無記",
+                "evidence": [{"source": "user", "span": "x の話"}]}
+        r = eng.imprint([Turn("x の話 /tmp/a", "")], [prop], project="/tmp/proj")[0]
+        self.assertEqual(r["decision"], "reject", r)
+        self.assertIn("VALID_KINDS", r["reason"])
+
+    def test_missing_kind_is_read_as_the_default_kind(self):
+        # kind が None (欄なし) は DEFAULT_KIND の行で見る: 表で 性向 の窓を絞れば、欄なしの提案も同じ窓で却下になる。
+        rows = tuple(
+            k._replace(windows=frozenset({"human"})) if k.name == alaya.DEFAULT_KIND else k for k in alaya.KINDS
+        )
+        obs = [ObservedTurn("", "a", "b")]
+        self.assertIsNone(alaya._kind_window_refusal(None, obs))
+        with mock.patch.object(alaya, "KINDS", rows):
+            self.assertEqual(
+                alaya._kind_window_refusal(None, obs), alaya.KIND_WINDOW_REFUSED.format(alaya.DEFAULT_KIND, "観測の往復")
+            )
+            self.assertIsNone(alaya._kind_window_refusal(None, [Turn("x", "")]))
+
+    def test_resume_point_refused_in_observed_window(self):
+        eng = self._engine()
+        turn = ObservedTurn("", "検査を流した", "NEXT: 設計書の見直し")
+        prop = {"kind": "再開点", "action": "new", "content": "次 = 設計書の見直し。", "conditions": ["設計書"],
+                "polarity": "無記", "evidence": [{"source": "assistant", "span": "NEXT: 設計書の見直し"}]}
+        r = eng.imprint([turn], [prop], project="/tmp/proj")[0]
+        self.assertEqual(r["decision"], "reject", r)
+        self.assertIn(alaya.OBSERVED_NO_RESUME, r["reason"])
+        self.assertEqual(eng.alaya.list_seeds(), [])
+
+    def test_raw_kind_is_checked_before_it_is_read_as_another_kind(self):
+        # 好みの文末の 再開点 は、読み替えると 性向 になって植わる。観測の窓では、読み替えの前の字で却下する。
+        eng = self._engine()
+        turn = ObservedTurn("", "検査を流した", "NEXT: 設計書の見直し")
+        content = "次 = 設計書の見直しをしてほしい。"
+        self.assertTrue(alaya._has_preference_suffix(content))
+        prop = {"kind": "再開点", "action": "new", "content": content, "conditions": ["設計書"],
+                "polarity": "無記", "evidence": [{"source": "assistant", "span": "NEXT: 設計書の見直し"}]}
+        r = eng.imprint([turn], [prop], project="/tmp/proj")[0]
+        self.assertEqual(r["decision"], "reject", r)
+        self.assertIn(alaya.OBSERVED_NO_RESUME, r["reason"])
+        self.assertEqual(eng.alaya.list_seeds(), [])
+
+    def test_read_as_kind_is_checked_after_the_reading(self):
+        # 生の kind (仮種) は観測の窓で許されるが、形の関数で 性向 に下がる。表で 性向 を人の窓だけにすれば、読み替えた後の kind で却下になる。
+        eng = self._engine()
+        from raiya.alaya import KindSpec
+
+        fake = KindSpec(
+            name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
+            user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
+            similarity_merge=False, form_rule=lambda spans, window: "仮種 の形が無い", windows=HUMAN_AND_OBSERVED,
+        )
+        rows = tuple(
+            k._replace(windows=frozenset({"human"})) if k.name == alaya.DEFAULT_KIND else k for k in alaya.KINDS
+        ) + (fake,)
+        turn = ObservedTurn("", "検査を流した", "wrote /tmp/x/out.csv")
+        prop = {"kind": "仮種", "action": "new", "content": "出力は /tmp/x/out.csv", "conditions": ["out.csv"],
+                "polarity": "無記", "evidence": [{"source": "assistant", "span": "/tmp/x/out.csv"}]}
+        with mock.patch.object(alaya, "KINDS", rows):
+            r = eng.imprint([turn], [prop], project="/tmp/proj")[0]
+        self.assertEqual(r["decision"], "reject", r)
+        self.assertIn(alaya.KIND_WINDOW_REFUSED.format(alaya.DEFAULT_KIND, "観測の往復"), r["reason"])
+        self.assertEqual(eng.alaya.list_seeds(), [])
+
+    def test_plant_precheck_refuses_a_kind_the_human_window_does_not_allow(self):
+        window = [Turn("仮種 の話 /tmp/a", "")]
+        prop = {"kind": "仮種", "action": "new", "content": "仮種 の話", "conditions": ["仮種"], "polarity": "無記",
+                "evidence": [{"source": "user", "span": "仮種 の話"}]}
+        with mock.patch.object(alaya, "KINDS", alaya.KINDS + (self._fake_only_observed(),)):
+            reason = alaya.plant_precheck(window, prop)
+        self.assertEqual(reason, alaya.KIND_WINDOW_REFUSED.format("仮種", "人との往復"))
+        # 人の窓で許す種類は、これまでどおり None (植わる)。
+        ok = dict(prop, kind="所在")
+        self.assertIsNone(alaya.plant_precheck(window, ok))
+
+    def test_correct_cli_choices_are_human_kinds(self):
+        from raiya import correct_cli
+
+        parser = correct_cli._build_parser()
+        sub = [a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction"][0]
+        replace = sub.choices["replace"]
+        action = [a for a in replace._actions if "--new-kind" in a.option_strings][0]
+        self.assertEqual(tuple(action.choices), alaya.HUMAN_KINDS)
+        self.assertEqual(tuple(action.choices), NAMES)
+
+
 # 表 EXPECTED_KIND_LITERAL_SITES: 今の raiya/ の関数の中にある、kind の字 (VALID_KINDS のどれかと等しい str 定数) の所。
 # 行は (ファイル, 囲む関数の名, 字, 回数, 注)。注の「§5.5 ○○」は設計書 §5.5 の表の行 (種類) と中身の分け。
 # 新しい普通の種類は、ここに行を増やさないのが正しい。行が増える・減る・回数が変わるときは、この表を見て直す。
@@ -456,7 +663,6 @@ _KIND_LITERAL_SITE_ROWS = (
     ("alaya.py", "_germination_verdicts", "再開点", 1, "§5.5 再開点: 発芽しない"),
     ("alaya.py", "resume_point", "再開点", 1, "§5.5 再開点: resume_point"),
     ("alaya.py", "_form_rejection", "再開点", 1, "§5.5 再開点: RP2b"),
-    ("alaya.py", "_read_proposal", "再開点", 1, "入口書 §5.3 O2: 観測の窓では 再開点 を植えない"),
     ("alaya.py", "_twin_applies", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (双子照合)"),
     ("alaya.py", "_choose_target", "再開点", 1, "§5.5 再開点: 1 件の特則"),
     ("alaya.py", "_supersede_target", "再開点", 3, "§5.5 再開点: §3.2 (ii) の否定 (supersede の守り 3)"),
