@@ -368,6 +368,7 @@ DISPOSITION_NEEDS_FORM_IN_USER_SPAN = "圓成實 の 性向 は user の逐語�
 CONDITION_FROM_OTHER_SESSION = "縁が span と別の座 (session) の往復にしか接地していないため、別々の座の言を貼り合わせた提案は植えない"
 OBSERVATION_SPAN_REQUIRED = "観測の窓: span のどれも観測の本文に逐語一致しないため却下"
 OBSERVED_NO_RESUME = "観測の窓: 再開点 は植えない (人のセッションの中断点を置き換えない)"
+OBSERVED_WORKAROUND_NEEDS_PAIR = "観測の窓の 回避策 は assistant の span (行い) と観測の span (結果) の対が要る: 性向 として受理"
 
 
 def _is_locator_token(tok):
@@ -950,7 +951,29 @@ def _workaround_form_note(span_results, window=None):
     spec 2026-10-29-workaround-entry-and-pair-design §1・§2。満たせば None、満たさなければ 性向 への注記。
     印は 圓成實 と判定された span (`sansho._n` 済み) にだけ当てる。content・evidence の source 欄・kind の
     自己申告は読まない。span の判定 (`sansho` 欄) が無い項目 (str) は 圓成實 と見なさない。
-    #134 W1: 入口は「訂正の入口 (対つき) **または** 自述の形 (`_self_stated_workaround`・`window` = ゲートの窓)」。自述の形を満たせば None。"""
+    #134 W1: 入口は「訂正の入口 (対つき) **または** 自述の形 (`_self_stated_workaround`・`window` = ゲートの窓)」。自述の形を満たせば None。
+    O3 (設計書 2026-12-14-loop-seed-entry-design §5.3): 観測の窓 (`_is_observed_window`) では、入口は対だけ (自述の形・訂正の入口は見ない)。
+    行い X = 判定が 依他起 で `observed` の鍵が無い span、結果 Y = `observed` が真の span。X・Y の正規化した字が互いに含まず、
+    X の往復 <= Y の往復 (どちらも int) の対があれば None、無ければ `OBSERVED_WORKAROUND_NEEDS_PAIR`。読むのはゲートの出力だけ。"""
+    if window is not None and _is_observed_window(window):
+        acts = []
+        results = []
+        for item in span_results:
+            text = _span_text(item)
+            if text is None or not isinstance(item, dict):
+                continue
+            entry = (sansho._n(text), item.get("turn_index"))
+            if item.get("observed"):
+                results.append(entry)
+            elif item.get("sansho") == "依他起":
+                acts.append(entry)
+        for x_text, x_idx in acts:
+            for y_text, y_idx in results:
+                if x_text == y_text or x_text in y_text or y_text in x_text:
+                    continue
+                if isinstance(x_idx, int) and isinstance(y_idx, int) and x_idx <= y_idx:
+                    return None
+        return OBSERVED_WORKAROUND_NEEDS_PAIR
     if _self_stated_workaround(span_results, window):
         return None
     items = []   # (正規化した span, 判定, turn_index) 重複は畳む
