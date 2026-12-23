@@ -306,8 +306,8 @@ class TestDormancyInRecall(_TmpCase):
     def test_dormant_seeds_do_not_use_index_cap(self):
         gone = [self.loc_seed(i, self.path("g{}.md".format(i))) for i in range(1, 11)]
         alive = [self.loc_seed(i, self.touch("a{}.md".format(i))) for i in range(11, 13)]
-        r = self.engine(gone + alive).recall("無関係", project=P)
-        self.assertEqual(_ids(r["index"]), [11, 12])
+        r = self.engine(alive + gone).recall("無関係", project=P)   # 休眠の 10 件は後に植わった側 = 上限を使うなら生きた 2 件が落ちる並び
+        self.assertEqual(_ids(r["index"]), [12, 11])
 
     def test_unfiltered_views(self):
         gone = self.path("gone.md")
@@ -406,18 +406,18 @@ class TestVerdictsArePure(_TmpCase):
 
 
 class TestTieOrder(_TmpCase):
-    def test_equal_seeds_come_out_in_id_order(self):
+    def test_equal_seeds_germinate_oldest_first_and_index_newest_first(self):
         seeds = [self.loc_seed(i, self.touch("t{}.md".format(i))) for i in (1, 2)]
         eng = self.engine(seeds)
         self.assertEqual(_ids(eng.explain_recall("資料", project=P)["seeds"]), [1, 2])
         # 発芽した種子は ③ に出ないので、索引の並びは発芽しない問いで見る。
-        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [1, 2])
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [2, 1])
 
     def test_supersede_style_content_change_does_not_move_rank(self):
         seeds = [self.loc_seed(i, self.touch("t{}.md".format(i))) for i in (1, 2)]
         seeds[0]["content"] = "資料は {} に移った。".format(self.touch("new.md"))
         r = self.engine(seeds).recall("無関係", project=P)  # 発芽した種子は ③ に出ないので発芽しない問いで見る
-        self.assertEqual(_ids(r["index"]), [1, 2])
+        self.assertEqual(_ids(r["index"]), [2, 1])
 
 
 class TestFixtureContentsHaveNoPaths(unittest.TestCase):

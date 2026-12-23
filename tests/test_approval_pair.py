@@ -1,4 +1,4 @@
-"""承認の対 (T1)・描画 (T3)・③ の関わり (T4)
+"""承認の対 (T1)・描画 (T3)・③ の関わり (spec 2026-12-23-index-relevance-design で T4 の例外は消した)
 (spec docs/superpowers/specs/2026-11-27-ratified-decision-design.md §3.3〜§3.5・§5)。
 
 LLM は呼ばない。テストは自分で作った `tempfile.mkdtemp` だけを作り、それだけを消す。
@@ -386,9 +386,10 @@ class TestApprovalPairRelevance(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.eng = MemoryEngine(state_dir=self.tmp)
 
-    def test_pair_seed_relevance_counts_assistant_span(self):
+    def test_pair_seed_relevance_counts_conditions_not_assistant_span(self):
         self.assertEqual(SQLITE_RUNS, {"sqlite"})
-        self.assertEqual(alaya._index_relevance(PAIR, SQLITE_RUNS), 6)
+        self.assertEqual(alaya._index_relevance(PAIR, SQLITE_RUNS), 0)
+        self.assertEqual(alaya._index_relevance(PAIR, {"データベース"}), 6)
 
     def test_non_pair_decision_ignores_assistant_span(self):
         seed = copy.deepcopy(PAIR)
@@ -405,17 +406,16 @@ class TestApprovalPairRelevance(unittest.TestCase):
         seed["sansho"] = "圓成實"
         self.assertEqual(alaya._index_relevance(seed, SQLITE_RUNS), 0)
 
-    def test_pair_seed_relevance_matches_naive_over_both_sources(self):
+    def test_pair_seed_relevance_matches_naive_over_user_and_conditions(self):
         rng = random.Random(1127)
         pool = [chr(c) for c in range(0x4e00, 0x4e00 + 12)] + list("アイウエKafkaabc01/") + ["々"]
         for _ in range(300):
             runs = alaya._input_runs(_rand_text(rng, rng.randint(5, 60), pool))
-            seed = {"kind": "決定", "sansho": "依他起", "evidences": [
+            seed = {"kind": "決定", "sansho": "依他起", "conditions": [_rand_text(rng, rng.randint(1, 8), pool)], "evidences": [
                 {"source": "user", "span": "GO"},
                 {"source": "assistant", "span": _rand_text(rng, rng.randint(5, 80), pool)},
             ]}
-            expected = _naive({"evidences": [dict(e, source="user") for e in seed["evidences"]]}, runs)
-            self.assertEqual(alaya._index_relevance(seed, runs), expected)
+            self.assertEqual(alaya._index_relevance(seed, runs), _naive(seed, runs))
 
     # --- store 経由 (explain_recall) ---
     def _plant(self, user, assistant, conds, content, kind="決定"):
@@ -445,19 +445,21 @@ class TestApprovalPairRelevance(unittest.TestCase):
 
     def test_pair_seed_reaches_index_over_unrelated_enjoujitsu(self):
         self._store_with_pair()
-        ids, r = self._index_ids("SQLite の件")
+        ids, r = self._index_ids("データ の件")   # 縁「データベース」の一部 (縁そのものだと発芽して ① に出る)
         self.assertEqual(ids[0], self.pair_id)
         self.assertEqual(r["seeds"], [])
+        ids, _ = self._index_ids("SQLite の件")   # assistant の span にしか無い語では届かない
+        self.assertNotIn(self.pair_id, ids)
 
     def test_unrelated_input_keeps_enjoujitsu_first(self):
         self._store_with_pair()
         ids, r = self._index_ids("メッセージキュー の件")
-        self.assertEqual(ids[0], self.enj[0])
+        self.assertEqual(ids[0], self.enj[-1])   # 関わりが同じ 圓成實 は後に植わったものが先
         self.assertNotIn(self.pair_id, ids)
         self.assertEqual(r["seeds"], [])
 
-    def test_general_word_lifts_pair_seed_over_shorter_match(self):
-        # 既知の限界 (index-reach 裁定 3 の例外): assistant の span は長いので、一般語だけで承認の対の種子が関わりの正の種子を抜く
+    def test_general_word_in_assistant_span_does_not_lift_pair_seed(self):
+        # assistant の span は読まないので、そこの一般語では承認の対の種子が関わりの正の種子を抜かない
         enj = self._plant("ファイル は A方式 にする", "", ["A方式"], "ファイルは A方式")["id"]
         self._plant("メッセージキュー は語01 にする", "", ["語01"], "キューは語01")
         w = [LedgerTurn(user_text="どうしますか", assistant_text="推奨: ファイルの修正は案3 で行う。データベース更新も含む。", id=1, project=PROJ),
@@ -468,7 +470,7 @@ class TestApprovalPairRelevance(unittest.TestCase):
         pair = r[0]["seed"]
         self.assertEqual(pair["sansho"], "依他起")
         ids, _ = self._index_ids("ファイル を修正")
-        self.assertLess(ids.index(pair["id"]), ids.index(enj))
+        self.assertLess(ids.index(enj), ids.index(pair["id"]))
 
 
 class TestApprovalNegation(_Base):
@@ -525,7 +527,8 @@ class TestApprovalNegation(_Base):
         self.assertNotIn(APPROVAL_PAIR_NOTE, r["reason"])
         self.assertFalse(alaya.approval_only(seed))
         self.assertFalse(manas._render_seed_line(seed).startswith("- 決定(承認)"))
-        self.assertEqual(alaya._index_relevance(seed, {"sqlite"}), 0)
+        self.assertEqual(alaya._index_relevance(seed, {"推奨"}), 0)   # 推奨は assistant の span にだけ在る
+        self.assertEqual(alaya._index_relevance(seed, {"sqlite"}), 6)   # 縁は読む
 
     def test_rejection_turn_not_rendered_as_approval(self):
         seed = _seed("決定", "依他起", [_ev("assistant", "推奨: 案2 で Redis を使う。", 1), _ev("user", "推奨でなく案3", 2)],

@@ -1343,7 +1343,7 @@ def _topic_bodies(spans, window, session_by_turn=None, user_side=True):
 
 
 def _is_approval_text(text):
-    """承認の語の短い往復か (spec 2026-11-27-ratified-decision-design §3.3・T1/T3/T4 が共有)。`n = sansho._n(text).strip()` が、
+    """承認の語の短い往復か (spec 2026-11-27-ratified-decision-design §3.3・T1/T3 と ③ の関わり (`_without_approval`) が共有)。`n = sansho._n(text).strip()` が、
     空でなく・`APPROVAL_TURN_MAX_CHARS` 字以下で・承認の語を含み・訂正の印も好みの印も含まず、承認の語を取り除いた残りに
     ASCII の英字が無いとき真 (`go back`・`no go`・「shipper GO」を外す)。本文に ASCII でない承認の語が在るときだけ、相伴語 (「ok」・
     `APPROVAL_COMPANION_MARKERS`) を残りの検査から除く (「推奨でOK」は真、単独の「ok」「推奨でgook」「推奨でOK build」は偽。Issue #22 R7・`_strip_approval_words`)。純関数。"""
@@ -1362,10 +1362,11 @@ def _is_approval_text(text):
     return not any("a" <= c <= "z" for c in rest)
 
 
-def _strip_approval_words(n):
-    """正規化済みの本文 `n` を `_marker_fold` し、承認の語を取り除いた残りを返す (`_is_approval_text` と `_approval_span_restates` が共有)。
+def _strip_approval_words(n, sep=""):
+    """正規化済みの本文 `n` を `_marker_fold` し、承認の語を取り除いた残りを返す (`_is_approval_text`・`_approval_span_restates`・`_without_approval` が共有)。
     本文に ASCII でない承認の語 (「推奨で」「推奨どおり」) が在るときだけ、先に **元の本文の上で** 相伴語 (`APPROVAL_COMPANION_MARKERS`・「ok」) を
-    ASCII の語の境つきで取り除く (Issue #22 R7)。承認の語を先に取り除くと「推奨でgook」の「ok」が境を得てしまうので、この順にする。"""
+    ASCII の語の境つきで取り除く (Issue #22 R7)。承認の語を先に取り除くと「推奨でgook」の「ok」が境を得てしまうので、この順にする。
+    取り除いた所には `sep` を置く (既定の "" は前後がつながる = 承認の判定の形。連なりを取る `_without_approval` は区切りを渡す)。"""
     rest = _marker_fold(n)
     approvals = [_marker_fold(m) for m in APPROVAL_MARKERS]
     if any(not m.isascii() for m in approvals if m and m in rest):
@@ -1381,9 +1382,9 @@ def _strip_approval_words(n):
                     cut.append((i, j))
                 i = rest.find(fc, i + 1)
         for i, j in sorted(cut, reverse=True):
-            rest = rest[:i] + rest[j:]
+            rest = rest[:i] + sep + rest[j:]
     for m in approvals:
-        rest = rest.replace(m, "")
+        rest = rest.replace(m, sep)
     return rest
 
 
@@ -2083,7 +2084,7 @@ def _approval_span_restates(span, conditions):
 
 
 def approval_only(seed):
-    """承認の対の 決定 の種子か (spec 2026-11-27-ratified-decision-design §3.5・T3/T4 が共有)。読み時の派生・純関数 (evidences だけを読み、何も書かない)。
+    """承認の対の 決定 の種子か (spec 2026-11-27-ratified-decision-design §3.5・T3 の描画が使う)。読み時の派生・純関数 (evidences だけを読み、何も書かない)。
     kind が 決定 で、sansho が 依他起 で (圓成實 は対象外 = 受領書の fixture #36 の形)、source == "assistant" で span が空でない str の evidence があり、
     種子の全 user span (`_is_user_span_evidence`) が 1 本以上あって、どれも承認で (`_is_approval_text` か `_approval_text_with_rest` (縁 = 種子の縁)・Issue #25)、かつ種子の縁を言い直していない (`_approval_span_restates`・T5 (a)) とき真。
     承認の対は言い直しの無い許可だけを受けるので、中身のある user の span を 1 本でも持つ種子は偽。"""
@@ -2462,34 +2463,38 @@ def _is_user_span_evidence(evidence):
     )
 
 
+def _without_approval(text):
+    """③ の関わりで測る本文: 承認だけの言 (`_is_approval_text`) なら承認の語を除いた残り、それ以外は text のまま (str でないものもそのまま)。
+    入力と種子の user の span の両側に当てる (spec 2026-12-23-index-relevance-design R1)。純関数。
+    除いた所には「。」を置き、前後の語が 1 つの連なりにならないようにする (空白や改行は `sansho._n` が CJK の字の隣で落とすので使えない)。"""
+    return _strip_approval_words(sansho._n(text), sep="。") if _is_approval_text(text) else text
+
+
 def _index_relevance(seed, runs, lengths=None, index=None):
     """索引の「今の入力との関わり」(純粋・大きいほど関わる)。`runs` (= `_input_runs`) のうち、種子の user の span
-    (`_is_user_span_evidence`、`sansho._n(..).lower()`) のどれかに「現前」するものの字数の和 (同じ連なりは 1 回)。現前 =
-    非 ASCII の連なりは部分文字列として在ること、ASCII の連なりは span の片の語頭 (片の先頭か `-./_` の直後) に在ること
-    (8d・T2。`_occurs_as_word` と同じ規則で、右は見ない)。assistant の span・content・縁は読まない。**例外 (T4・spec 2026-11-27-ratified-decision-design §3.5)**: 承認の対の種子 (`approval_only`) だけは assistant の span も同じ切り方で読む。`runs` が空なら 0。
+    (`_is_user_span_evidence`。承認だけの言は `_without_approval` の残り) か縁 (`seed_conditions`) のどれかに「現前」するものの
+    字数の和 (同じ連なりは 1 回。spec 2026-12-23-index-relevance-design R1)。現前 =
+    非 ASCII の連なりは部分文字列として在ること、ASCII の連なりは本文の片の語頭 (片の先頭か `-./_` の直後) に在ること
+    (8d・T2。`_occurs_as_word` と同じ規則で、右は見ない)。assistant の span と content は読まない。kind・クラスによる例外は無い。`runs` が空なら 0。
     `index` は呼び手が 1 回の想起で 1 度だけ `_run_index(runs)` で作って渡す (`runs` は `_input_runs` の出力であること。`_run_index` の前提)。
     None なら呼び出しごとに作り直す (遅い。種子の数だけ索引を作るので、直接呼びやテスト向け)。
     計算量: 入力の連なりは 1 回の想起で 1 度だけ `_RunIndex` にし (`index`、None なら `runs` から作る。`lengths` は互換のため受けるが読まない)、
-    span を入力と同じ切り方で組に分けて、ASCII の片は語の鍵 (区切りを含まない連なりは語の先頭 3 字、区切り入りの連なりは最初の語) ごとの
+    本文 (span と縁) を入力と同じ切り方で組に分けて、ASCII の片は語の鍵 (区切りを含まない連なりは語の先頭 3 字、区切り入りの連なりは最初の語) ごとの
     長さで引くか、費用の安いときだけ連なりごとに片を走査する (費用は片の長さ込みで比べる)。非 ASCII の片は先頭 2 字の鍵ごとの長さで引くか、費用の安いときだけ
     連なりごとに片を走査する。"""
     if not runs:
         return 0
     evidences = seed.get("evidences")
     if not isinstance(evidences, (list, tuple)):
-        return 0
+        evidences = ()
+    texts = [_without_approval(e["span"]) for e in evidences if _is_user_span_evidence(e)]
+    texts += seed_conditions(seed)
     if index is None:
         index = _run_index(runs)
     lengths = index.lengths
     hit = set()
-    paired = approval_only(seed)   # T4: 承認の対の種子だけ assistant の span も読む (user の span は承認の語だけで関わりがほぼ 0 になるため)
-    for e in evidences:
-        if not (
-            _is_user_span_evidence(e)
-            or (paired and e.get("source") == "assistant" and isinstance(e.get("span"), str) and bool(e.get("span")))
-        ):
-            continue
-        for piece in _run_groups(e["span"]):
+    for text in texts:
+        for piece in _run_groups(text):
             n = len(piece)
             if not lengths or lengths[0] > n or len(hit) >= len(runs):
                 continue
@@ -3452,7 +3457,9 @@ class AlayaStore:
         `[(seed, group 番号 or None)]`・③ の順)・total (limit 前の項目数)。状態は変えない。
         `shadows` / `grouping` (= `(groups, by_seed, members_of)`) は `_circle_verdicts` が 1 回だけ計算して渡す。
         `input_text` (今の入力だけ・省略可) があれば、並びは kind → 入力との関わり (`_index_relevance`、多いほど先) →
-        クラス → 強度降順 → 倉庫の順 (index-reach spec §7、#106)。None / 連なりが空なら従来の並びと完全に同じ。"""
+        クラス → 強度降順 (index-reach spec §7、#106)。None / 連なりが空なら関わりを飛ばした kind → クラス → 強度降順。
+        どちらも同点は後に植わったもの (倉庫の順で後ろ) が先 (spec 2026-12-23-index-relevance-design R2)。承認だけの入力は
+        承認の語を除いた残りで測る (`_without_approval`)。"""
         seeds = self.state["seeds"]
         limits = self._kind_limits(include_dispositions)
         if shadows is None:
@@ -3535,7 +3542,7 @@ class AlayaStore:
                     rep = m
             if rep is not None:
                 candidates.append((rep, gi))
-        runs = _input_runs(input_text)
+        runs = _input_runs(_without_approval(input_text))
         if runs:
             index = _run_index(runs)   # 1 回だけ作る (この呼び出しの中だけの局所の値。保存しない)
             relevance = {}   # この呼び出しの中だけ (id(seed) → 関わり。保存しない): 並べ替えと over の並べ直しで使い回す
@@ -3549,7 +3556,7 @@ class AlayaStore:
         else:
             def order_key(pair):
                 return _index_sort_key(pair[0])
-        candidates.sort(key=lambda pair: (order_key(pair), pos[id(pair[0])]))
+        candidates.sort(key=lambda pair: (order_key(pair), -pos[id(pair[0])]))   # 同点は後に植わったものが先
         taken = {}
         picked = []
         capped = []
@@ -3561,7 +3568,7 @@ class AlayaStore:
             taken[kind] = taken.get(kind, 0) + 1
             picked.append(pair)
         included = picked[:limit]
-        over = sorted(picked[len(included):] + capped, key=order_key)
+        over = sorted(picked[len(included):] + capped, key=order_key)   # 安定ソート: 同点は上の並び (新しい順) のまま
         verdicts = [(seed, True, None) for seed, _ in included]
         verdicts += [(seed, False, INDEX_REASON_MAX) for seed, _ in over]
         verdicts += [(slot[0], False, slot[1]) for slot in slots if slot[1] is not None]
@@ -3637,7 +3644,7 @@ class AlayaStore:
         `purpose="inject"`: kind ごとの上限 (INDEX_KIND_LIMITS)・kind 別の許可クラス。再開点と
         性向は上限 0 = 載らない。`include_dispositions=True` (従来動作) なら性向 (圓成實) も載る。
         `purpose="consolidate"`: 全 kind・全クラスを `limit` まで。
-        順序 = kind → クラス → 強度降順。
+        順序 = kind → クラス → 強度降順。同点は inject が後に植わったもの先、consolidate が倉庫の順。
         """
         return [
             copy.deepcopy(seed)

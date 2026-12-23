@@ -64,7 +64,7 @@ class TestInputRuns(unittest.TestCase):
 
 
 class TestRelevance(unittest.TestCase):
-    def test_reads_user_span_only_and_counts_each_run_once(self):
+    def test_reads_user_span_not_assistant_and_counts_each_run_once(self):
         seed = {"content": "メッセージキュー", "conditions": ["メッセージキュー"], "evidences": [
             {"source": "assistant", "span": "メッセージキュー"},
             {"source": "user", "span": "メッセージキューは Kafka"},
@@ -77,8 +77,11 @@ class TestRelevance(unittest.TestCase):
 
 
 def _naive(seed, runs):
-    spans = [alaya.sansho._n(e["span"]).lower() for e in seed.get("evidences") or []
-             if alaya._is_user_span_evidence(e)]
+    """素朴な定義: user の span (承認だけの言は承認の語を除いた残り) と縁のどれかに現前する連なりの字数の和。"""
+    texts = [e["span"] for e in seed.get("evidences") or [] if alaya._is_user_span_evidence(e)]
+    texts = [alaya._strip_approval_words(alaya.sansho._n(t)) if alaya._is_approval_text(t) else t for t in texts]
+    texts += [c for c in seed.get("conditions") or [] if isinstance(c, str)]
+    spans = [alaya.sansho._n(t).lower() for t in texts]
     return sum(len(r) for r in runs if any(alaya._occurs_as_word(r, sp) for sp in spans))
 
 
@@ -98,11 +101,13 @@ class TestRelevanceEquivalenceAndOldShapes(unittest.TestCase):
     def test_matches_naive_on_random_fixture(self):
         rng = random.Random(106)
         for _ in range(300):
-            runs = alaya._input_runs(_rand_text(rng, rng.randint(5, 60), self.POOL))
-            seed = {"evidences": [
+            # 「推奨で」は承認だけの言 (user の span) と、入力にも混ざりうる連なり
+            runs = alaya._input_runs(_rand_text(rng, rng.randint(5, 60), self.POOL) + rng.choice(["", " 推奨"]))
+            seed = {"conditions": [_rand_text(rng, rng.randint(1, 8), self.POOL) for _ in range(rng.randint(0, 3))],
+                    "evidences": [
                 {"source": "user", "span": _rand_text(rng, rng.randint(5, 80), self.POOL)},
                 {"source": "assistant", "span": _rand_text(rng, 40, self.POOL)},
-                {"source": "user", "span": _rand_text(rng, rng.randint(5, 40), self.POOL)},
+                {"source": "user", "span": rng.choice(["推奨でGO", _rand_text(rng, rng.randint(5, 40), self.POOL)])},
             ]}
             self.assertEqual(alaya._index_relevance(seed, runs), _naive(seed, runs))
 
@@ -191,7 +196,7 @@ class _Base(unittest.TestCase):
 
 class TestReach(_Base):
     def test_topic_word_input_puts_target_first(self):
-        for mq_pos in (2, 14, 39):
+        for mq_pos in (0, 14, 39):
             with self.subTest(mq_pos=mq_pos):
                 tmp = tempfile.mkdtemp(prefix="idxreach_")
                 self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -200,7 +205,7 @@ class TestReach(_Base):
                 self.assertEqual(self.index_ids(Q)[0], target)
 
     def test_common_word_plus_topic_still_reaches(self):
-        target = self.forty(39)
+        target = self.forty(0)
         ids = self.index_ids("メッセージキューは却下した？")
         self.assertEqual(ids[0], target)
 
@@ -210,20 +215,22 @@ class TestReach(_Base):
         self.assertEqual(self.index_ids("何を決めたっけ？"), today)
         seeds = self.eng.alaya.state["seeds"]
         expected = [s["id"] for _, s in sorted(
-            ((alaya._index_sort_key(s), i), s) for i, s in enumerate(seeds))][:alaya.INDEX_KIND_LIMITS["決定"]]
+            ((alaya._index_sort_key(s), -i), s) for i, s in enumerate(seeds))][:alaya.INDEX_KIND_LIMITS["決定"]]
         for kw in ({}, {"input_text": None}, {"input_text": "何を決めたっけ？"}):
             plan = self.eng.alaya._inject_index_plan(PROJ, True, alaya.INDEX_MAX, frozenset(), **kw)
             self.assertEqual([s["id"] for s, _ in plan["entries"]], expected, kw)
 
-    def test_words_only_in_assistant_content_or_conditions_do_not_move(self):
+    def test_words_only_in_assistant_or_content_do_not_move_but_conditions_do(self):
+        # ゼータ題は content と assistant の発言にだけ、イプシロン題は縁にだけ在る (どちらも user の span には無い)。倉庫の先頭に置く
+        target = self.plant("案99は Z99案 にする。W99案 は却下。", ["Z99案", "W99案", "イプシロン題"], content="ゼータ題を採用",
+                            assistant="ゼータ題の件ですね。イプシロン題も。")
         for i in range(3):
             self.plant("案{:02d}は X{:02d}案 にする。Y{:02d}案 は却下。".format(i, i, i), ["X%02d案" % i, "Y%02d案" % i])
-        # 題の語 (ゼータ題) が user の span に無く、content・縁・assistant の発言にだけ在る種子
-        self.plant("案99は Z99案 にする。W99案 は却下。", ["Z99案", "W99案", "ゼータ題"], content="ゼータ題を採用",
-                   assistant="ゼータ題の件ですね。")
         order = lambda text: [s["id"] for s, _ in self.eng.alaya._inject_index_plan(
             PROJ, True, alaya.INDEX_MAX, frozenset(), input_text=text)["entries"]]
         self.assertEqual(order("ゼータ題は？"), order(None))
+        self.assertEqual(order(None)[-1], target)
+        self.assertEqual(order("イプシロン題は？")[0], target)
 
     def test_class_above_relevance_inside_kind_and_kind_not_crossed(self):
         # 同 kind 内: 関わる 依他起 (関わり 大) が無関係な 圓成實 より先
@@ -249,12 +256,12 @@ class TestReach(_Base):
 
 class TestScriptBoundaryAndContext(_Base):
     def test_mixed_script_inputs_reach_target(self):
-        target = self.forty(39, target_conds=["RabbitMQ"])
+        target = self.forty(0, target_conds=["RabbitMQ"])
         for q in ("Kafka メッセージキューは？", "メッセージキュー Kafka は？"):
             self.assertEqual(self.index_ids(q)[0], target, q)
 
     def test_middle_dot_input_reaches_target(self):
-        target = self.forty(39, target_conds=["RabbitMQ"])
+        target = self.forty(0, target_conds=["RabbitMQ"])
         self.assertEqual(self.index_ids("メッセージキュー・キャッシュはどうした？")[0], target)
 
     def test_context_only_topic_does_not_move_index(self):
@@ -263,25 +270,26 @@ class TestScriptBoundaryAndContext(_Base):
         with_ctx = self.eng.explain_recall("何を決めたっけ？", context=["メッセージキューの話"], project=PROJ)["index"]
         self.assertEqual(plain, with_ctx)
 
-    def test_reached_seed_at_storage_tail_and_rejected_side_order(self):
-        unrelated = [self.plant("案{:02d}は X{:02d}案 にする。Y{:02d}案 は却下。".format(i, i, i), ["X%02d案" % i, "Y%02d案" % i])
-                     for i in range(2)]
+    def test_reached_seed_at_tie_disadvantage_and_rejected_side_order(self):
         reached = [self.plant("ゼータ題その{}は V{:02d}案 にする。U{:02d}案 は却下。".format(i, i, i), ["V%02d案" % i, "U%02d案" % i])
                    for i in range(11)]
+        unrelated = [self.plant("案{:02d}は X{:02d}案 にする。Y{:02d}案 は却下。".format(i, i, i), ["X%02d案" % i, "Y%02d案" % i])
+                     for i in range(2)]   # 後に植える = 同点の順では有利な側
         q = "ゼータ題は？"
         plan = self.eng.alaya._inject_index_plan(PROJ, True, alaya.INDEX_MAX, frozenset(), input_text=q)
-        self.assertEqual([s["id"] for s, _ in plan["entries"]], reached[:10])
+        newest_first = reached[::-1]
+        self.assertEqual([s["id"] for s, _ in plan["entries"]], newest_first[:10])
         over = [s["id"] for s, inc, r in plan["verdicts"] if not inc and r == alaya.INDEX_REASON_MAX]
-        self.assertEqual(over, [reached[10]] + unrelated)   # 落ちた側も 関わり → 倉庫の順
+        self.assertEqual(over, [reached[0]] + unrelated[::-1])   # 落ちた側も 関わり → 後に植わったもの先
         rej = self.eng.explain_recall(q, project=PROJ)["index_rejected"]
         self.assertEqual([x["id"] for x in rej if x["reason"] == alaya.INDEX_REASON_MAX], over)
         # 落ちた側で 関わる 依他起 が 無関係な 圓成實 より先 (class より関わりが上。従来の鍵では逆になる)。in-memory だけ書き換える
         for seed in self.eng.alaya.state["seeds"]:
-            if seed["id"] == reached[10]:
+            if seed["id"] == reached[0]:
                 seed["sansho"] = "依他起"
         plan = self.eng.alaya._inject_index_plan(PROJ, True, alaya.INDEX_MAX, frozenset(), input_text=q)
         over = [s["id"] for s, inc, r in plan["verdicts"] if not inc and r == alaya.INDEX_REASON_MAX]
-        self.assertEqual(over, [reached[10]] + unrelated)
+        self.assertEqual(over, [reached[0]] + unrelated[::-1])
 
     def test_group_measured_by_representative_not_by_other_members(self):
         def seed(i, conds, span):
@@ -297,7 +305,7 @@ class TestScriptBoundaryAndContext(_Base):
         ]
         self.eng.alaya.state["seeds"] = seeds
         plan = self.eng.alaya._inject_index_plan(PROJ, True, alaya.INDEX_MAX, frozenset(), input_text="ゼータ題は？")
-        self.assertEqual([(s["id"], g is not None) for s, g in plan["entries"]], [(1, True), (3, False)])
+        self.assertEqual([(s["id"], g is not None) for s, g in plan["entries"]], [(3, False), (1, True)])
 
 
 class TestPureAndHeader(_Base):

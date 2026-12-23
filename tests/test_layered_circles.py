@@ -194,11 +194,11 @@ class TestIndexWithGroups(_StateCase):
     def test_group_collapses_to_representative_with_mark(self):
         eng = self.write()
         r = eng.recall("無関係", project=P)
-        self.assertEqual(_ids(r["index"]), [1, 4, 6, 15, 8, 10, 11, 12, 14, 9, 19])
+        self.assertEqual(_ids(r["index"]), [1, 15, 6, 4, 10, 8, 11, 12, 14, 19, 9])
         self.assertIn("- 決定: 種子1 (強度3) [群「方針」3 件・代表 #1]", r["narrative"])
         self.assertIn("【記録の索引 (全 11 件)】", r["narrative"])
         self.assertIn("- 決定: 種子8 (強度1)\n", r["narrative"])  # 1 件の種子は今の行のまま (印なし)
-        self.assertEqual([g["representative"] for g in r["circles"]["groups"]], [1, 4, 6, 15, 14])
+        self.assertEqual([g["representative"] for g in r["circles"]["groups"]], [1, 15, 6, 4, 14])
 
     def test_reasons_follow_the_inject_order(self):
         eng = self.write()
@@ -219,7 +219,7 @@ class TestIndexWithGroups(_StateCase):
         reasons = {r["id"]: r["reason"] for r in x["index_rejected"]}
         self.assertEqual(reasons[4], INDEX_REASON_FIRED)
         # #1 の群は発芽していないので代表 #1 が残る。発芽した群 (4,5) (6,7) は ③ に代表も出ない。
-        self.assertEqual(_ids(x["index"]), [1, 15, 8, 10, 11, 12, 14, 9, 19])
+        self.assertEqual(_ids(x["index"]), [1, 15, 10, 8, 11, 12, 14, 19, 9])
         # 縁に触れた #13 (所在乙) は在る #14 が発芽しなければ ③ の代表は #14
         x = eng.explain_recall("所在甲", project=P)
         reasons = {r["id"]: r["reason"] for r in x["index_rejected"]}
@@ -230,8 +230,8 @@ class TestIndexWithGroups(_StateCase):
         seeds = [_seed(5, ["単独5"]), _seed(3, ["単独3"]), _seed(9, ["群甲", "群乙"]), _seed(2, ["群甲", "群乙"]),
                  _seed(7, ["別甲", "別乙"]), _seed(8, ["別甲", "別乙"])]
         eng = self.write(seeds)
-        # 同 kind・同クラス・同強度: 配列順 (id 順ではない)。代表は群の並び (同点は配列順) の先頭。
-        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [5, 3, 9, 7])
+        # 同 kind・同クラス・同強度: ③ は配列で後ろのものが先 (id 順ではない)。代表は群の並び (同点は配列順) の先頭のまま。
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [7, 9, 3, 5])
 
     def test_kind_limit_applies_per_entry_not_per_seed(self):
         seeds = []
@@ -242,7 +242,7 @@ class TestIndexWithGroups(_StateCase):
         x = eng.explain_recall("無関係", project=P)
         self.assertEqual(len(x["index"]), 10)
         self.assertIn("(上位 10 件 / 全 12 件。載っていない 2 件も記録に在る)", x["narrative"])
-        reasons = [r["reason"] for r in x["index_rejected"] if r["id"] in (21, 23)]
+        reasons = [r["reason"] for r in x["index_rejected"] if r["id"] in (1, 3)]
         self.assertEqual(reasons, ["索引の上限で落ちた", "索引の上限で落ちた"])
 
     def test_no_group_state_keeps_the_old_index_block_byte_for_byte(self):
@@ -306,9 +306,9 @@ class TestSiblingLines(_StateCase):
         self.assertEqual(_ids(x["seeds"]), [1, 2])
         self.assertEqual(x["circles"]["siblings"], [])                    # ② は出ない (圓成實が居ない)
         y = eng.explain_recall("無関係", project=P)
-        self.assertEqual(_ids(y["index"]), [1, 2])                        # ③ には 1 件ずつ (推定) で載る
+        self.assertEqual(_ids(y["index"]), [2, 1])                        # ③ には 1 件ずつ (推定) で載る
         self.assertEqual(y["circles"]["groups"], [])
-        self.assertIn("- 決定(推定): 種子1 (強度2)\n- 決定(推定): 種子2 (強度2)", y["narrative"])
+        self.assertIn("- 決定(推定): 種子2 (強度2)\n- 決定(推定): 種子1 (強度2)", y["narrative"])
         self.assertNotIn("[群", y["narrative"])
         # 未分類 (sansho 欄なし) は今の class の門で落ちる
         un = _seed(3, ["未甲", "未乙"])
