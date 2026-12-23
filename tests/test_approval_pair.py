@@ -972,6 +972,9 @@ class TestApprovalCompanion(_Base):
         self.assertTrue(alaya._approval_span_restates("推奨でOK SQLite", ["SQLite"]))
         self.assertFalse(alaya._approval_span_restates("推奨でOK", ["OK"]))
 
+    def test_strip_approval_words_joins_by_default(self):
+        self.assertEqual(alaya._strip_approval_words("移行推奨で実装"), "移行実装")
+
 
 class TestListedApproval(_Base):
     """Issue #25 (spec 2026-12-16-listed-approval-design §2・§7): 並べて承認した往復。往復の判定と利用者の引用の検査が同じ

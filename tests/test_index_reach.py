@@ -79,7 +79,7 @@ class TestRelevance(unittest.TestCase):
 def _naive(seed, runs):
     """素朴な定義: user の span (承認だけの言は承認の語を除いた残り) と縁のどれかに現前する連なりの字数の和。"""
     texts = [e["span"] for e in seed.get("evidences") or [] if alaya._is_user_span_evidence(e)]
-    texts = [alaya._strip_approval_words(alaya.sansho._n(t)) if alaya._is_approval_text(t) else t for t in texts]
+    texts = [alaya._strip_approval_words(alaya.sansho._n(t), sep="。") if alaya._is_approval_text(t) else t for t in texts]
     texts += [c for c in seed.get("conditions") or [] if isinstance(c, str)]
     spans = [alaya.sansho._n(t).lower() for t in texts]
     return sum(len(r) for r in runs if any(alaya._occurs_as_word(r, sp) for sp in spans))
