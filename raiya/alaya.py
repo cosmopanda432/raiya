@@ -22,6 +22,7 @@ LLM に一切依存しない純粋ロジック。種子の発芽・熏習を管�
                  それ、全て None なら None (全域)、2 種類以上なら却下 (project 跨ぎ)
     superseded_by 横断 supersede (改修5 §5.2) で隠された種子が指す新しい種子の id。None が通常。
                  立っても削除も減衰もしない: 注入索引・発芽・併合候補・target から外れるだけ
+                 表の欄 `horizontal_supersede` が偽の kind (試行) には立たない
     withdrawn    人間が取り下げた記録 {by, at, reason, ledger_ids, spans, life, replaced_by}。None が通常。
                  キーが無い旧種子は None と読む (移行なし)。立つと発芽・索引・併合・target から外れるだけ
                  (削除も減衰もしない)。history に reason="withdrawn" (record 全体を埋め込む) / "restored"
@@ -101,6 +102,7 @@ class KindSpec(typing.NamedTuple):
     settled_match: bool                          # SC' の対象
     echo_new_guard: bool                         # R'-new の対象
     similarity_merge: bool                       # 類似の門の候補に生きた種子も入れるか (併合はしない。真なら、近い生きた種子が取り下げ中の種子を隠す)
+    horizontal_supersede: bool                   # 横断 supersede で縁を共有する他の種子を隠すか (偽なら名指した種子だけが替わる)
     form_rule: typing.Optional[typing.Callable]  # 種類だけの門の関数 (grounded_spans, window) -> Optional[str]。None = 無し
     windows: typing.FrozenSet[str]               # 植えてよい窓 (WINDOW_HUMAN = 人との往復・WINDOW_OBSERVED = 観測の往復)
 
@@ -130,7 +132,7 @@ KINDS = (
         ),
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
-        similarity_merge=True, form_rule=None,
+        similarity_merge=True, horizontal_supersede=True, form_rule=None,
         windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
@@ -142,21 +144,21 @@ KINDS = (
         ),
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=True, user_span_form=False, settled_match=True, echo_new_guard=True,
-        similarity_merge=True, form_rule=None,
+        similarity_merge=True, horizontal_supersede=True, form_rule=None,
         windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="所在", guide="何がどこにあるか (リポジトリの外にある・探しにくいもの)。",
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=False, user_span_form=True, settled_match=False, echo_new_guard=False,
-        similarity_merge=True, form_rule=None,
+        similarity_merge=True, horizontal_supersede=True, form_rule=None,
         windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="再開点", guide="中断時点と次の一手。",
         index_limit=0, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-        similarity_merge=True, form_rule=None,
+        similarity_merge=True, horizontal_supersede=True, form_rule=None,
         windows=frozenset({"human"}),
     ),
     KindSpec(
@@ -164,14 +166,14 @@ KINDS = (
         index_limit=0, index_classes=INJECTION_INDEX_CLASSES,
         germination_conditions=DISPOSITION_GERMINATION_CONDITIONS,
         user_form=False, user_span_form=True, settled_match=True, echo_new_guard=False,
-        similarity_merge=True, form_rule=None,
+        similarity_merge=True, horizontal_supersede=True, form_rule=None,
         windows=frozenset({"human", "observed"}),
     ),
     KindSpec(
         name="試行", guide=None,
         index_limit=10, index_classes=("圓成實", "依他起"), germination_conditions=1,
         user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-        similarity_merge=False, form_rule=_trial_form_note,
+        similarity_merge=False, horizontal_supersede=False, form_rule=_trial_form_note,
         windows=frozenset({"observed"}),
     ),
 )
@@ -199,6 +201,7 @@ USER_SPAN_FORM_KINDS = tuple(k.name for k in KINDS if k.user_span_form)
 SETTLED_MATCH_KINDS = tuple(k.name for k in KINDS if k.settled_match)
 ECHO_NEW_GUARD_KINDS = tuple(k.name for k in KINDS if k.echo_new_guard)
 SIMILARITY_MERGE_KINDS = tuple(k.name for k in KINDS if k.similarity_merge)
+HORIZONTAL_SUPERSEDE_KINDS = tuple(k.name for k in KINDS if k.horizontal_supersede)
 HUMAN_KINDS = tuple(k.name for k in KINDS if WINDOW_HUMAN in k.windows)   # 人との往復の窓で植えてよい kind (raiya-correct の --new-kind の選択肢)
 # 形の検査 (spec §4.3): 価値の判定も LLM に任せず、決定論の文字列検査で切る。
 # 決定 の形 (却下側の印 or 断定の形) の検査は `_resolve_kind`。却下側の印は「必須」ではなく (i) の一方
@@ -4248,7 +4251,8 @@ class AlayaStore:
              (取り下げ照合と双子照合の門だけ)。満たさなかった理由は reason に注記する。
            - 記録のみの規則 (D・R・R'・SC'・EC2'・R'-new・双子照合) に当たった提案の分かれ方は `_on_record_only`。
            - supersede が成立したら横断 supersede (改修5 §5.2): 同 project∧同 kind で接地済み縁を
-             2 語以上共有する他の種子に superseded_by を立てる (越境は不可)。
+             2 語以上共有する他の種子に superseded_by を立てる (越境は不可)。表の欄 `horizontal_supersede` が偽の
+             kind (試行) では隠さない (名指した種子だけが替わる)。
         `session_by_turn` (#145 X1/X2b・既定 None = 効かない): 窓と同じ順の座 (session_id、str 以外は None という
         1 つの座) のリスト。座が 2 つ以上混ざる窓では、span の座の集合の共通部分が空なら主の座の span だけ残して
         判定し直し (X2b)、ゲートが接地させた縁が span の座のどの往復にも無ければ記録のみ (X1)。人の置き換えでは効かない。
@@ -4461,8 +4465,11 @@ class AlayaStore:
         """段 7 の横断 supersede (改修5 §5.2): 同 project ∧ 同 kind ∧ 新しい提案の接地済み縁を
         HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS 語以上共有する他の種子に superseded_by を立てる。語の一致は完全一致
         (部分文字列・大文字小文字の違いは共有に数えない)。越境規則に従う: 依他起の提案は圓成實の種子を隠せない。
-        削除も減衰もしない。隠した種子の id の列を返す。`_supersede_target` からだけ呼ぶ (種子を書く段の一部)。"""
+        削除も減衰もしない。隠した種子の id の列を返す。`_supersede_target` からだけ呼ぶ (種子を書く段の一部)。
+        提案の kind が `HORIZONTAL_SUPERSEDE_KINDS` に無ければ (表の欄 `horizontal_supersede` が偽) 何もせず空の列を返す。"""
         kind = reading.kind
+        if kind not in HORIZONTAL_SUPERSEDE_KINDS:
+            return []
         also = []
         grounded_set = set(reading.grounded)
         for seed in judge.seeds:

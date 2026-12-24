@@ -138,23 +138,25 @@ class TestKindTable(unittest.TestCase):
             KindSpec._fields,
             (
                 "name", "guide", "index_limit", "index_classes", "germination_conditions", "user_form",
-                "user_span_form", "settled_match", "echo_new_guard", "similarity_merge", "form_rule", "windows",
+                "user_span_form", "settled_match", "echo_new_guard", "similarity_merge", "horizontal_supersede",
+                "form_rule", "windows",
             ),
         )
         rows = [
             (k.name, k.index_limit, k.index_classes, k.germination_conditions, k.user_form, k.user_span_form,
-             k.settled_match, k.echo_new_guard, k.similarity_merge, k.form_rule, k.windows)
+             k.settled_match, k.echo_new_guard, k.similarity_merge, k.horizontal_supersede,
+             k.form_rule, k.windows)
             for k in KINDS
         ]
         self.assertEqual(
             rows,
             [
-                ("決定", 10, BOTH, 1, True, False, True, True, True, None, HUMAN_AND_OBSERVED),
-                ("回避策", 10, BOTH, 1, True, False, True, True, True, None, HUMAN_AND_OBSERVED),
-                ("所在", 10, BOTH, 1, False, True, False, False, True, None, HUMAN_AND_OBSERVED),
-                ("再開点", 0, BOTH, 1, False, False, False, False, True, None, frozenset({"human"})),
-                ("性向", 0, ("圓成實",), 2, False, True, True, False, True, None, HUMAN_AND_OBSERVED),
-                ("試行", 10, BOTH, 1, False, False, False, False, False, alaya._trial_form_note, frozenset({"observed"})),
+                ("決定", 10, BOTH, 1, True, False, True, True, True, True, None, HUMAN_AND_OBSERVED),
+                ("回避策", 10, BOTH, 1, True, False, True, True, True, True, None, HUMAN_AND_OBSERVED),
+                ("所在", 10, BOTH, 1, False, True, False, False, True, True, None, HUMAN_AND_OBSERVED),
+                ("再開点", 0, BOTH, 1, False, False, False, False, True, True, None, frozenset({"human"})),
+                ("性向", 0, ("圓成實",), 2, False, True, True, False, True, True, None, HUMAN_AND_OBSERVED),
+                ("試行", 10, BOTH, 1, False, False, False, False, False, False, alaya._trial_form_note, frozenset({"observed"})),
             ],
         )
         guides = _head_guides()
@@ -202,7 +204,7 @@ class TestKindTable(unittest.TestCase):
         full = dict(
             name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=None, windows=HUMAN_AND_OBSERVED,
+            similarity_merge=False, horizontal_supersede=True, form_rule=None, windows=HUMAN_AND_OBSERVED,
         )
         KindSpec(**full)
         for field in full:
@@ -216,7 +218,7 @@ class TestKindTable(unittest.TestCase):
         return KindSpec(
             name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=rule, windows=HUMAN_AND_OBSERVED,
+            similarity_merge=False, horizontal_supersede=True, form_rule=rule, windows=HUMAN_AND_OBSERVED,
         )
 
     def test_form_rule_hook_demotes_a_fake_kind(self):
@@ -266,7 +268,7 @@ class TestKindTable(unittest.TestCase):
         row = (
             'KindSpec(name="仮種", guide="仮の説明。", index_limit=1, index_classes=("圓成實", "依他起"), '
             "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
-            "echo_new_guard=False, similarity_merge=True, form_rule=None, windows=frozenset({'human', 'observed'})),"
+            "echo_new_guard=False, similarity_merge=True, horizontal_supersede=True, form_rule=None, windows=frozenset({'human', 'observed'})),"
         )
         lines.insert(end - 1, row)
         with open(path, "w", encoding="utf-8") as f:
@@ -366,7 +368,7 @@ class TestKindTable(unittest.TestCase):
                 end - 1,
                 'KindSpec(name="%s", guide=None, index_limit=1, index_classes=("圓成實", "依他起"), '
                 "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
-                "echo_new_guard=False, similarity_merge=%s, form_rule=None, windows=frozenset({'human', 'observed'}))," % (name, merge),
+                "echo_new_guard=False, similarity_merge=%s, horizontal_supersede=True, form_rule=None, windows=frozenset({'human', 'observed'}))," % (name, merge),
             )
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -448,7 +450,7 @@ class TestKindWindows(unittest.TestCase):
         row = (
             'KindSpec(name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), '
             "germination_conditions=1, user_form=False, user_span_form=False, settled_match=False, "
-            "echo_new_guard=False, similarity_merge=False, form_rule=None, windows=frozenset({'observed'})),"
+            "echo_new_guard=False, similarity_merge=False, horizontal_supersede=True, form_rule=None, windows=frozenset({'observed'})),"
         )
         lines.insert(end - 1, row)
         with open(path, "w", encoding="utf-8") as f:
@@ -478,7 +480,7 @@ class TestKindWindows(unittest.TestCase):
         return KindSpec(
             name=name, guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=rule, windows=frozenset({"observed"}),
+            similarity_merge=False, horizontal_supersede=True, form_rule=rule, windows=frozenset({"observed"}),
         )
 
     def _engine(self):
@@ -591,7 +593,7 @@ class TestKindWindows(unittest.TestCase):
         fake = KindSpec(
             name="仮種", guide=None, index_limit=0, index_classes=("圓成實",), germination_conditions=1,
             user_form=False, user_span_form=False, settled_match=False, echo_new_guard=False,
-            similarity_merge=False, form_rule=lambda spans, window: "仮種 の形が無い", windows=HUMAN_AND_OBSERVED,
+            similarity_merge=False, horizontal_supersede=True, form_rule=lambda spans, window: "仮種 の形が無い", windows=HUMAN_AND_OBSERVED,
         )
         rows = tuple(
             k._replace(windows=frozenset({"human"})) if k.name == alaya.DEFAULT_KIND else k for k in alaya.KINDS

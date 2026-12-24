@@ -272,7 +272,8 @@ project       種子が属する project = 接地した往復の `project` (hook
               2 種類以上なら却下 (project 跨ぎ)
 superseded_by 横断 supersede (spec §5.2: 同 project ∧ 同 kind ∧ 新提案の接地済み縁を 2 語以上完全一致で
               共有) で隠された種子が指す新しい種子の id。削除も減衰もしない: 注入索引・発芽・類似の照合の候補・
-              target から外れるだけ (history に reason "superseded_by" の行が積まれる)
+              target から外れるだけ (history に reason "superseded_by" の行が積まれる)。表の欄 `horizontal_supersede` が偽の
+              kind (`試行`) では隠さない (名指した種子だけが替わる)
 withdrawn     人の取り下げ宣言 (`raiya-correct withdraw` / `replace`)。通常は null (欄が無い旧種子も null と読む)。
               dict `{by, at, reason, ledger_ids, spans, life, replaced_by}` のとき取り下げ中: 発芽・索引・強化の相手・
               `_twin_shadows` から外れるが削除はしない。`restore` で null に戻る (history に withdrawn / restored の行)

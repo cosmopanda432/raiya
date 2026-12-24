@@ -4479,6 +4479,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
             # KindSpec: NamedTuple の欄 (注釈だけ。種類 1 つぶんの性質で、表 `KINDS` の行になる。種類を足しても行は増えない)。
             ("KindSpec", "echo_new_guard", ": bool"), ("KindSpec", "form_rule", ": typing.Optional[typing.Callable]"),
             ("KindSpec", "germination_conditions", ": int"), ("KindSpec", "guide", ": typing.Optional[str]"),
+            ("KindSpec", "horizontal_supersede", ": bool"),
             ("KindSpec", "index_classes", ": typing.Tuple[str, ...]"), ("KindSpec", "index_limit", ": int"),
             ("KindSpec", "name", ": str"), ("KindSpec", "settled_match", ": bool"), ("KindSpec", "similarity_merge", ": bool"),
             ("KindSpec", "user_form", ": bool"), ("KindSpec", "user_span_form", ": bool"), ("KindSpec", "windows", ": typing.FrozenSet[str]"),

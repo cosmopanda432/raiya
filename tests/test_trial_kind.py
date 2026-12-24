@@ -5,10 +5,14 @@
 テストが消すのは `tempfile.mkdtemp` で自作した tmp だけ。engine は `MemoryEngine(state_dir=<自作の tmp>, new_life=False)` で組む。
 理由は `" / "` でつながるので、定数は `assertIn` で比べる。
 """
+import copy
+import itertools
 import os
+import random
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -268,6 +272,161 @@ class TestTrialKind(_EngineCase):
         by_kind = {s["kind"]: s for s in self.seeds()}
         self.assertEqual(set(by_kind), {"試行", "所在"})
         self.assertEqual(set(by_kind["試行"]), set(by_kind["所在"]))
+
+
+class TestTrialHorizontalSupersedeProcedure(_EngineCase):
+    """#29: 試行 の置き換えは、縁を 2 語共有する別の 試行 を隠さない (設計書 2026-12-24-trial-horizontal-supersede-design §4 甲)。"""
+
+    def _plant(self, act, out, ref, action="new", target=None):
+        p = _prop(spans=(act, out), content="{} → {}".format(act, out), conds=["parser", "utf8"], action=action)
+        if target is not None:
+            p["target_id"] = target
+        return self.imprint_one([ObservedTurn("", act, out, ref, PROJ)], p)
+
+    def test_issue_procedure_keeps_b_live_and_strengthens_it(self):
+        self._plant("parser A --utf8", "error: score 0", "b:1")
+        self._plant("parser B --utf8", "error: score 1", "b:2")
+        r = self._plant("parser A --utf8", "ok: score 5", "b:3", "supersede", 1)
+        self.assertTrue(r["superseded"], r)
+        self.assertEqual(r["also_superseded"], [])
+        self.assertNotIn("横断", r["reason"])
+        a, b = self.seeds()
+        self.assertEqual(a["content"], "parser A --utf8 → ok: score 5")
+        self.assertIsNone(b["superseded_by"])
+        self.assertEqual(b["history"], [])
+
+        r = self._plant("parser B --utf8", "error: score 1", "b:4", "reinforce", 2)
+        self.assertEqual(r["same_as"], 2, r)
+        self.assertTrue(r["reinforced"], r)
+        recalled = self.eng.recall("parser utf8", project=PROJ)
+        by_id = {s["id"]: s for s in recalled["seeds"]}
+        # 組は代表 1 件 (id 3 = 後に植わった員) で出て、強度は 2。
+        self.assertEqual(by_id[3]["strength"], 2, recalled)
+        self.assertNotIn(2, by_id)
+        (line,) = [x for x in recalled["narrative"].split("\n") if "parser B --utf8" in x]
+        self.assertIn("強度2", line)
+
+
+class TestHorizontalSupersedeUsesTheResolvedKind(_EngineCase):
+    """横断 supersede をするかは、申告の kind ではなく読み替えた後の kind で決まる (#29)。"""
+
+    def test_trial_demoted_to_disposition_still_follows_the_disposition_rule(self):
+        def plant(n, kind="性向", spans=None, **kw):
+            out = "wrote /tmp/x/out{}.csv".format(n)
+            act = "run parser --n{}".format(n)
+            p = _prop(spans=spans or (act, out), content="{} → {}".format(act, out),
+                      conds=["parser", "utf8"], kind=kind, **kw)
+            return self.imprint_one([ObservedTurn("", act + " utf8", out, "d:{}".format(n), PROJ)], p)
+
+        plant(1)
+        plant(2)
+        self.assertEqual([(s["kind"], s["sansho"], s["superseded_by"]) for s in self.seeds()],
+                         [("性向", "依他起", None)] * 2)
+
+        # 行いの span が無い (観測の span だけ) 試行 の提案は 性向 に下がる。
+        r = plant(3, kind="試行", spans=("wrote /tmp/x/out3.csv",), action="supersede", target_id=1)
+        self.assertEqual(r["kind"], "性向", r)
+        self.assertIn(alaya.TRIAL_NEEDS_PAIR, r["reason"])
+        self.assertTrue(r["superseded"], r)
+        self.assertEqual(r["also_superseded"], [2], r)
+        self.assertEqual(self.seeds()[1]["superseded_by"], 1)
+
+
+class TestHorizontalSupersedeKinds(_EngineCase):
+    """横断 supersede をするかは表の欄で決まる。全称の性質 (設計書 §8) を全数の組と乱数の場面で反例を探す。"""
+
+    def _sibling_call(self, kind, seeds, grounded, sansho_class, project):
+        notes = []
+        reading = types.SimpleNamespace(
+            kind=kind, grounded=grounded, sansho_class=sansho_class, project=project, life=1,
+            replacement_for=None, approval_pair_only=False)
+        rec = types.SimpleNamespace(note=notes.append)
+        judge = types.SimpleNamespace(
+            seeds=seeds, stored=lambda seed: seed, sp_user_grounded=lambda: [], sp_touched_text="")
+        target = {"id": 99}
+        return self.eng.alaya._supersede_siblings(target, reading, rec, judge), notes
+
+    def _sibling_scenes(self):
+        """種子 2 件の全数の組 (種類・project・class・縁・隠れ済み) と、提案の種類・class・project。"""
+        seed_shapes = list(itertools.product(
+            alaya.VALID_KINDS, (PROJ, "/tmp/other"), ("圓成實", "依他起"), (["a"], ["a", "b"]), (None, 7)))
+        rng = random.Random(29)
+        for kind, sansho_class, project in itertools.product(
+                alaya.VALID_KINDS, ("圓成實", "依他起"), (PROJ, "/tmp/other")):
+            # 提案と同じ種類の形はすべて試し、残りは固定の種で混ぜる。
+            same_kind = [x for x in seed_shapes if x[0] == kind]
+            others = rng.sample(seed_shapes, 40)
+            for shape in same_kind + others:
+                seeds = [
+                    {"id": i + 1, "kind": k, "project": pj, "sansho": sc, "conditions": conds,
+                     "superseded_by": hidden, "history": [], "evidences": []}
+                    for i, (k, pj, sc, conds, hidden) in enumerate((shape, rng.choice(seed_shapes)))
+                ]
+                yield kind, seeds, ["a", "b"], sansho_class, project
+
+    def test_only_kinds_with_the_column_hide_and_others_match_the_unconditional_version(self):
+        hidden_by_kind = {}
+        for kind, seeds, grounded, sansho_class, project in self._sibling_scenes():
+            old_seeds = copy.deepcopy(seeds)
+            with mock.patch.object(alaya, "HORIZONTAL_SUPERSEDE_KINDS", alaya.VALID_KINDS):
+                old, old_notes = self._sibling_call(kind, old_seeds, grounded, sansho_class, project)
+            new_seeds = copy.deepcopy(seeds)
+            new, new_notes = self._sibling_call(kind, new_seeds, grounded, sansho_class, project)
+            scene = (kind, seeds, sansho_class, project)
+            if kind == "試行":
+                self.assertEqual((new, new_notes, new_seeds), ([], [], seeds), scene)
+            else:
+                self.assertEqual((new, new_notes, new_seeds), (old, old_notes, old_seeds), scene)
+            hidden_by_kind[kind] = hidden_by_kind.get(kind, 0) + len(old)
+        # 比べる側が空でないこと (条件を外した版では、どの種類でも隠れる場面がある)。
+        self.assertEqual(set(hidden_by_kind), set(alaya.VALID_KINDS))
+        self.assertTrue(all(hidden_by_kind.values()), hidden_by_kind)
+
+    def test_trial_proposals_never_hide_an_unnamed_seed(self):
+        rng = random.Random(2029)
+        words = ["parser", "utf8", "score", "cache"]
+        superseded = 0
+        for scene in range(60):
+            tmp = tempfile.mkdtemp(prefix="trial_h_")
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            eng = MemoryEngine(state_dir=tmp, new_life=False)
+            for step in range(6):
+                seeds = eng.alaya.list_seeds()
+                kind = rng.choice(["試行", "試行", "性向", "所在"])
+                act = "run {} --n{}".format(rng.choice(words), step)
+                out = "wrote /tmp/x/out{}.csv".format(step)
+                proposal = _prop(
+                    spans=(act, out), content="{} → {}".format(act, out), conds=rng.sample(words, rng.choice([2, 3])),
+                    kind=kind, action=rng.choice(["new", "reinforce", "supersede"]) if seeds else "new")
+                if proposal["action"] != "new":
+                    proposal["target_id"] = rng.choice(seeds)["id"]
+                turn = ObservedTurn("", act + " " + " ".join(proposal["conditions"]), out, "s:{}".format(step), PROJ)
+                r = eng.imprint([turn], [proposal], project=PROJ)[0]
+                if kind != "試行":
+                    continue
+                superseded += bool(r.get("superseded"))
+                before = {s["id"]: s for s in seeds}
+                # 中身が書き換わってよいのは名指した置き換えの 1 件だけ (組の員を名指したら、書くのは同じ組の代表)。
+                written = r["seed"]["id"] if r.get("superseded") else None
+                if written is not None:
+                    group = {i: x.get("same_as") or i for i, x in before.items()}
+                    self.assertEqual(group[written], group[proposal["target_id"]], (scene, step, proposal, r))
+                for seed in eng.alaya.list_seeds():
+                    if seed["id"] in before:
+                        self.assertEqual(seed.get("superseded_by"), before[seed["id"]].get("superseded_by"),
+                                         (scene, step, proposal, r))
+                        if seed["id"] != written:
+                            self.assertEqual(seed, before[seed["id"]], (scene, step, proposal, r))
+                    else:
+                        self.assertIsNone(seed.get("superseded_by"), (scene, step, proposal, r))
+        # 名指しの置き換えが実際に起きた場面を通っていること。
+        self.assertGreater(superseded, 10)
+
+    def test_horizontal_supersede_kinds_come_from_the_column(self):
+        self.assertIs(type(alaya.HORIZONTAL_SUPERSEDE_KINDS), tuple)
+        self.assertEqual(alaya.HORIZONTAL_SUPERSEDE_KINDS, ("決定", "回避策", "所在", "再開点", "性向"))
+        self.assertEqual({k.name: k.horizontal_supersede for k in alaya.KINDS},
+                         {"決定": True, "回避策": True, "所在": True, "再開点": True, "性向": True, "試行": False})
 
 
 class TestObservedPairDirect(unittest.TestCase):
