@@ -193,6 +193,14 @@ def _group_lines(group):
     ]
 
 
+def _same_as_lines(seed):
+    """why の「#N と同じ」(復唱なら「#N の復唱」) の行。欄が整数でない・自分を指すときは出さない (一つの言から一つの種 §2)。"""
+    n = seed.get("same_as")
+    if not isinstance(n, int) or isinstance(n, bool) or n == seed.get("id"):
+        return []
+    return ["#{} {}".format(n, "の復唱" if seed.get("same_as_echo") is True else "と同じ")]
+
+
 def _withdrawn_lines(seed):
     """why の「取り下げ:」ブロック。保存された record をそのまま描く (全文字列は _esc を通す)。"""
     w = seed.get("withdrawn")
@@ -306,6 +314,7 @@ def _cmd_why(engine, args):
                     if dormant else "休眠: なし")
     # ①云何 → ②頌 → (状態: 休眠・取り下げ・群) → ③論曰 (強度 → 履歴 → 根拠 = evidences → 決定 = imprint_log → 統合)
     lines = (_seed_head_lines(seed) + ["", dormant_line] + _withdrawn_lines(seed) + _group_lines(prov.get("group"))
+             + _same_as_lines(seed)
              + ["", "強度: {}".format(seed.get("strength")),
                 "由来: {}".format(_provenance_summary(seed)), "", "履歴:"])
     history = seed.get("history") or []

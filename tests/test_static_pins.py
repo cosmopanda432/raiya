@@ -103,7 +103,10 @@ class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
     # dict の `"strength": reading.gained` は AlayaStore._plant_seed (整理 2 段目で `imprint` から分けた)。関数の中の別の行・別の形 (`-=`・`del`・`pop` など) は組が変わって落ちる。
     # `_history_entry(..., strength=...)` (`_supersede_target` の history の項) は history の項を作る呼び出しで種子の strength ではないので数えない
     # (見るのは `dict(...)`・`.update(...)`・`.setdefault`・`.pop`・`setattr` だけ)。
+    # `_group_copy` の 1 件は、`current_seeds` が返す組の代表の写し (`view`) に組の強さの和を置く所 (spec 2026-12-23-one-saying-one-seed-impl §2)。
+    # 保存する種子には書かない (保存行の strength が変わらないことは tests/test_same_as.py が見る)。
     EXPECTED = {
+        ("alaya.py", "_group_copy", "Assign"): 1,
         ("alaya.py", "AlayaStore._reinforce_seed", "AugAssign:Add"): 1,
         ("alaya.py", "AlayaStore._supersede_target", "Assign"): 1,
         ("alaya.py", "AlayaStore._plant_seed", "Dict"): 1,
@@ -442,6 +445,8 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         ('alaya.py', '_read_proposal', 'dict(decision, spans=repointed)'): 1,
         ('alaya.py', '_read_proposal', 'dict(repointed[pos], turn_index=row)'): 1,
         ('alaya.py', 'AlayaStore._match_echo', 'injected_ids.update(injected_by_turn[i])'): 1,
+        ('alaya.py', '_group_copy', 'dict(entry, evidences_before=-1)'): 1,   # 読む写しの history の項 (same_as の組・壊れた値の読みを保つ)
+        ('alaya.py', '_group_copy', 'dict(rep)'): 1,   # 組の代表の写し (rep は倉庫の種子。提案ではない)
         ('alaya.py', '_history_entry', 'entry.update(extra)'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.plain if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.sep if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
@@ -488,7 +493,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         "AlayaStore._plant_seed",
         "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
         "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection", "_is_observed_window",
-        "_kind_window_refusal",
+        "_kind_window_refusal", "_current_view", "_group_copy",
     )
     # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。
     PROPOSAL_NAMES = ("proposal", "narrowed")

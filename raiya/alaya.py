@@ -470,6 +470,129 @@ def is_live(seed):
     return not is_superseded(seed) and not is_withdrawn(seed)
 
 
+def _group_rounds(evidences):
+    """根拠の列が指す往復 (整数の `ledger_id`)。"""
+    return {e["ledger_id"] for e in evidences if isinstance(e, dict) and _is_int(e.get("ledger_id"))}
+
+
+def _seeds_before(seed):
+    """種子の history の、値が替わった `superseded` の項が持つ境 `seeds_before` の最大 (無ければ None)。"""
+    history = seed.get("history")
+    if not isinstance(history, (list, tuple)):
+        return None
+    found = [
+        e["seeds_before"] for e in history
+        if isinstance(e, dict) and e.get("reason") == "superseded" and _is_int(e.get("seeds_before"))
+    ]
+    return max(found) if found else None
+
+
+def _within_boundary(members):
+    """組の置き換えの境 (`seeds_before` の最大) 以後の員と、境の持ち主 (境が無ければ全員)。代表の候補と「数える員」が共有する。"""
+    bounds = [(m, _seeds_before(m)) for m in members]
+    bound = max((b for _, b in bounds if b is not None), default=None)
+    if bound is None:
+        return members
+    return [m for m, b in bounds if m["id"] >= bound or b == bound]
+
+
+def _group_copy(members, rep):
+    """組の代表の写し。`members` は id の順の、境の内の員 (`_within_boundary`。`rep` はその 1 つ)。浅い写しで、変える欄 (strength・evidences) だけ新しい物にする。
+    数える員 = 代表と、取り下げ中・superseded でない員。
+    世代の読みは `current_generation_evidences`。evidences = 代表の前の世代 → 代表でない員の今の世代 (id の順) → 代表の今の世代
+    (代表の history の `evidences_before` の位置はそのまま効く)。往復の重なりも今の世代だけで見る。"""
+    counted = [m for m in members if m is rep or is_live(m)]
+    stored = rep.get("evidences")
+    stored = list(stored) if isinstance(stored, (list, tuple)) else []
+    current = current_generation_evidences(rep)
+    strength = 0
+    rounds = set()
+    others = []
+    for member in counted:
+        own_evidences = current_generation_evidences(member)
+        if member is not rep:
+            others.extend(own_evidences)
+        if member.get("same_as_echo") is True:
+            continue   # 復唱の員は強さに数えない (往復も「数えた」にしない)
+        own = _group_rounds(own_evidences)
+        strength += max(member["strength"] - len(own & rounds), 0)
+        rounds |= own
+    view = dict(rep)
+    view["strength"] = strength
+    view["evidences"] = stored[:len(stored) - len(current)] + others + current
+    history = rep.get("history")
+    if isinstance(history, (list, tuple)):
+        # history は元のまま。ただし件数より大きい壊れた `evidences_before` は、根拠が増える写しでは範囲に入ってしまうので、
+        # 範囲外の値 (-1) に置いて「全部が今の世代」の読みを保つ。
+        view["history"] = [
+            dict(entry, evidences_before=-1)
+            if isinstance(entry, dict) and entry.get("reason") == "superseded"
+            and _is_int(entry.get("evidences_before")) and entry["evidences_before"] > len(stored)
+            else entry
+            for entry in history
+        ]
+    return view
+
+
+def _current_view(seeds):
+    """`current_seeds` の本体。`(読む列, {員の id: 代表の写し}, {id(写し): 元の代表の dict})`。組が無ければ `(seeds, {}, {})`。"""
+    if not any("same_as" in seed for seed in seeds):
+        return seeds, {}, {}   # 速い道
+    index = {}
+    for i, seed in enumerate(seeds):
+        if _is_int(seed.get("id")):
+            index.setdefault(seed["id"], i)
+    parent = list(range(len(seeds)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, seed in enumerate(seeds):
+        target = seed.get("same_as")
+        # 無い id・自分・整数でない値 (bool を含む) は無いものとして扱う。id が整数でない種子は組に入れない。
+        if not _is_int(target) or not _is_int(seed.get("id")) or target == seed["id"] or target not in index:
+            continue
+        a, b = find(i), find(index[target])
+        if a != b:
+            parent[a] = b
+    components = {}
+    for i in range(len(seeds)):
+        components.setdefault(find(i), []).append(i)
+    copies = {}     # 代表の位置 -> 写し
+    hidden = set()  # 代表でない員の位置
+    rep_of = {}
+    originals = {}
+    for positions in components.values():
+        if len(positions) < 2:
+            continue
+        positions = sorted(positions, key=lambda i: seeds[i]["id"])
+        members = [seeds[i] for i in positions]
+        eligible = _within_boundary(members)
+        # 代表 = 境の内の員のうち三性の強い方、同じなら id が大きい方 (分類の無い種子は最弱)。
+        rep_seed = min(eligible, key=lambda m: (sansho.sansho_sort_key(m)[0], -m["id"]))
+        rep_pos = next(i for i in positions if seeds[i] is rep_seed)
+        view = _group_copy(eligible, rep_seed)
+        copies[rep_pos] = view
+        hidden |= {i for i in positions if i != rep_pos}
+        originals[id(view)] = seeds[rep_pos]
+        for member in members:
+            rep_of[member["id"]] = view
+    out = [copies.get(i, seed) for i, seed in enumerate(seeds) if i not in hidden]
+    return out, rep_of, originals
+
+
+def current_seeds(seeds):
+    """`same_as` で繋がる組を代表 1 件にして返す読み (spec 2026-12-23-one-saying-one-seed-impl §2)。純関数・何も書かない。
+
+    組でない種子は元の dict そのもの・元の並び (組が 1 つも無ければ `seeds` そのもの)。組は代表の位置に代表の写しを置き、
+    ほかの員は返さない。組の状態は代表の状態 (取り下げ中・superseded の欄は写しに残る)。写しの strength は数える員の和
+    (同じ往復は 1 度だけ・`same_as_echo` は 0)、evidences は数える員の根拠 (id の順・代表が最後)。書く処理は写しに書かない。"""
+    return _current_view(seeds)[0]
+
+
 class WithdrawalRefused(Exception):
     """取り下げ / 復帰の拒否。メッセージは stderr 向けの日本語文。state は書き換えない。"""
 
@@ -2951,9 +3074,14 @@ class _ImprintJudge:
     覚えは 2 つ: `_sp_cache` (部分交代・値の食い違いの材料。1 回の imprint で 1 度だけ求める。門が効かないときは窓を読まない) と
     `_vd_cache` (値の食い違いの結果。種子ごとに 1 度だけ。理由の文は判じながら足すので、先に全部求めない)。"""
 
-    def __init__(self, reading, rec, seeds):
+    def __init__(self, reading, rec, seeds, rep_of=None, originals=None):
         self.reading = reading
         self.rec = rec
+        # `seeds` は `current_seeds` の結果 (1 回の imprint で使い回す)。`rep_of` = 組の員の id -> 代表の写し、
+        # `originals` = id(写し) -> 倉庫の元の種子 (書くのは元の方)。
+        self.seeds = seeds
+        self._rep_of = rep_of or {}
+        self._originals = originals or {}
         # 双子照合 (#78・spec 2026-10-26-paste-recall-and-twin-reinforce-design.md P5〜P7): 依他起の提案が
         # 生きた圓成實 E に隠された双子 H へ落ちるなら、植えず・強度を変えず記録だけ残す。
         # 影は imprint 1 回につき 1 回だけ読み取り時に導く (書かない)。圓成實の提案・人の置き換え
@@ -2961,6 +3089,41 @@ class _ImprintJudge:
         self.shadows = _twin_shadows(seeds) if _twin_applies(reading) else {}
         self._sp_cache = {}
         self._vd_cache = {}
+
+    def find(self, seed_id):
+        """id で読む列の種子を引く (無ければ None・bool は除く)。組の後ろの員の id は代表に読み替える。"""
+        if not isinstance(seed_id, int) or isinstance(seed_id, bool):
+            return None
+        found = self._rep_of.get(seed_id)
+        if found is not None:
+            return found
+        for seed in self.seeds:
+            if seed["id"] == seed_id:
+                return seed
+        return None
+
+    def merge_candidates(self, store_seeds):
+        """類似併合の候補 `(照合する種子, 当たったときの相手, 門か)` を倉庫の順で返す。門 = 併合先でなく取り下げ照合だけの候補 (spec §2):
+        取り下げ中の後ろの員と、代表が取り下げ中の組の後ろの員。相手は、員が取り下げ中ならその員、そうでなければ取り下げ中の代表の写し。
+        組が無ければ読む列そのまま。"""
+        if not self._rep_of:
+            for seed in self.seeds:
+                yield seed, seed, False
+            return
+        shown = {id(self._originals.get(id(seed), seed)): seed for seed in self.seeds}
+        for seed in store_seeds:
+            if id(seed) in shown:
+                yield shown[id(seed)], shown[id(seed)], False
+                continue
+            representative = self._rep_of.get(seed.get("id"))
+            if is_withdrawn(seed):
+                yield seed, seed, True
+            elif representative is not None and is_withdrawn(representative):
+                yield seed, representative, True
+
+    def stored(self, seed):
+        """書く先。写し (組の代表) なら倉庫の元の種子、そうでなければそのまま。"""
+        return self._originals.get(id(seed), seed)
 
     def mergeable(self, seed):
         """併合/reinforce の候補になれるか (改修5 §5.1): 同クラス ∧ 同 kind ∧ 同 project ∧
@@ -3277,7 +3440,8 @@ class AlayaStore:
             return GERMINATION_THRESHOLD_BY_CLASS["圓成實"]
         return GERMINATION_THRESHOLD_BY_CLASS.get(seed.get("sansho"), GERMINATION_THRESHOLD_UNCLASSIFIED)
 
-    def _germination_verdicts(self, input_text, context_texts=(), project=None, include_dispositions=True, shadows=None):
+    def _germination_verdicts(self, input_text, context_texts=(), project=None, include_dispositions=True, shadows=None,
+                              seeds=None):
         """発芽の判定 (`germinate` と観測 `engine.explain_recall` の唯一の判定箇所・inspect spec §3.1)。
 
         戻り値: 全種子の `(seed, fired, reason, matched_conditions)` のリスト。**状態は変えない**
@@ -3286,7 +3450,8 @@ class AlayaStore:
         `reason` は発芽したとき None、落ちたときは最初に引っかかった理由 (GERMINATION_REASON_*)。
         判定の順は superseded → 取り下げ → project → 強度 → 再開点 → 性向 → 双子 → 休眠 → 縁 → 上限。どれも独立の条件なので
         順序で発芽の結果は変わらない (理由の表示だけが決まる)。`shadows` は呼び手が計算済みの `_twin_shadows` を渡すとき
-        だけ指定する (`_circle_verdicts` が 1 recall で 1 回だけ計算するため。省略時は自分で計算する)。`matched_conditions` は縁の判定まで
+        だけ指定する (`_circle_verdicts` が 1 recall で 1 回だけ計算するため。省略時は自分で計算する)。読む種子は `current_seeds` の
+        結果で、`seeds` は呼び手が計算済みのそれを渡すとき (`shadows` は `id(seed)` が鍵なので同じ列から作る)。`matched_conditions` は縁の判定まで
         進んだ種子で一致した縁の語 (重複も数える = 一致数の数え方は改修5 から不変)。
         """
         if isinstance(context_texts, str):
@@ -3297,9 +3462,11 @@ class AlayaStore:
         match_memo = {}
         candidates = []
         rejected = []
+        if seeds is None:
+            seeds = current_seeds(self.state["seeds"])
         if shadows is None:
-            shadows = _twin_shadows(self.state["seeds"])
-        for seed in self.state["seeds"]:
+            shadows = _twin_shadows(seeds)
+        for seed in seeds:
             if _is_superseded(seed):
                 rejected.append((seed, False, GERMINATION_REASON_SUPERSEDED, []))
                 continue
@@ -3372,9 +3539,21 @@ class AlayaStore:
         """発芽した種子の観測欄を更新する (メモリ上だけ: 保存は呼び手の `_locked` の 1 回、standalone なら `commit()`)。"""
         life = self.state["life"]
         for seed in seeds:
-            seed["last_fired"] = life
-            seed["fire_count"] = seed.get("fire_count", 0) + 1
-            seed["miss_streak"] = 0
+            stored = self._stored_seed(seed)
+            stored["last_fired"] = life
+            stored["fire_count"] = stored.get("fire_count", 0) + 1
+            stored["miss_streak"] = 0
+            if stored is not seed:   # 組の代表の写しを返す呼び手にも同じ観測欄を見せる
+                seed["last_fired"] = life
+                seed["fire_count"] = stored["fire_count"]
+                seed["miss_streak"] = 0
+
+    def _stored_seed(self, seed):
+        """`current_seeds` の写しなら id で引いた元の種子、倉庫の dict そのものならそのまま。"""
+        if any(s is seed for s in self.state["seeds"]):
+            return seed
+        found = self._find_seed(seed.get("id"))
+        return seed if found is None else found
 
     @staticmethod
     def _kind_limits(include_dispositions):
@@ -3390,16 +3569,18 @@ class AlayaStore:
         inject: kind 別の許可クラス (INJECTION_INDEX_CLASSES_BY_KIND) と kind 別上限 0 の kind を除く。
         consolidate: 全 kind・全クラス (LLM に reinforce/supersede の候補として見せる・§11.2)。"""
         # 判定は `_index_verdicts` だけで行い、ここは候補の集合を元の並び (倉庫の順を安定ソート) で返す。
+        seeds = current_seeds(self.state["seeds"])
         picked = {
             id(seed)
-            for seed, _, reason in self._index_verdicts(project, purpose, include_dispositions)
+            for seed, _, reason in self._index_verdicts(project, purpose, include_dispositions, seeds=seeds)
             if reason in (None, INDEX_REASON_MAX)
         }
-        out = [seed for seed in self.state["seeds"] if id(seed) in picked]
+        out = [seed for seed in seeds if id(seed) in picked]
         out.sort(key=_index_sort_key)
         return out
 
-    def _index_verdicts(self, project, purpose, include_dispositions=False, limit=INDEX_MAX, fired_ids=frozenset()):
+    def _index_verdicts(self, project, purpose, include_dispositions=False, limit=INDEX_MAX, fired_ids=frozenset(),
+                        seeds=None):
         """索引の判定 (`index` / `seed_count` / `engine.explain_recall` の唯一の判定箇所・inspect spec §3.1)。
 
         戻り値: 全種子の `(seed, included, reason)` のリスト。**状態は変えない** (seed は内部 state の
@@ -3414,11 +3595,13 @@ class AlayaStore:
         依存するので順序に依存する (他の検査は互いに独立で、順序は理由の表示だけを決める)。群の成員は代表 1 件
         (③ の 1 項目) に畳まれ、上限 (kind 別・`limit`) は項目単位で当たる。
         """
+        if seeds is None:
+            seeds = current_seeds(self.state["seeds"])
         if purpose == "inject":
-            return self._inject_index_plan(project, include_dispositions, limit, fired_ids)["verdicts"]
+            return self._inject_index_plan(project, include_dispositions, limit, fired_ids, seeds=seeds)["verdicts"]
         candidates = []
         rejected = []
-        for seed in self.state["seeds"]:
+        for seed in seeds:
             if _is_superseded(seed):
                 rejected.append((seed, False, INDEX_REASON_SUPERSEDED))
                 continue
@@ -3452,7 +3635,7 @@ class AlayaStore:
         return members_of
 
     def _inject_index_plan(self, project, include_dispositions, limit, fired_ids, shadows=None, grouping=None,
-                          input_text=None):
+                          input_text=None, seeds=None):
         """inject 用の索引判定の本体。戻り値 dict: verdicts (`_index_verdicts` の形)・entries (載る項目
         `[(seed, group 番号 or None)]`・③ の順)・total (limit 前の項目数)。状態は変えない。
         `shadows` / `grouping` (= `(groups, by_seed, members_of)`) は `_circle_verdicts` が 1 回だけ計算して渡す。
@@ -3460,7 +3643,8 @@ class AlayaStore:
         クラス → 強度降順 (index-reach spec §7、#106)。None / 連なりが空なら関わりを飛ばした kind → クラス → 強度降順。
         どちらも同点は後に植わったもの (倉庫の順で後ろ) が先 (spec 2026-12-23-index-relevance-design R2)。承認だけの入力は
         承認の語を除いた残りで測る (`_without_approval`)。"""
-        seeds = self.state["seeds"]
+        if seeds is None:
+            seeds = current_seeds(self.state["seeds"])
         limits = self._kind_limits(include_dispositions)
         if shadows is None:
             shadows = _twin_shadows(seeds)
@@ -3584,10 +3768,10 @@ class AlayaStore:
         (発芽で 1 回・③ の代表選びで 1 回)。戻り値 dict の seed は内部 state の dict そのもの (呼び手は書き換えない)。
         `fired_limit` = ① の描画件数 (None なら発芽した全件)。germination / fired_ids (発芽した全件) / index (3 つ組の列) / entries (`[{"seed","group"}]`・③ の順) / entry_total /
         siblings (② の材料) / global_counts (④ の材料。project が str のときだけ)。"""
-        seeds = self.state["seeds"]
+        seeds = current_seeds(self.state["seeds"])   # 1 回の想起で同じ列を使い回す (双子・群の鍵は id(seed))
         shadows = _twin_shadows(seeds)
         germination = self._germination_verdicts(
-            input_text, context_texts, project, include_dispositions, shadows=shadows
+            input_text, context_texts, project, include_dispositions, shadows=shadows, seeds=seeds
         )
         fired = [seed for seed, did_fire, _, _ in germination if did_fire]
         fired_ids = {seed["id"] for seed in fired if _is_int(seed.get("id"))}
@@ -3599,7 +3783,7 @@ class AlayaStore:
         members_of = self._group_members(seeds, by_seed)
         plan = self._inject_index_plan(
             project, include_dispositions, INDEX_MAX, rendered_ids, shadows=shadows, grouping=(groups, by_seed, members_of),
-            input_text=input_text,
+            input_text=input_text, seeds=seeds,
         )
         hidden_ids = {seed.get("id") for seed in seeds if id(seed) in shadows}
         siblings = []
@@ -3666,7 +3850,7 @@ class AlayaStore:
         """
         texts_n = [sansho._n(t or "").lower() for t in (texts or [])]
         live = [
-            s for s in self.state["seeds"]
+            s for s in current_seeds(self.state["seeds"])
             if is_live(s) and _project_matches(s, projects) and kind_spec(_seed_kind(s)) is not None
         ]
         match_memo = {}
@@ -3862,11 +4046,16 @@ class AlayaStore:
         if decision["decision"] == "遍計所執":
             return self._quarantine_proposal(proposal, decision, life, rec)
 
+        seeds, rep_of, originals = _current_view(self.state["seeds"])   # 相手選びと判定はこの列だけを読む
+        if rep_of and injected_by_turn is not None:   # 注入済みの id も後ろの員は代表に読み替える
+            injected_by_turn = {
+                i: {rep_of[x]["id"] if x in rep_of else x for x in ids} for i, ids in injected_by_turn.items()
+            }
         reading = _read_proposal(window, proposal, decision, life, rec, replacement_for, injected_by_turn, session_by_turn)
         if reading is None:
             return rec.result
-        judge = _ImprintJudge(reading, rec, self.state["seeds"])
-        choice = self._choose_target(reading, rec)   # 段 6
+        judge = _ImprintJudge(reading, rec, seeds, rep_of, originals)
+        choice = self._choose_target(reading, rec, judge)   # 段 6
         if choice is None:
             return rec.result
         action, target = choice
@@ -3915,21 +4104,21 @@ class AlayaStore:
         if len(self.state["quarantine"]) > QUARANTINE_MAX:
             self.state["quarantine"] = self.state["quarantine"][-QUARANTINE_MAX:]
 
-    def _choose_target(self, reading, rec):
+    def _choose_target(self, reading, rec, judge):
         """段 6: action と target を決める。再開点 の特則 (同 project に 1 件) で action を supersede に読み替える。
         却下するときは理由を `rec` に書いて None、そうでなければ `(action, target)`。種子は書かない。"""
         proposal = reading.proposal
         action = proposal.get("action")
         if action not in VALID_ACTIONS:
             action = "new"
-        target = self._find_seed(proposal.get("target_id"))
+        target = judge.find(proposal.get("target_id"))
 
         # 再開点 の特則 (改修5 §5.3): 同 project に 1 件。既存があれば action を問わずそれを
         # target にした supersede に読み替える。クラスは問わない: 依他起の再開点が圓成實の再開点を
         # 置換してよい (2026-10-22 に §12.2 の却下を覆した。WM-3 勝義無性=世代交代可能性を保つ。
         # 旧値は history に残る)。他の kind の越境禁止と、クラス跨ぎの併合/reinforce 禁止は残す。
         if reading.kind == "再開点":
-            existing = _live_resume_point(self.state["seeds"], reading.project)
+            existing = _live_resume_point(judge.seeds, reading.project)
             # B (#101): 既存が無く新規になる 再開点 は 圓成實 (全 span が user 接地) のみ。
             if existing is None and reading.sansho_class != "圓成實":
                 rec.reject(RESUME_NEW_ENJOUJITSU_ONLY)
@@ -3999,19 +4188,20 @@ class AlayaStore:
             # 置き換える直前の強度は history の項に残す。同じ記 (content・縁の鍵の集合・class が同じ) は強度を変えない。
             same = _same_claim(target, reading.content, reading.grounded, reading.sansho_class)
             # 値が替わるときだけ、閾値 §8 の世代の境 (今回の分を足す前の evidences の件数) も残す (spec 2026-11-28-threshold-generation-design §3.2)。
-            hist_extra = {} if same else {"evidences_before": len(target.setdefault("evidences", []))}
-            target.setdefault("history", []).append(
-                _history_entry(target, reading.life, "superseded", strength=target["strength"], **hist_extra))
-            target["content"] = reading.content
-            target["conditions"] = list(reading.grounded)
-            target["polarity"] = reading.polarity
-            target["sansho"] = reading.sansho_class
+            seed = judge.stored(target)   # 判定は代表 (写し)、書くのは元の種子
+            hist_extra = {} if same else {"evidences_before": len(seed.setdefault("evidences", []))}
+            seed.setdefault("history", []).append(
+                _history_entry(seed, reading.life, "superseded", strength=seed["strength"], **hist_extra))
+            seed["content"] = reading.content
+            seed["conditions"] = list(reading.grounded)
+            seed["polarity"] = reading.polarity
+            seed["sansho"] = reading.sansho_class
             if not same:
-                target["strength"] = reading.gained
-            target.setdefault("evidences", []).extend(reading.evidence_entries)
+                seed["strength"] = reading.gained
+            seed.setdefault("evidences", []).extend(reading.evidence_entries)
             also = self._supersede_siblings(target, reading, rec, judge)
-            rec.log_entry["seed_id"] = target["id"]
-            rec.result["seed"] = copy.deepcopy(target)
+            rec.log_entry["seed_id"] = seed["id"]
+            rec.result["seed"] = copy.deepcopy(seed)
             rec.result["is_new"] = False
             rec.result["superseded"] = True
             rec.result["also_superseded"] = also
@@ -4026,7 +4216,7 @@ class AlayaStore:
         kind = reading.kind
         also = []
         grounded_set = set(reading.grounded)
-        for seed in self.state["seeds"]:
+        for seed in judge.seeds:
             if seed is target or not is_live(seed):
                 continue
             if _seed_kind(seed) != kind or _seed_project(seed) != reading.project:
@@ -4043,10 +4233,11 @@ class AlayaStore:
                 if untouched is not None:
                     rec.note("横断 supersede 見送り: #{} の記「{}」に新しい言が触れていない(部分交代)".format(seed["id"], untouched))
                     continue
-            seed.setdefault("history", []).append(
-                _history_entry(seed, reading.life, "superseded_by", superseded_by=target["id"])
+            stored = judge.stored(seed)
+            stored.setdefault("history", []).append(
+                _history_entry(stored, reading.life, "superseded_by", superseded_by=target["id"])
             )
-            seed["superseded_by"] = target["id"]
+            stored["superseded_by"] = target["id"]
             also.append(seed["id"])
         if also:
             rec.note("横断 supersede: #{} が {} を隠した".format(target["id"], also))
@@ -4104,7 +4295,7 @@ class AlayaStore:
                 rec.note("reinforce 不可: target と縁を必要語数共有しないため new として扱う")
             elif not judge.vd_of(target):
                 # VD (#3): 値の縁が食い違うなら強めず、類似併合へ進む (そこでも同じ vd_of で target は候補から外れる = この種子には併合しない。ほかの種子に併合するか new になるかは併合の規則どおり)
-                self._reinforce_seed(target, reading, rec)
+                self._reinforce_seed(judge.stored(target), reading, rec)
                 return True
         return False
 
@@ -4112,14 +4303,14 @@ class AlayaStore:
         """段 9 の候補選び: 候補集合から最良 1 件を選ぶ (best_any / best_seed の二本立てはやめた: 縁を共有しない生きた種子が
         類似度で勝って、取り下げ中の W を隠すのを防ぐ)。`(最良の種子か None, その類似度)`。種子は書かない。
           生きた (双子に隠されていない) 種子: 類似度 >= 閾値 ∧ 縁を min(2, 小さい側の縁数) 語以上共有 (片側の縁が 0 語なら共有扱い、#104)。
-          取り下げ中の種子 (shadow_on) と双子に隠された H: 類似度 >= 閾値のみ。これらは併合先でなく門番で、
+          取り下げ中の種子 (shadow_on。組の後ろの員は `merge_candidates` の門) と双子に隠された H: 類似度 >= 閾値のみ。これらは併合先でなく門番で、
           縁の共有を求めると縁の語の差し替えで人の取り下げ・双子照合を迂回できてしまう (HIGH の再発)。"""
         best_seed = None
         best_score = 0.0
-        for seed in self.state["seeds"]:
+        for seed, hit, gate in judge.merge_candidates(self.state["seeds"]):
             if (
                 not judge.mergeable(seed)
-                or (is_withdrawn(seed) and not shadow_on)
+                or ((gate or is_withdrawn(seed)) and not shadow_on)
                 # 門で倒した target は生きた種子への類似併合から外す。双子として隠された H は双子照合のために残す。
                 or (seed is excluded and judge.shadows.get(id(seed)) is None)
             ):
@@ -4127,14 +4318,14 @@ class AlayaStore:
             score = _merge_similarity(seed, reading.content, reading.grounded)
             if score < MERGE_SIMILARITY_THRESHOLD:
                 continue
-            guard = is_withdrawn(seed) or judge.shadows.get(id(seed)) is not None
+            guard = gate or is_withdrawn(seed) or judge.shadows.get(id(seed)) is not None
             if not guard and (
                 reading.kind not in SIMILARITY_MERGE_KINDS or not _shares_condition(seed, reading.grounded) or judge.vd_of(seed)
             ):
                 continue
             if score > best_score:
                 best_score = score
-                best_seed = seed
+                best_seed = hit
         return best_seed, best_score
 
     def _merge_similar(self, target, excluded, reading, rec, judge):
@@ -4168,7 +4359,7 @@ class AlayaStore:
         # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。R' (Issue #1)。
         if judge.record_only_d_r_rreq(best_seed) is not None:
             return True
-        self._reinforce_seed(best_seed, reading, rec)
+        self._reinforce_seed(judge.stored(best_seed), reading, rec)
         return True
 
     def _match_settled(self, target, excluded, reading, rec, judge):
@@ -4183,7 +4374,7 @@ class AlayaStore:
             sc_norm = sansho._n(content).strip().casefold() if isinstance(content, str) else ""
             sc_best = None
             if sc_norm:
-                for seed in self.state["seeds"]:
+                for seed in judge.seeds:
                     if (
                         seed.get("sansho") != "圓成實"
                         or not is_live(seed)
@@ -4248,7 +4439,7 @@ class AlayaStore:
                     default_hits = []
                     relaxed_hit = None
                     for sid in injected_ids:
-                        seed = self._find_seed(sid)
+                        seed = judge.find(sid)
                         if seed is None or not is_live(seed):
                             continue
                         if _shares_conditions_strict(seed, reading.grounded):
@@ -4290,7 +4481,7 @@ class AlayaStore:
                 rn_hit = None
                 rn_values = []
                 for sid in sorted(rn_ids):
-                    seed = self._find_seed(sid)
+                    seed = judge.find(sid)
                     if (
                         seed is None
                         or not is_live(seed)

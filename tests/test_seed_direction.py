@@ -20,7 +20,7 @@ from tests.test_inspect import P, _seed  # noqa: E402
 from tests.test_section_grants import SECRET, _after, _EngineCase  # noqa: E402
 
 _ALL = frozenset({"history", "strength", "content", "conditions", "sansho", "polarity",
-                  "superseded_by", "withdrawn", "evidences"})
+                  "superseded_by", "withdrawn", "evidences", "same_as", "same_as_echo"})
 
 
 class TestDirectionFields(unittest.TestCase):

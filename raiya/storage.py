@@ -96,8 +96,10 @@ SECTION_GRANTS = {
 }
 
 # 持続層の種子の値の向き (形式検証 R7、2c)。書く区間の flush が、変わった既存の行ごとに旧い本文と比べる欄。
+# `same_as`・`same_as_echo` (一つの言から一つの種の欄) は植えるときだけ書き、既存の行では足すのも消すのも不可。
+# どの権利の `seed_fields` にも無いので、区間では書く権利の照合が先に拒む。
 SEED_DIRECTION_FIELDS = frozenset({"history", "strength", "content", "conditions", "sansho", "polarity",
-                                   "superseded_by", "withdrawn", "evidences"})
+                                   "superseded_by", "withdrawn", "evidences", "same_as", "same_as_echo"})
 
 # テスト用: 読む区間を閉じる直前に `conn.total_changes` を渡す (P16: 同値 UPDATE はバイトを変えないので、
 # 「読む動詞は書かない」は sha256 に加えてこれが 0 であることでも確かめる)。None なら呼ばない。
@@ -617,6 +619,9 @@ def seed_direction_violations(old_text, seed):
         out.add("withdrawn")
     if _field_changed(old, seed, "evidences") and not _only_appended(old.get("evidences"), seed.get("evidences")):
         out.add("evidences")
+    for name in ("same_as", "same_as_echo"):
+        if _field_changed(old, seed, name):
+            out.add(name)
     return frozenset(out)
 
 
