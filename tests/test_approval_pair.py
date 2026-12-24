@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ["RAIYA_CONFIG"] = ""
 
@@ -1111,6 +1112,297 @@ class TestListedApproval(_Base):
         t0 = time.perf_counter()
         alaya._approval_row(text, [])
         self.assertLess(time.perf_counter() - t0, 5.0)
+
+
+def _old_approval_pair(spans, conditions, window, session_by_turn=None):
+    """基点 53c690f の `_approval_pair` の写し (`turn_index` の往復だけを見る)。乱数の比較の基準。"""
+    turns = window if isinstance(window, (list, tuple)) else ()
+    size = len(turns)
+    if not size or not isinstance(spans, (list, tuple)):
+        return None
+    conds = alaya._folded_conds(conditions)
+    if not conds:
+        return None
+    seats = alaya._seats_of(turns, session_by_turn)
+
+    def project_of(index):
+        project = getattr(turns[index], "project", None)
+        return project if isinstance(project, str) else None
+
+    user_rows = {}
+
+    def user_row_is_approval(j):
+        if j not in user_rows:
+            user_rows[j] = alaya._approval_row(getattr(turns[j], "user_text", None), conds)
+        return user_rows[j]
+
+    for sp in spans:
+        if not isinstance(sp, dict) or sp.get("sansho") == "圓成實":
+            continue
+        i = sp.get("turn_index")
+        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < size:
+            continue
+        raw = alaya._span_text(sp) or ""
+        if not alaya._topic_in_quote_or_body(sp, conds, turns, seats):
+            continue
+        prior_i, own_i = alaya._assistant_parts(turns[i])
+        norm = sansho._n(raw)
+        in_prior = bool(prior_i) and norm in sansho._n(prior_i)
+        in_own = not prior_i or norm in sansho._n(own_i)
+        candidates = []
+        later = next((j for j in range(i + 1, size) if seats[j] == seats[i]), None)
+        if later is not None and in_own and not alaya._assistant_parts(turns[later])[0]:
+            candidates.append(later)
+        if in_prior:
+            candidates.append(i)
+        earlier = next((p for p in range(i - 1, -1, -1) if seats[p] == seats[i]), None)
+        if in_own and (prior_i or earlier is not None):
+            before = prior_i or alaya._assistant_parts(turns[earlier])[1]
+            if any(c in sansho._n(before).casefold() for c in conds):
+                candidates.append(i)
+        for j in candidates:
+            if project_of(i) != project_of(j) or not user_row_is_approval(j):
+                continue
+            for pos, u in enumerate(spans):
+                if not isinstance(u, dict) or u.get("sansho") != "圓成實":
+                    continue
+                u_span = alaya._span_text(u) or ""
+                if (alaya._is_approval_text(u_span) or alaya._approval_text_with_rest(u_span, conds)) and sansho.classify_sansho(
+                    u_span, turns[j].user_text, turns[j].assistant_text
+                ) == "圓成實":
+                    return pos, j
+    return None
+
+
+class TestApprovalPairLaterOccurrence(_Base):
+    """spec 2026-12-24-approval-pair-occurrence-design: assistant の引用が在る往復を `turn_index` の 1 つでなくすべて見る。"""
+
+    PLAIN = "推奨: そのまま。"
+    A = "推奨: 案3 の SQLite A。"
+    B = "推奨: 案3 の SQLite B。"
+
+    def _row(self, user, assistant="了解です", prior=None, ledger_id=1, project=PROJ):
+        return LedgerTurn(user_text=user, assistant_text=assistant, id=ledger_id, project=project, prior_assistant_text=prior)
+
+    def _imprint(self, rows, evidence, **kw):
+        return self._store().imprint(engine._gate_window(rows), _proposal(evidence), **kw)
+
+    def _pair(self, rows, evidence, seats=None):
+        gate = engine._gate_window(rows)
+        d = sansho.evaluate_proposal(_proposal(evidence), gate)
+        return alaya._approval_pair(d["spans"], d["grounded_conditions"], gate, seats)
+
+    def _ids(self, result):
+        return [(e["source"], e["span"], e["ledger_id"]) for e in result["seed"]["evidences"]]
+
+    def test_later_prior_occurrence_pairs_and_repoints_both_spans(self):
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=2),
+        ]
+        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")])
+        self.assertEqual(r["kind"], "決定")
+        self.assertEqual(r["seed"]["sansho"], "依他起")
+        self.assertIn(APPROVAL_PAIR_NOTE, r["reason"])
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 2), ("user", "推奨でGO", 2)])
+        self.assertEqual(r["seed"]["strength"], 1)
+        self.assertEqual([s["turn_index"] for s in r["spans"]], [1, 1])
+
+    def test_fixed_phrase_pairs_on_the_only_row_with_the_topic(self):
+        rows = [
+            self._row("どうしますか", self.PLAIN, ledger_id=1),
+            self._row("別件です", self.PLAIN, ledger_id=2),
+            self._row("推奨でGO", prior="案3 の SQLite にします。" + self.PLAIN, ledger_id=3),
+        ]
+        r = self._imprint(rows, [("assistant", self.PLAIN), ("user", "推奨でGO")])
+        self.assertEqual(r["kind"], "決定")
+        self.assertEqual(self._ids(r), [("assistant", self.PLAIN, 3), ("user", "推奨でGO", 3)])
+        self.assertEqual(r["seed"]["strength"], 1)
+
+    def test_first_later_occurrence_in_window_order(self):
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("別件です", ledger_id=2),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=3),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=4),
+        ]
+        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")])
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 3), ("user", "推奨でGO", 3)])
+
+    def _split_rows(self, other_project=PROJ):
+        # 往復 0 の承認の語は、前の往復が無いので引用と対にならない (座・project の外の往復の承認だけが残る)
+        return [
+            self._row("推奨でGO", RECOMMEND, ledger_id=1),
+            self._row("別件です", ledger_id=2),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=3, project=other_project),
+        ]
+
+    def test_occurrence_in_other_seat_does_not_pair(self):
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        r = self._imprint(self._split_rows(), evidence, session_by_turn=["s", "s", "t"])
+        self.assertEqual(r["kind"], "性向")
+        self.assertIsNone(self._pair(self._split_rows(), evidence, ["s", "s", "t"]))
+        # 同じ座なら立つ
+        self.assertEqual(self._pair(self._split_rows(), evidence, ["s", "s", "s"]), (1, 2))
+
+    def test_occurrence_in_other_project_does_not_pair(self):
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        r = self._imprint(self._split_rows("/proj/other"), evidence)
+        self.assertEqual(r["kind"], "性向")
+        self.assertIsNone(self._pair(self._split_rows("/proj/other"), evidence))
+        self.assertEqual(self._pair(self._split_rows(), evidence), (1, 2))
+
+    def test_repoint_stays_in_the_seat_of_the_pair(self):
+        # 付け替えも座を見る: 座を渡さないと、別の座 t の往復 2 (欄の引用 + 承認) へ付け替わる
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=2),
+            self._row("別件です", ledger_id=3),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=4),
+        ]
+        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")], session_by_turn=["s", "t", "s", "s"])
+        self.assertEqual(r["kind"], "決定")
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 4), ("user", "推奨でGO", 4)])
+
+    def test_repoint_of_turn_index_pair_stays_in_the_seat(self):
+        # turn_index で立つ対: 利用者の span は間の座 t の往復 2 でなく、座 s の往復 3 を指す
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("推奨でGO", ledger_id=2),
+            self._row("推奨でGO", ledger_id=3),
+        ]
+        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")], session_by_turn=["s", "t", "s"])
+        self.assertEqual(r["kind"], "決定")
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 1), ("user", "推奨でGO", 3)])
+
+    def test_turn_index_pair_wins_over_later_occurrence(self):
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("推奨でGO", ledger_id=2),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=3),
+        ]
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        r = self._imprint(rows, evidence)
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 1), ("user", "推奨でGO", 2)])
+        self.assertEqual(r["seed"]["strength"], 2)
+        # turn_index の往復で立たなくすると、後の出現で立つ
+        rows[1] = self._row("別件です", ledger_id=2)
+        r = self._imprint(rows, evidence)
+        self.assertEqual(self._ids(r), [("assistant", RECOMMEND, 3), ("user", "推奨でGO", 3)])
+
+    def test_second_span_at_turn_index_wins_over_first_span_later(self):
+        rows = [
+            self._row("どうしますか", self.A, ledger_id=1),
+            self._row("別件です", self.B, ledger_id=2),
+            self._row("推奨でGO", ledger_id=3),
+            self._row("推奨でGO", prior=self.A, ledger_id=4),
+        ]
+        evidence = [("assistant", self.A), ("assistant", self.B), ("user", "推奨でGO")]
+        self.assertEqual(self._pair(rows, evidence), (2, 2))
+        r = self._imprint(rows, evidence)
+        self.assertEqual(self._ids(r), [("assistant", self.A, 1), ("assistant", self.B, 2), ("user", "推奨でGO", 3)])
+        # 2 本目が無ければ 1 本目が後の出現で立つ
+        self.assertEqual(self._pair(rows, [("assistant", self.A), ("user", "推奨でGO")]), (1, 3))
+
+    def test_later_occurrence_still_needs_topic(self):
+        evidence = [("assistant", self.PLAIN), ("user", "推奨でGO")]
+        rows = [
+            self._row("推奨でGO", self.PLAIN, ledger_id=1),
+            self._row("案3 の SQLite の話です", ledger_id=2),
+            self._row("推奨でGO", prior=self.PLAIN, ledger_id=3),
+        ]
+        self.assertIsNone(self._pair(rows, evidence))
+        self.assertEqual(self._imprint(rows, evidence)["kind"], "性向")
+        rows[2] = self._row("推奨でGO", prior="案3 の SQLite です。" + self.PLAIN, ledger_id=3)
+        self.assertEqual(self._pair(rows, evidence), (1, 2))
+
+    def test_later_occurrence_still_needs_approval(self):
+        evidence = [("assistant", RECOMMEND), ("user", "推奨でGO")]
+        rows = self._split_rows()
+        rows[2] = self._row("推奨でGO でいい？", prior=RECOMMEND, ledger_id=3)
+        self.assertIsNone(self._pair(rows, evidence))
+        self.assertEqual(self._imprint(rows, evidence)["kind"], "性向")
+        rows[2] = self._row("推奨でGO", prior=RECOMMEND, ledger_id=3)
+        self.assertEqual(self._pair(rows, evidence), (1, 2))
+
+    def test_plant_precheck_repoints_both_spans_like_imprint(self):
+        rows = [
+            self._row("どうしますか", RECOMMEND, ledger_id=1),
+            self._row("推奨でGO", prior=RECOMMEND, ledger_id=2),
+        ]
+        gate = engine._gate_window(rows)
+        proposal = _proposal([("assistant", RECOMMEND), ("user", "推奨でGO")])
+        seen = []
+        real = alaya._window_project
+
+        def spy(window, turn_indexes):
+            seen.append(set(turn_indexes))
+            return real(window, turn_indexes)
+
+        with mock.patch.object(alaya, "_window_project", spy):
+            self.assertIsNone(alaya.plant_precheck(gate, proposal))
+            self.assertEqual(seen, [{1}])
+            del seen[:]
+            self.assertEqual(self.store.imprint(gate, proposal)["kind"], "決定")
+            self.assertEqual(seen[0], {1})
+
+    def test_random_against_old_implementation(self):
+        rng = random.Random(22)
+        quotes = [self.A, self.PLAIN]
+        bodies = ["了解です", self.A, self.PLAIN, "案3 の SQLite の件。" + self.PLAIN, self.A + self.PLAIN]
+        users = ["推奨でGO", "推奨でGO", "GO", "どうしますか", "別件です", "推奨でGO でいい？"]
+        same = new_only = 0
+        for n in range(6000):
+            rows = [
+                self._row(
+                    rng.choice(users), rng.choice(bodies),
+                    prior=rng.choice([None, None, rng.choice(bodies)]), ledger_id=k + 1,
+                    project=rng.choice([PROJ, PROJ, PROJ, "/proj/other"]),
+                )
+                for k in range(rng.randint(2, 5))
+            ]
+            seats = rng.choice([None, [rng.choice("sssst") for _ in rows]])
+            evidence = [("assistant", q) for q in rng.sample(quotes, rng.randint(1, 2))]
+            evidence.append(("user", rng.choice(["推奨でGO", "GO"])))
+            gate = engine._gate_window(rows)
+            d = sansho.evaluate_proposal(_proposal(evidence), gate)
+            spans, conds = d.get("spans") or [], d.get("grounded_conditions") or []
+            old = _old_approval_pair(spans, conds, gate, seats)
+            new = alaya._approval_pair(spans, conds, gate, seats)
+            if old is not None:
+                same += 1
+                self.assertEqual(new, old, n)
+                continue
+            if new is None:
+                continue
+            new_only += 1
+            pos, row, a_pos, a_row = alaya._approval_pair_sites(spans, conds, gate, seats)
+            self.assertEqual((pos, row), new, n)
+            seat_of = alaya._seats_of(gate, seats)
+            i = spans[a_pos]["turn_index"]
+            self.assertNotEqual(a_row, i, n)
+            # 引用がその往復に在り、今の条件をその往復で全部満たす
+            text = spans[a_pos]["span"]
+            self.assertEqual(sansho.classify_sansho(text, gate[a_row].user_text, gate[a_row].assistant_text), "依他起", n)
+            moved = dict(spans[a_pos], turn_index=a_row)
+            self.assertEqual(_old_approval_pair([moved, spans[pos]], conds, gate, seats), (1, row), n)
+            # 対の 2 本は、もとの往復と同じ座・同じ project
+            self.assertEqual({seat_of[i]}, {seat_of[a_row], seat_of[row]}, n)
+            self.assertEqual({gate[i].project}, {gate[a_row].project, gate[row].project}, n)
+            # span の順 -> 窓の順で最初に立つ出現
+            for p, sp in enumerate(spans[: a_pos + 1]):
+                if sp["sansho"] != "依他起":   # 接地しない span は turn_index が無い
+                    continue
+                at = sp["turn_index"]
+                for m in range(a_row if p == a_pos else len(gate)):
+                    if m == at or seat_of[m] != seat_of[at] or gate[m].project != gate[at].project:
+                        continue
+                    if sansho.classify_sansho(sp["span"], gate[m].user_text, gate[m].assistant_text) != "依他起":
+                        continue
+                    earlier = [dict(sp, turn_index=m)] + [u for u in spans if u["sansho"] == "圓成實"]
+                    self.assertIsNone(_old_approval_pair(earlier, conds, gate, seats), (n, p, m))
+        self.assertGreaterEqual(same, 50)
+        self.assertGreaterEqual(new_only, 50)
 
 
 if __name__ == "__main__":

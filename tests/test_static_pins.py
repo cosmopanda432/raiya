@@ -442,7 +442,10 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         ('alaya.py', '_narrow_to_shared_seat', 'dict(proposal)'): 1,
         ('alaya.py', '_narrow_to_shared_seat', 'dict(r, turn_index=first)'): 1,
         ('alaya.py', '_read_proposal', 'dict(decision, spans=repointed)'): 1,
-        ('alaya.py', '_read_proposal', 'dict(repointed[pos], turn_index=row)'): 1,
+        # 承認の対の付け替え (#22): どれも span の写しの turn_index だけを上書きし、三性 (sansho) には触れない。`_read_proposal` と `plant_precheck` が共有する。
+        ('alaya.py', '_approval_pair_sites.pair_at', 'dict(sp, turn_index=i)'): 1,   # 題を後の出現の往復で見るための写し (返さない)
+        ('alaya.py', '_repoint_approval_pair', 'dict(repointed[pos], turn_index=row)'): 1,
+        ('alaya.py', '_repoint_approval_pair', 'dict(repointed[assistant_pos], turn_index=assistant_row)'): 1,
         ('alaya.py', 'AlayaStore._match_echo', 'injected_ids.update(injected_by_turn[i])'): 1,
         ('alaya.py', '_group_copy', 'dict(entry, evidences_before=-1)'): 1,   # 読む写しの history の項 (same_as の組・壊れた値の読みを保つ)
         ('alaya.py', '_group_copy', 'dict(rep)'): 1,   # 組の代表の写し (rep は倉庫の種子。提案ではない)
@@ -451,7 +454,6 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.plain if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.sep if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.wide if r not in hit and r in piece])'): 1,
-        ('alaya.py', 'plant_precheck', 'dict(spans[pair[0]], turn_index=pair[1])'): 1,
         ('engine.py', 'MemoryEngine.explain_recall._op', "dict(_seed_summary(e['seed']), reason=INDEX_REASON_BUDGET)"): 1,
         ('engine.py', 'MemoryEngine.explain_recall._op', 'dict(_seed_summary(s), matched_conditions=list(m))'): 1,
         ('engine.py', 'MemoryEngine.explain_recall._op', 'dict(_seed_summary(s), reason=r)'): 1,
@@ -492,7 +494,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         "AlayaStore._groupable", "AlayaStore._on_record_only", "AlayaStore._match_similar", "AlayaStore._match_settled", "AlayaStore._match_echo", "AlayaStore._match_request_echo",
         "AlayaStore._plant_seed",
         "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
-        "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection", "_is_observed_window",
+        "_narrow_to_shared_seat", "_read_proposal", "_repoint_approval_pair", "_collect_evidence", "_form_rejection", "_is_observed_window",
         "_kind_window_refusal", "_current_view", "_group_copy", "_history_owner", "_lent_history", "_is_echo_member", "AlayaStore._withdrawn_by_content", "_withdrawn_gate_applies", "_user_span_holds_form", "_user_stated_content",
     )
     # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。

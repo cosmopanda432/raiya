@@ -760,11 +760,8 @@ def plant_precheck(window, proposal, seeds=None, exclude_id=None):
         return kind_note
     spans = decision["spans"]
     if kind_note == APPROVAL_PAIR_NOTE:
-        # imprint と同じ: 承認の span を対の往復へ付け替えてから project を判定する (付け替えないと窓の最初の GO の project で判定が食い違う)
-        pair = _approval_pair(spans, decision["grounded_conditions"], window)
-        if pair is not None:
-            spans = list(spans)
-            spans[pair[0]] = dict(spans[pair[0]], turn_index=pair[1])
+        # imprint と同じ: 対の span 2 本を対の往復へ付け替えてから project を判定する (付け替えないと窓の最初の GO の project で判定が食い違う)
+        spans = _repoint_approval_pair(spans, decision["grounded_conditions"], window)
     indexes = {s["turn_index"] for s in spans}
     status, value = _window_project(window, indexes)
     if status == "reject":
@@ -1668,12 +1665,36 @@ def _assistant_parts(turn):
 
 
 def _approval_pair(spans, conditions, window, session_by_turn=None):
-    """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
+    """承認の対 (spec §3.3): 戻り値 `(span_pos, row)` か None。`span_pos` は利用者の承認の span の位置、`row` は承認の往復。
+    中身は `_approval_pair_sites` (assistant の側の位置と往復も返す) の前 2 つ。純関数・何も書かない。"""
+    sites = _approval_pair_sites(spans, conditions, window, session_by_turn)
+    return None if sites is None else sites[:2]
+
+
+def _repoint_approval_pair(spans, conditions, window, session_by_turn=None):
+    """承認の対の span 2 本 (利用者の承認・assistant の推奨) の `turn_index` を、対になった往復へ付け替えた列を返す (対が無ければ `spans` のまま)。
+    ゲートの `turn_index` は最初に接地した往復なので、付け替えないと project の判定・根拠の `ledger_id`・強度が対の外の往復を指す。
+    `_read_proposal` と `plant_precheck` が同じものを使う。元の列と dict は変えない。純関数。"""
+    sites = _approval_pair_sites(spans, conditions, window, session_by_turn)
+    if sites is None:
+        return spans
+    pos, row, assistant_pos, assistant_row = sites
+    repointed = list(spans)
+    repointed[pos] = dict(repointed[pos], turn_index=row)
+    repointed[assistant_pos] = dict(repointed[assistant_pos], turn_index=assistant_row)
+    return repointed
+
+
+def _approval_pair_sites(spans, conditions, window, session_by_turn=None):
+    """承認の対の在りか: 戻り値 `(span_pos, row, assistant_pos, assistant_row)` か None。`spans` は `evaluate_proposal` の span dict の列、`conditions` は
     ゲートの接地した縁。assistant の推奨の span (圓成實 でない span) が題を持ち (縁が、引用した文 (問いの部分も含む) か、その引用が在る同じ本文に在る。
     `_topic_in_quote_or_body`・spec 2026-12-16-topic-rule-design §2)、それに続く同じ座の最初の往復
     (前の往復の推奨の形。先に見る)、または同じ往復 (前の同じ座の往復の assistant の本文に縁がある言い直しの形) の user の本文が
     承認 (`_approval_row`: 短い承認の往復全体、または承認の文 + 縁・訂正・却下・好み・否定の印・承認の語を持たない別の文、または「、」で切った句 (Issue #25)) で、その往復で接地する
     user の span が承認 (`_is_approval_text`、または縁つきの `_approval_text_with_rest`。Issue #25) であり、2 つの往復の project が同じとき当たる。
+    assistant の span の往復 (`assistant_row`) は、まず全 span を `turn_index` の往復だけで見る。どれも立たないときに限り、span の順に、同じ引用が在る
+    (三性が 依他起) 残りの往復を窓の順に見る (`turn_index` の往復と同じ座・同じ project のものに限る。最初に立った対を採る。
+    spec 2026-12-24-approval-pair-occurrence-design §2)。
     座は `session_by_turn` (str 以外は None の 1 つの座。None なら全往復が 1 つの座)。純関数・何も書かない。"""
     turns = window if isinstance(window, (list, tuple)) else ()
     size = len(turns)
@@ -1695,15 +1716,12 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
             user_rows[j] = _approval_row(getattr(turns[j], "user_text", None), conds)
         return user_rows[j]
 
-    for sp in spans:
-        if not isinstance(sp, dict) or sp.get("sansho") == "圓成實":
-            continue
-        i = sp.get("turn_index")
-        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < size:
-            continue
+    def pair_at(sp, i):
+        """assistant の span `sp` の往復を `i` としたときの対 `(span_pos, row)` か None。"""
         raw = _span_text(sp) or ""
-        if not _topic_in_quote_or_body(sp, conds, turns, seats):   # 題: 引用 (問いの部分も含む) か同じ本文に縁が在る (spec 2026-12-16-topic-rule-design §2)
-            continue
+        # 題: 引用 (問いの部分も含む) か同じ本文に縁が在る (spec 2026-12-16-topic-rule-design §2)
+        if not _topic_in_quote_or_body(dict(sp, turn_index=i), conds, turns, seats):
+            return None
         prior_i, own_i = _assistant_parts(turns[i])
         norm = sansho._n(raw)
         in_prior = bool(prior_i) and norm in sansho._n(prior_i)
@@ -1730,6 +1748,31 @@ def _approval_pair(spans, conditions, window, session_by_turn=None):
                     u_span, turns[j].user_text, turns[j].assistant_text
                 ) == "圓成實":
                     return pos, j
+        return None
+
+    assistant_spans = []   # (位置, span, turn_index)
+    for a_pos, sp in enumerate(spans):
+        if not isinstance(sp, dict) or sp.get("sansho") == "圓成實":
+            continue
+        i = sp.get("turn_index")
+        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < size:
+            continue
+        assistant_spans.append((a_pos, sp, i))
+
+    for a_pos, sp, i in assistant_spans:
+        found = pair_at(sp, i)
+        if found is not None:
+            return found + (a_pos, i)
+    for a_pos, sp, i in assistant_spans:
+        raw = _span_text(sp) or ""
+        for m in range(size):
+            if m == i or seats[m] != seats[i] or project_of(m) != project_of(i):
+                continue
+            if sansho.classify_sansho(raw, turns[m].user_text, turns[m].assistant_text) != "依他起":
+                continue
+            found = pair_at(sp, m)
+            if found is not None:
+                return found + (a_pos, m)
     return None
 
 
@@ -3100,18 +3143,15 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
     if refusal is not None:
         rec.reject(refusal)
         return None
-    # T1 (承認の対): 承認の span の往復を、対の承認の往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、窓に GO が
-    # 複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
+    # T1 (承認の対): 承認の span と推奨の span の往復を、対になった往復へ付け替える (ゲートの turn_index は最初に接地した往復なので、
+    # 窓に GO や同じ引用が複数あると食い違う。X1 の付け替えと同じ作法)。これで ledger_id・強度・描画の「往復 N」が対の往復を指す。
     approval_pair_only = kind_note == APPROVAL_PAIR_NOTE
     topic_borrowed = kind_note == TOPIC_BORROWED_NOTE   # 題を前の本文から借りた 決定 (VD・EC2' が承認の対と同じ扱いにする)
     if approval_pair_only:
-        pair = _approval_pair(decision["spans"], decision["grounded_conditions"], window, session_by_turn)
-        if pair is not None:   # `_resolve_kind` が同じ引数で当てたので None にはならない
-            pos, row = pair
-            repointed = list(decision["spans"])
-            repointed[pos] = dict(repointed[pos], turn_index=row)
-            decision = dict(decision, spans=repointed)
-            rec.result["spans"] = repointed
+        # `_resolve_kind` が同じ引数で対を当てたので、付け替えは必ず起きる
+        repointed = _repoint_approval_pair(decision["spans"], decision["grounded_conditions"], window, session_by_turn)
+        decision = dict(decision, spans=repointed)
+        rec.result["spans"] = repointed
     if replacement_for is not None:
         # 人間の置き換え (raiya-correct replace): 由来を理由に残す。B4 の影はこの呼び出しでは飛ばす。
         rec.note("置き換え: 取り下げた #{} の代わり (人間の宣言)".format(replacement_for))
