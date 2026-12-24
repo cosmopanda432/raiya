@@ -210,6 +210,105 @@ class TestSlashRuleProperties(unittest.TestCase):
         self.assertGreater(min(same_checked, dropped, returned), 50)
 
 
+class TestPathCutAtKanjiOrKatakana(unittest.TestCase):
+    """Issue #34 (spec 2026-12-24-path-cut-at-kanji-design §4・§8): 漢字・カタカナで切れた path は最後の `/` までを読む。"""
+
+    def check(self, text, expected):
+        got = extract_local_paths(text)
+        self.assertEqual(got, tuple(expected), text)
+        self.assertTrue(all(p in text for p in got), text)
+
+    def test_issue_34_cut_in_the_middle_of_a_file_name(self):
+        self.check("/srv/data/29_\u5831\u544a.md にある", ["/srv/data/"])
+
+    def test_katakana_long_vowel_iteration_and_halfwidth_cut(self):
+        for name in ("x_\u30ab\u30e1\u30e9.md", "x_\u30fc.md", "x_\u3005.md", "x_\uff92\uff93.md"):
+            self.check("/srv/data/" + name, ["/srv/data/"])
+        self.check("~/a/b_\u5831\u544a.md", ["~/a/"])
+
+    def test_every_listed_range_end_cuts(self):
+        for ch in "\u30a1\u30fa\u30fc\u30ff\u3005\u3400\u4dbf\u4e00\u9fff\uf900\ufaff\uff66\uff9f":
+            self.check("/srv/data/x" + ch, ["/srv/data/"])
+
+    def test_other_cuts_are_unchanged(self):
+        # ひらがな (U+3041・U+309F)・゠ (U+30A0)・・ (U+30FB)・、・空白・括弧・ハングル
+        for ch in "\u3041\u309f\u30a0\u30fb\uff65\u3001 (\uff08\ud55c":
+            self.check("/srv/app/x" + ch + "a", ["/srv/app/x"])
+        self.check("/srv/data/\u5831\u544a/a.md", ["/srv/data/"])
+
+    def test_reject_char_adjacent_is_still_excluded(self):
+        for text in ("/srv/data/x*\u5831", "/srv/data/x?\u5831", "/srv/data/x$\u5831", "/srv/data/x\ufffc"):
+            self.check(text, [])
+
+    def test_shortened_path_needs_two_components(self):
+        self.check("/srv/29_\u5831\u544a.md", [])
+        self.check("~/x\u5831", [])
+        self.check("/srv\u5831", [])
+
+    def test_dot_rules_apply_to_the_shortened_path(self):
+        self.check("/a/b/c..\u5831", ["/a/b/"])
+        self.check("/srv/data/file.\u5831", ["/srv/data/"])
+        self.check("/a/.../b/c\u5831", [])   # 途中の省略は縮めた後も残る
+        self.check("/a/./b/c\u5831", [])
+
+    def test_two_paths_in_the_same_folder(self):
+        self.check("/srv/data/29_\u5831\u544a.md と /srv/data/30_\u5831\u544a.md", ["/srv/data/"])
+        self.check("/srv/data/29_\u5831\u544a.md と /srv/data/x.md", ["/srv/data/", "/srv/data/x.md"])
+
+    def test_limits_that_are_not_desired_behaviour(self):
+        """望ましい動きではない (spec §6)。漢字の語が貼り付くとフォルダまで縮み、ひらがなを含むファイル名は今も途中で切れる。"""
+        self.check("/srv/app/raiya\u914d\u4e0b", ["/srv/app/"])
+        self.check("/srv/data/29_\u307e\u3068\u3081.md", ["/srv/data/29_"])
+
+
+    def test_numeric_only_path_cut_at_kanji_is_not_a_place_form(self):
+        # spec §6 の最後の項: 縮めて区画の ASCII が数字だけになる語は形にならない。区切りの語を持てば形になる
+        for quote in ("/12/24\u7248", " /1/2\u6f22"):
+            self.assertFalse(form_in_user_spans_for_kind("所在", [quote], []), quote)
+        self.assertTrue(form_in_user_spans_for_kind("所在", ["/srv/29_\u5831\u544a.md"], []))
+
+
+class TestCutRuleProperties(unittest.TestCase):
+    """§8 の 5 の (a)(b)。旧 = 終わりの側の条件だけを外した実装 (= db96067 の動き)。"""
+
+    ATOMS = ["/", "/", "/", "~", "~/", ".", "..", "...", "\u2026", " ", ":", "$", "*", "<", ">", "\ufffc", "-", "_",
+             "a", "x1", "\u6f22", "\u30ab", "\u30fc", "\u3005", "\uff71", "\u306f", "\u30fb", "\u3001", "\u30a0", "(",
+             "/a/b", " /a/b/", "/a/b\u6f22"]
+    CUT = re.compile("[A-Za-z0-9._\\-+@%~/][\u30a1-\u30fa\u30fc-\u30ff\u3005\u3400-\u4dbf\u4e00-\u9fff"
+                     "\uf900-\ufaff\uff66-\uff9f]")
+    RUN = re.compile("(?=([A-Za-z0-9._\\-+@%~/]+)[\u30a1-\u30fa\u30fc-\u30ff\u3005\u3400-\u4dbf\u4e00-\u9fff"
+                     "\uf900-\ufaff\uff66-\uff9f])")
+
+    def texts(self):
+        rng = random.Random(34)
+        for _ in range(20000):
+            yield "".join(rng.choice(self.ATOMS) for _ in range(rng.randint(1, 10)))
+
+    def old(self, text):
+        with mock.patch.object(alaya, "_WORD_AFTER_PATH_RE", re.compile("(?!)")):
+            return extract_local_paths(text)
+
+    def test_properties(self):
+        same_checked = shortened = 0
+        for text in self.texts():
+            old, new = self.old(text), extract_local_paths(text)
+            replaced = text.replace("\u2026", "...")
+            if not self.CUT.search(replaced):   # (a)
+                self.assertEqual(new, old, text)
+                same_checked += bool(old)
+            # (b): 旧が返すか、旧の読み (path の字の連) を最後の `/` まで縮めたもの (点の区画の検査はその後に当たる)
+            readings = set()
+            for m in self.RUN.finditer(replaced):
+                cut = m.group(1)[:m.group(1).rfind("/") + 1]
+                readings.add(cut)
+                readings.add(re.sub(r"/\.{3,}/+\Z", "", cut))   # 末尾の点だけの区画を落とす既存の扱い
+                readings.add(re.sub(r"/\.{3,}\Z", "", cut))
+            for path in new:
+                self.assertTrue(path in old or path in readings, (text, path, old))
+                shortened += path not in old
+        self.assertGreater(min(same_checked, shortened), 50)
+
+
 class _TmpCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="raiya_dormancy_"))
@@ -336,6 +435,136 @@ class TestAbsentLocalPaths(_TmpCase):
         with mock.patch("raiya.alaya.os.stat", side_effect=spy):
             _absent_local_paths(seed)
         self.assertEqual(sorted(calls), sorted([self.path("a.md"), self.path("b.md")]))
+
+
+class TestCutPathDormancy(_TmpCase):
+    """Issue #34: 実際のファイルを置いて、休眠・発芽・索引を見る。"""
+
+    def put(self, name):
+        p = self.path(name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("x")
+        return p
+
+    def test_issue_34_existing_japanese_file_is_not_dormant(self):
+        p = self.put("29_\u5831\u544a.md")
+        seed = self.loc_seed(1, p)
+        self.assertEqual(_absent_local_paths(seed), ())
+        eng = self.engine([seed])
+        self.assertEqual(_ids(eng.recall("資料", project=P)["seeds"]), [1])
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [1])
+
+    def test_missing_folder_is_still_dormant(self):
+        seed = self.loc_seed(1, self.path("gone/29_\u5831\u544a.md"))
+        self.assertEqual(_absent_local_paths(seed), (self.path("gone") + "/",))
+        eng = self.engine([seed])
+        self.assertEqual(_ids(eng.recall("資料", project=P)["seeds"]), [])
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [])
+
+    def test_missing_file_in_existing_folder_is_not_dormant_limit(self):
+        """望ましい動きではない (spec §6): フォルダが在れば、ファイルが消えていても休眠にならない。"""
+        self.assertEqual(_absent_local_paths(self.loc_seed(1, self.path("29_\u5831\u544a.md"))), ())
+
+    def test_property_existing_written_name_is_never_dormant(self):
+        """§8 の 5 の (c)。名はひらがなと区切りの字を含まない。末尾が `.` の名は除く (今の「文末の句点を落とす」規則の側)。"""
+        atoms = ["a", "Z", "7", "_", "-", ".", "..", "+", "@", "%", "~", "\u6f22", "\u5831", "\u30ab", "\u30fc",
+                 "\u3005", "\uff71", "\u9fff", "\uf900"]
+        rng = random.Random(34)
+        written = cut = 0
+        for n in range(400):
+            parts = []
+            for _ in range(rng.randint(1, 3)):
+                part = "".join(rng.choice(atoms) for _ in range(rng.randint(1, 5)))
+                parts.append(part if part.strip(".") else "d" + part)
+            if parts[-1].endswith("."):
+                parts[-1] += "a"
+            p = self.put("n{}/{}".format(n, "/".join(parts)))
+            seed = self.loc_seed(1, p)
+            self.assertEqual(_absent_local_paths(seed), (), p)
+            written += 1
+            cut += p not in extract_local_paths(p)
+        self.assertEqual(written, 400)
+        self.assertGreater(cut, 100)
+
+
+class TestDroppedCutPath(_TmpCase):
+    """spec 2026-12-24-path-cut-at-kanji-design §10: 切れた path を縮めた後の検査で捨てた content は判定不能 (休眠させない)。
+    HOME は自作の tmp に差し替える (終わりに戻る)。"""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"HOME": self.loc})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def content_seed(self, content):
+        return _seed(1, ["資料"], kind="所在", sansho=E, content=content)
+
+    def check_alive(self, content):
+        seed = self.content_seed(content)
+        self.assertEqual(_absent_local_paths(seed), (), content)
+        eng = self.engine([seed])
+        self.assertEqual(_ids(eng.recall("資料", project=P)["seeds"]), [1], content)
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [1], content)
+
+    def test_dropped_one_level_path_with_another_absent_path(self):
+        os.makedirs(self.path("app"))
+        self.check_alive("~/app\u914d\u4e0b\u306b\u5728\u308b\u3002\u65e7\u306f ~/old/x.md")
+
+    def test_existing_one_level_file_with_another_absent_path(self):
+        self.touch("29_\u5831\u544a.md")
+        self.check_alive("~/29_\u5831\u544a.md \u3068 ~/old/x.md")
+
+    def test_slash_command_glued_to_kanji_makes_content_undecidable(self):
+        """望ましい動きではない (path かどうかを字で分けられない)。spec §10 の末尾: 消すより出し続ける側に倒す。"""
+        self.assertEqual(_absent_local_paths(self.content_seed("/compact\u5f8c\u306f ~/old/x.md")), ())
+
+    def test_cut_path_dropped_by_any_later_check_is_undecidable(self):
+        gone = self.path("old/x.md")
+        for cut in ("/a\u5831", "/data/home\u914d\u4e0b", "/a/.../b/c\u5831", "/tmp/\u5831"):
+            self.assertEqual(_absent_local_paths(self.content_seed(cut + " と " + gone)), (), cut)
+
+    def test_dropped_path_that_was_not_cut_is_as_before(self):
+        gone = self.path("old/x.md")
+        for other in ("/tmp", "/a/b*", "/a/.../b", "/a/x*\u5831"):
+            self.assertEqual(_absent_local_paths(self.content_seed(other + " と " + gone)), (gone,), other)
+
+    def test_kept_cut_path_with_both_absent_is_still_dormant(self):
+        seed = self.content_seed("~/gone/29_\u5831\u544a.md と ~/old/x.md")
+        self.assertEqual(_absent_local_paths(seed), ("~/gone/", "~/old/x.md"))
+        eng = self.engine([seed])
+        self.assertEqual(_ids(eng.recall("資料", project=P)["seeds"]), [])
+
+    def test_properties_d_and_e(self):
+        """(d) 休眠の content は切れた path を捨てていない。(e) 旧 (終わりの条件なし = db96067) で休眠でなく
+        書かれた path のどれかが在る content は、新でも休眠でない。"""
+        os.makedirs(self.path("app"))
+        os.makedirs(self.path("d/e"))
+        self.touch("29_\u5831\u544a.md")
+        self.touch("d/e/f.md")
+        loc = self.loc
+        kept = [loc + "/d/e/f.md", loc + "/d/gone.md", loc + "/gone/29_\u5831\u544a.md", loc + "/d/\u5831\u544a.md",
+                "~/d/e", "~/d/e\u914d\u4e0b", "~/old/x.md", "/tmp", "/a/b*", "/a/.../b", "\u8cc7\u6599", "docs/a.md"]
+        dropped = ["~/app\u914d\u4e0b", "~/29_\u5831\u544a.md", "/data\u914d\u4e0b", "/a/.../b/c\u5831",
+                   "~/x\u30ab"]
+        rng = random.Random(34)
+        dormant = guarded = 0
+        for _ in range(3000):
+            pieces = [rng.choice(dropped) if rng.random() < 0.15 else rng.choice(kept)
+                      for _ in range(rng.randint(1, 4))]
+            content = rng.choice([" ", " と ", "\u3002", "、"]).join(pieces)
+            seed = self.content_seed(content)
+            new = _absent_local_paths(seed)
+            if new:
+                dormant += 1
+                self.assertFalse(set(pieces) & set(dropped), content)   # (d)
+            with mock.patch.object(alaya, "_WORD_AFTER_PATH_RE", re.compile("(?!)")):
+                old, old_paths = _absent_local_paths(seed), extract_local_paths(content)
+            if not old and any(os.path.exists(os.path.expanduser(p)) for p in old_paths):
+                self.assertEqual(new, (), content)   # (e)
+                guarded += bool(set(pieces) & set(dropped))
+        self.assertGreater(min(dormant, guarded), 100)
 
 
 class TestDormancyInRecall(_TmpCase):

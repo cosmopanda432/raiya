@@ -1054,6 +1054,7 @@ _PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 _PATH_REJECT_CHARS = frozenset("*?[]{}$\\<>\ufffc")
 _DOTS_ONLY = re.compile(r"\.+\Z")
 _WORD_BEFORE_SLASH_RE = re.compile("[ァ-ヺー-ヿ々㐀-䶿一-鿿\uf900-\ufaffｦ-ﾟ]")   # 漢字・カタカナ (直後の `/` は相対 path の途中)
+_WORD_AFTER_PATH_RE = _WORD_BEFORE_SLASH_RE   # 同じ字で path が切れたら最後の `/` まで (テストが始まりと終わりの条件を別々に外すための別名)
 
 
 def _can_start_path(text, i):
@@ -1075,14 +1076,28 @@ def extract_local_paths(text):
     glob・変数・`<elided …>` と接する path / 途中が省略された path は対象外 (照合不能 = 休眠させない)。
 
     漢字・カタカナの直後の `/` は相対 path の途中とみなして始点にしない (#32, spec 2026-12-24-path-after-kanji §3)。
+    漢字・カタカナで path の字の連が切れたら、最後の `/` まで (その `/` を含む) に縮め、点の区画と区画の数の検査は
+    縮めた path に当てる (#34, spec 2026-12-24-path-cut-at-kanji-design §4・§8)。照合は確かなフォルダまで。
+
+    限界 (path-cut-at-kanji §6): フォルダが在ってファイルだけが無い path は休眠にならない。`/srv/app/raiya配下` は
+    `/srv/app/`、`/srv/29_報告.md` は区画が 1 つになり拾わない。ひらがなを含むファイル名は今も途中で切れる。
+
     限界 (§5): `その後/data/home/x` のように漢字の直後に貼り付いた本物の絶対 path は拾わない。
     `まとめ/a/b` のようにひらがなで終わる区画の後ろは絶対 path と読む (望ましい動きではないが、
     `設定は/srv/…` と字で分けられない)。"""
+    return _scan_local_paths(text)[0]
+
+
+def _scan_local_paths(text):
+    """`extract_local_paths` の本体。`(path の tuple, 切れた path を捨てたか)` を 1 回の走査で返す。
+    2 つ目は、漢字・カタカナで切れた path が縮めた後の検査 (点の区画・区画の数) で落ちたときに真
+    (spec 2026-12-24-path-cut-at-kanji-design §10)。"""
     if not isinstance(text, str):
-        return ()
+        return (), False
     text = text.replace("\u2026", "...")
     n = len(text)
     out = []
+    dropped_cut = False
     i = 0
     while i < n:
         ch = text[i]
@@ -1101,9 +1116,13 @@ def extract_local_paths(text):
         i = j
         if j < n and text[j] in _PATH_REJECT_CHARS:
             continue
+        cut = j < n and _WORD_AFTER_PATH_RE.match(text[j]) is not None
+        if cut:
+            path = path[: path.rfind("/") + 1]  # 名の途中で切れた: 落とした字は読み直さない (i は連の終わり)
         comps = path.split("/")
         last = max((k for k, c in enumerate(comps) if c), default=None)
         if last is None:
+            dropped_cut = dropped_cut or cut
             continue
         c = comps[last]
         if len(c) >= 3 and _DOTS_ONLY.match(c):
@@ -1112,25 +1131,29 @@ def extract_local_paths(text):
             path = path[:-1]  # 文末の句点 (path が `/` で終わるときは取らない)
         comps = path.split("/")
         if any(c and (_DOTS_ONLY.match(c) or c.endswith("..") or "..." in c) for c in comps):
+            dropped_cut = dropped_cut or cut
             continue
         if len([c for c in comps if c]) < 2:
+            dropped_cut = dropped_cut or cut
             continue
         if path not in out:
             out.append(path)
-    return tuple(out)
+    return tuple(out), dropped_cut
 
 
 def _absent_local_paths(seed):
     """休眠の判定 (dormancy spec §4.2)。所在の content に書かれたローカル絶対 path が**全部**この機械に無いとき
     照合した path の組 (書かれたとおり) を返し、それ以外は `()`。純粋 (種子に何も書かない・キャッシュなし)。
-    「無い」は stat の FileNotFoundError / NotADirectoryError だけ。他の OSError・ValueError は「ある」(判定不能)。"""
+    「無い」は stat の FileNotFoundError / NotADirectoryError だけ。他の OSError・ValueError は「ある」(判定不能)。
+    漢字・カタカナで切れた path を捨てた content も判定不能 (spec 2026-12-24-path-cut-at-kanji-design §10。
+    捨てた 1 本が在るかもしれないので、残りだけで「全部無い」と言わない)。"""
     if _seed_kind(seed) != "所在":
         return ()
     content = seed.get("content")
     if not isinstance(content, str):
         return ()
-    paths = extract_local_paths(content)
-    if not paths:
+    paths, dropped_cut = _scan_local_paths(content)
+    if dropped_cut or not paths:
         return ()
     for path in paths:
         target = path

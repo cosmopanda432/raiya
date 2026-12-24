@@ -345,6 +345,25 @@ class TestJapaneseNeighbourRange(_PlaceCase):
         self.assertContent("src/x/mod\ud55c を見た")
 
 
+class TestCutAtKanji(_PlaceCase):
+    """Issue #34 (spec 2026-12-24-path-cut-at-kanji-design §8 の 3・4): 縮めた path を描き、残りを別の場所にしない。"""
+
+    def test_shortened_path_is_drawn_without_the_rest(self):
+        for text in ("/srv/data/29_\u5831\u544a.md に書いた", "/srv/data/29_\u5831\u544a/x.md に書いた"):
+            self.assertPlace(text, "/srv/data/")
+            self.assertEqual(_places(text), ["/srv/data/"], text)
+
+    def test_condition_tag_carries_the_file_name(self):
+        seed = _seed("/srv/data/29_\u5831\u544a.md に書いた", conditions=["29_\u5831\u544a.md", "data"])
+        self.assertEqual(_render_seed_line(seed), "- 所在(推定): /srv/data/ [29_\u5831\u544a.md](強度1)")
+        self.assertEqual(_render_index_line(seed), "- 所在(推定): /srv/data/ [29_\u5831\u544a.md] (強度1)")
+
+    def test_two_paths_in_the_same_folder(self):
+        self.assertPlace("/srv/data/29_\u5831\u544a.md と /srv/data/30_\u5831\u544a.md", "/srv/data/")
+        self.assertPlace("/srv/data/29_\u5831\u544a.md と /srv/data/x.md", "/srv/data/・/srv/data/x.md")
+        self.assertPlace("控えは/srv/data/29_\u5831\u544a.md、写しは/srv/data/30_\u5831\u544a.md", "/srv/data/")
+
+
 class TestConditionTag(unittest.TestCase):
     """§10 縁の札。"""
 
