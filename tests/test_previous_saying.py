@@ -16,6 +16,7 @@ from raiya import alaya, config, inspect_cli  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import group_of_seed  # noqa: E402
 from raiya.manas import (  # noqa: E402
     INJECTION_MAX_CHARS, NARRATIVE_HEADER, ManasStore, _previous_saying, _render_entry_line, _render_index_line, _render_seed_line,
 )
@@ -427,8 +428,9 @@ class TestPreviousDecisionSummary(unittest.TestCase):
         p = self._proposal([("user", self.NEW)], "案3 で SQLite を WAL つきで使う", action="reinforce", target_id=sid)
         self.store.begin_new_life()
         self.store.imprint([self._turn(self.NEW, "はい", 9)], p)
-        after = self._seed(sid)
-        self.assertGreater(len(after["evidences"]), len(seed["evidences"]))
+        # 強化は相手を書き換えず組の員を足す。読む列 (組の代表) でも前の言が残る (spec 2026-12-23-one-saying-one-seed-impl §9.12)
+        after = group_of_seed(self.store, sid)
+        self.assertIn(9, [e["ledger_id"] for e in after["evidences"]])   # 強化の往復の根拠が組に入っている
         self.assertEqual(_previous_saying(after), before)
 
     def test_rendering_does_not_change_the_seed_and_lines_without_boundary_are_unchanged(self):

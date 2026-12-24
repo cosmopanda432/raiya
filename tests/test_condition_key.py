@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from raiya import alaya  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_echo_group, assert_grouped  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 
 PROJ = "/home/dev/raiya"
@@ -80,12 +81,10 @@ class TestEc2WithSlashVariant(unittest.TestCase):
              "evidence": [{"source": "user", "span": u}, {"source": "assistant", "span": a}]}
         return self.store.imprint(w, p, injected_by_turn={0: {self.sid}})
 
-    def test_slash_variant_is_recorded_only(self):
+    def test_slash_variant_is_not_counted(self):
         r = self._propose(["tests"])
-        self.assertIsNone(r["seed"])
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 1)
         self.assertIn("EC2'", r["reason"])
-        self.assertEqual(len(self.store.list_seeds()), 1)
         self.assertEqual(self.store.list_seeds()[0]["conditions"], ["tests/"])
 
     def test_unrelated_condition_still_not_echo(self):
@@ -122,17 +121,8 @@ class TestMergeWithSlashVariant(unittest.TestCase):
         w = [LedgerTurn(user_text=u, assistant_text="", id=1, project=PROJ)]
         return self.store.imprint(w, self._prop(["tests", "fixtures"], u, **extra))
 
-    def test_merge_counts_slash_variant_as_shared(self):
-        r = self._second()
-        self.assertEqual(len(self.store.list_seeds()), 1, r)
-        seed = self.store.list_seeds()[0]
-        self.assertEqual(seed["id"], self.sid)
-        self.assertGreater(seed["strength"], self.seed["strength"])
-        self.assertIn("tests/", seed["conditions"])
-
     def test_explicit_reinforce_counts_slash_variant(self):
         r = self._second(action="reinforce", target_id=self.sid)
         self.assertNotIn("reinforce 不可", r["reason"])
         self.assertNotIn("new として扱う", r["reason"])
-        self.assertEqual(len(self.store.list_seeds()), 1, r)
-        self.assertGreater(self.store.list_seeds()[0]["strength"], self.seed["strength"])
+        assert_grouped(self, self.store, r, self.sid, self.seed["strength"] + 1)

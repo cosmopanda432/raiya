@@ -14,6 +14,7 @@ from raiya import alaya as alaya_mod  # noqa: E402
 from raiya import sansho  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_echo_group  # noqa: E402
 
 PROJ = "/home/dev/raiya"
 
@@ -165,7 +166,7 @@ class TestEc6NameOnlyUserSpan(_Case):
 
     PATH = "/var/tmp/x/notes/release_meeting.md"
 
-    def test_3_mixed_name_only_user_span_with_echoed_path_is_recorded_only(self):
+    def test_3_mixed_name_only_user_span_with_echoed_path_is_not_counted(self):
         first = "{} を読んで教えて。".format(self.PATH)
         r1 = self.store.imprint(
             [_turn(first, ledger_id=5)],
@@ -178,10 +179,9 @@ class TestEc6NameOnlyUserSpan(_Case):
         p = _prop("次回判定会議の資料", ["release_meeting.md"],
                   [("user", user), ("assistant", assistant)], "所在")
         r2 = self.store.imprint([_turn(user, assistant, ledger_id=1)], p, injected_by_turn={0: {sid}})
-        self.assertIsNone(r2["seed"], r2)
-        self.assertIsNone(r2["is_new"])
-        self.assertEqual(r2["echo_match"], sid)
-        self.assertEqual(len(self.store.list_seeds()), 1)
+        # 利用者の言が在るので植えて復唱の組にする。強さは足さない (spec 2026-12-23-one-saying-one-seed-impl §3 の 2)
+        assert_echo_group(self, self.store, r2, sid, 1)
+        self.assertIn("EC2'", r2["reason"])
 
     def _echo_setup(self):
         first = "{} を読んで教えて。".format(self.PATH)
@@ -197,18 +197,15 @@ class TestEc6NameOnlyUserSpan(_Case):
         p = _prop("次回判定会議の資料", ["release_meeting.md"],
                   [("user", user), ("assistant", assistant)], "所在", action=action, target_id=sid)
         r = self.store.imprint([_turn(user, assistant, ledger_id=1)], p, injected_by_turn={0: {sid}})
-        self.assertIsNone(r["seed"], r)
-        self.assertIsNone(r["is_new"])
-        self.assertEqual(r["echo_match"], sid)
-        seeds = self.store.list_seeds()
-        self.assertEqual(len(seeds), 1)
-        self.assertEqual(seeds[0]["strength"], 1)
-        self.assertIsNone(seeds[0]["superseded_by"])
+        assert_echo_group(self, self.store, r, sid, 1)
+        first_row = {s["id"]: s for s in self.store.list_seeds()}[sid]
+        self.assertEqual(first_row["strength"], 1)
+        self.assertIsNone(first_row["superseded_by"])
 
-    def test_3c_reinforce_path_is_recorded_only(self):
+    def test_3c_reinforce_path_is_not_counted(self):
         self._echo_action("reinforce")
 
-    def test_3d_supersede_path_is_recorded_only(self):
+    def test_3d_supersede_path_is_not_counted(self):
         self._echo_action("supersede")
 
     def test_3b_same_with_locator_word_in_user_span_plants(self):

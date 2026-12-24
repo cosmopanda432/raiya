@@ -384,20 +384,21 @@ class TestUnknownKindIsEscaped(_StateCase):
 class TestWhy(_StateCase):
     """§5.4: 新しい種子は imprint_log の決定行に結ばれ、古い行 (seed_id なし) は結ばない。"""
 
-    def _plant_from_ledger(self, eng, user_text, span, conditions, assistant_text="了解"):
+    def _plant_from_ledger(self, eng, user_text, span, conditions, assistant_text="了解", **kw):
         rec = eng.record_turn(user_text, assistant_text, session_id="s1", project=P)
         turn = LedgerTurn(user_text=user_text, assistant_text=assistant_text, id=rec["ledger_id"], project=P)
         proposal = {"content": span, "conditions": conditions, "polarity": "無記", "kind": "所在",
-                    "evidence": [{"source": "user", "span": span}]}
+                    "evidence": [{"source": "user", "span": span}], **kw}
         return eng.imprint([turn], [proposal])[0], rec["ledger_id"]
 
     def test_seed_links_to_decisions_rows_and_ledger(self):
         _write_state(self.state, [])
         eng = self.engine()
         first, lid1 = self._plant_from_ledger(eng, "state は ~/.raiya にある", "state は ~/.raiya にある", ["state"])
-        second, lid2 = self._plant_from_ledger(eng, "やはり state は ~/.raiya にある", "state は ~/.raiya にある", ["state"])
+        second, lid2 = self._plant_from_ledger(eng, "やはり state は ~/.raiya にある", "state は ~/.raiya にある", ["state"],
+                                              action="supersede", target_id=first["seed"]["id"])   # 同じ行に 2 往復の根拠を積む (名指しの強化は別の行になる)
         seed_id = first["seed"]["id"]
-        self.assertEqual(second["seed"]["id"], seed_id)  # 併合
+        self.assertEqual(second["seed"]["id"], seed_id)
         prov = eng.seed_provenance(seed_id)
         self.assertEqual([d["decision"] for d in prov["decisions"]], ["圓成實", "圓成實"])
         self.assertEqual([e["ledger_id"] for e in prov["evidences"]], [lid1, lid2])
@@ -416,7 +417,7 @@ class TestWhy(_StateCase):
         self.assertIn("…やはり【stateは~/.raiyaにある】", out)  # 正規化後の本文で示す
         # K1: 云何 → 頌 → 論曰 (強度 → 履歴 → 根拠 → 決定 → 統合)
         order = [out.index(m) for m in ("#{} 所在 project=".format(seed_id), "- 所在: ", "縁: state",
-                                         "強度: 2", "履歴:", "根拠:", "決定:", "統合:")]
+                                         "強度: 1", "履歴:", "根拠:", "決定:", "統合:")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(out.splitlines()[0].split(" project=")[0], "#{} 所在".format(seed_id))
         from raiya.manas import _render_seed_line
@@ -621,14 +622,15 @@ class TestImprintLogSeedId(_StateCase):
             return p
 
         new = store.imprint(turn, prop("猫が好きです/"))
-        merged = store.imprint(turn, prop("猫が好きです/"))
+        merged = store.imprint(turn, prop("猫が好きです/", action="reinforce", target_id=new["seed"]["id"]))
         fabricated = store.imprint(turn, prop("犬が好きです"))
         rejected = store.imprint(turn, prop("猫が好きです/", kind="不明な kind"))
         superseded = store.imprint(turn, prop("猫が好きです/", action="supersede", target_id=new["seed"]["id"]))
         log = store.list_imprint_log()
         self.assertEqual([r["decision"] for r in log], ["圓成實", "圓成實", "遍計所執", "reject", "圓成實"])
         sid = new["seed"]["id"]
-        self.assertEqual([r["seed_id"] for r in log], [sid, sid, None, None, sid])
+        grown = merged["seed"]["id"]   # 強化は組の新しい種子。log の seed_id は書いた行。後ろの員を指す置き換えは代表を替える
+        self.assertEqual([r["seed_id"] for r in log], [sid, grown, None, None, grown])
         self.assertTrue(merged.get("reinforced"))
         self.assertTrue(superseded.get("superseded"))
         self.assertEqual(fabricated["decision"], "遍計所執")

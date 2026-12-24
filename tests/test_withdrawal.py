@@ -30,6 +30,7 @@ from raiya.alaya import (  # noqa: E402
 )
 from raiya.engine import INJECT_DISPOSITIONS_ENV, MemoryEngine  # noqa: E402
 from raiya.snapshot import write_state  # noqa: E402
+from tests._same_as import assert_planted_apart  # noqa: E402
 from tests._state_fixture import clear_state  # noqa: E402
 from tests._state_fixture import alaya_store_at, table_bodies, table_digest  # noqa: E402
 from raiya import storage  # noqa: E402
@@ -362,8 +363,8 @@ class TestReadSideExclusion(_TmpCase):
         self.assertEqual(_ids(store.index(P, "consolidate")), [1, 2])
         self.assertEqual(store.seed_count(P, "inject"), 1)
         self.assertEqual(store.resume_point(P)["id"], 2)
-        turn, proposal = _propose("猫が好き", ["猫"])
-        self.assertFalse(store.imprint(turn, proposal)["is_new"])  # 併合に戻る
+        turn, proposal = _propose("猫が好き", ["猫"], action="reinforce", target_id=1)
+        self.assertEqual(store.imprint(turn, proposal)["same_as"], 1)  # 強化の相手に戻る
 
 
 class TestRecallAndExplain(_TmpCase):
@@ -564,15 +565,16 @@ class TestWithdrawalShadow(_TmpCase):
         self.assertEqual(result["withdrawn_match"], 1)
         self.assertEqual(store.get_by_ids([2])[0], before_live)
 
-    def test_better_live_match_still_reinforces(self):
+    def test_better_live_match_is_not_gated(self):
         w = _seed(1, ["猫", "犬", "鳥"], content="まるで違う文章", project=None)  # 類似度 2/3 < live の 1.0
         live = _seed(2, ["猫", "犬"], content="猫が好き", project=None)
         store = self.store([w, live])
         store.withdraw(1, _record())
         turn, proposal = _propose("猫が好き", ["猫", "犬"])
         result = store.imprint(turn, proposal)
-        self.assertFalse(result["is_new"])
-        self.assertEqual(result["seed"]["id"], 2)
+        # 最良が生きた種子なら門に当たらない。併合はしないので自分の種子になる (spec 2026-12-23-one-saying-one-seed-impl §9.2)
+        assert_planted_apart(self, result)
+        self.assertNotIn("withdrawn_match", result)
 
     def test_replacement_is_not_shadowed_by_its_own_withdrawn(self):
         store = self.store([_seed(1, ["猫", "犬"], content="猫が好き", project=None)])
@@ -623,18 +625,18 @@ class TestWithdrawalShadow(_TmpCase):
         second = eng.imprint([turn], [proposal])
         self.assertEqual(second[0]["decision"], "取り下げ照合")
 
-    def test_replace_with_withdrawn_best_still_merges_into_live(self):
+    def test_replace_with_withdrawn_best_is_planted(self):
         w = _seed(1, ["猫", "犬"], content="猫が好き", project=None)
         x = _seed(2, ["猫", "犬", "鳥"], content="まるで違う文章", project=None)  # 類似度 2/3 < W の 1.0
         store = self.store([w, x])
         store.withdraw(1, _record())
         turn, proposal = _propose("猫が好き", ["猫", "犬"])
         result = store.imprint(turn, proposal, replacement_for=1)
-        self.assertFalse(result["is_new"])
-        self.assertEqual(result["seed"]["id"], 2)
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
+        assert_planted_apart(self, result)   # 人の置き換えは必ず自分の種子 (§9.5)
+        self.assertEqual(result["seed"]["id"], 3)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 1)
 
-    def test_replace_seed_engine_merges_into_live(self):
+    def test_replace_seed_engine_plants_its_own_seed(self):
         w = _seed(1, ["猫", "犬"], content="猫が好き", project=None,
                   evidences=[{"life": 1, "source": "user", "span": "猫が好き", "ledger_id": None,
                               "turn": {"user_text": "猫が好き 猫犬", "assistant_text": ""}}])
@@ -647,9 +649,9 @@ class TestWithdrawalShadow(_TmpCase):
                              {"content": "猫が好き", "conditions": ["猫", "犬"], "kind": "所在", "polarity": "無記",
                               "spans": ["猫が好き"]},
                              window_ledger_ids=[ledger_id])
-        self.assertEqual(r["withdrawn"]["replaced_by"], 2)
-        self.assertEqual(r["replacement"]["seed_id"], 2)
-        self.assertFalse(r["replacement"]["is_new"])
+        self.assertEqual(r["withdrawn"]["replaced_by"], 3)
+        self.assertEqual(r["replacement"]["seed_id"], 3)
+        self.assertTrue(r["replacement"]["is_new"])
 
     def test_explicit_target_into_withdrawn_same_topic_is_shadowed(self):
         for action in ("reinforce", "supersede"):
@@ -665,15 +667,15 @@ class TestWithdrawalShadow(_TmpCase):
                 self.assertNotIn("new として扱う", result["reason"])
                 self.assertEqual(store.get_by_ids([1])[0], before)
 
-    def test_tie_live_first_reinforces(self):
+    def test_tie_live_first_is_not_gated(self):
         live = _seed(1, ["猫", "犬"], content="猫が好き", project=None)
         w = _seed(2, ["猫", "犬"], content="猫が好き", project=None)
         store = self.store([live, w])
         store.withdraw(2, _record())
         turn, proposal = _propose("猫が好き", ["猫", "犬"])
         result = store.imprint(turn, proposal)
-        self.assertEqual(result["seed"]["id"], 1)
-        self.assertFalse(result["is_new"])
+        assert_planted_apart(self, result)
+        self.assertNotIn("withdrawn_match", result)
 
     def test_tie_withdrawn_first_shadows(self):
         w = _seed(1, ["猫", "犬"], content="猫が好き", project=None)

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from raiya import alaya, sansho  # noqa: E402
 from tests.test_withdrawal import _TmpCase, _seed  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_planted_apart, group_of_seed  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 
 PROJ = "/home/dev/raiya"
@@ -207,7 +208,7 @@ class TestPartialSupersede(_Base):
     def _reinforce(self, sid, span, conditions, content):
         r = self.store.imprint([_turn(span, ledger_id=2)], _prop(content, conditions, span, action="reinforce", target_id=sid))
         self.assertTrue(r.get("reinforced"), r)
-        self.assertEqual(len(self.seed(sid)["evidences"]), 2)
+        self.assertEqual(len(group_of_seed(self.store, sid)["evidences"]), 2)   # 強化は組になる (利用者の根拠が 2 本)
 
     def test_reinforced_single_topic_swap_goes_through(self):
         # 記の単位は事 (縁の組): 同じ文が強化で重なっても 1 群 → 1 つの記の値交代は通る。
@@ -428,7 +429,7 @@ class TestPartialSupersedeHorizontal(_Base):
 
 
 class TestPartialSupersedeTwin(_TmpCase):
-    def test_partial_fallback_keeps_twin_match_for_shadowed_target(self):
+    def test_partial_fallback_still_judges_shadowed_target_as_twin(self):
         # 倒した target が双子として隠された H なら、類似併合から外さず 双子照合 (twin_match) のまま。
         span = "DB は SQLite にした。キャッシュは Redis で行く。"
         content = "DB は SQLite、キャッシュは Redis を採用"
@@ -445,9 +446,9 @@ class TestPartialSupersedeTwin(_TmpCase):
                     "evidence": [{"source": "user", "span": user_span}, {"source": "assistant", "span": "Redis を置き換えます"}]}
         r = store.imprint(turn, proposal)
         self.assertIn("部分交代", r["reason"])
-        self.assertEqual(r["decision"], "双子照合")
-        self.assertEqual(r["twin_match"], 2)
-        self.assertIsNone(r["is_new"])
+        # 倒した target が隠された H なら双子照合の分かれ方に入る。利用者の言が在るので植え、H は変わらない (spec 2026-12-23-one-saying-one-seed-impl §3)
+        assert_planted_apart(self, r)
+        self.assertIn("記録のみにしない (#2)", r["reason"])
         self.assertEqual(store.get_by_ids([2])[0], before)
 
 

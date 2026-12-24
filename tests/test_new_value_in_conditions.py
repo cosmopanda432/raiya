@@ -16,6 +16,7 @@ os.environ["RAIYA_CONFIG"] = ""
 
 from tests.test_request_span_echo import P, _turn, EX1, API, _Base  # noqa: E402,F401
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_passed_ungrouped, assert_planted_apart  # noqa: E402
 
 U60 = "60日に替えよう。"
 A60 = "検査用のログの保存期間を30日から60日に変えます。"
@@ -33,15 +34,16 @@ class TestNewValueInConditions(_Base):
     def _conds(self, store, sid):
         return store.get_by_ids([sid])[0]["conditions"]
 
-    def test_issue4_shape_stays_record_only(self):  # I0 (B の固定)
+    def test_issue4_shape_does_not_touch_the_partner(self):  # I0 (B の固定)
         for action in ("reinforce", "supersede"):
             with self.subTest(action):
                 store, sid = self._plant(EX1)
                 r = self._imp(store, sid, U60, A60, ["検査用のログ", "保存期間"], action)
-                self.assertEqual(r["echo_match"], sid)
+                # 性向 に読み替わり、本文も似ないので組にせず植える。相手は変わらない (spec 2026-12-23-one-saying-one-seed-impl §3・§9.1)
+                assert_planted_apart(self, r)
+                self.assertIn("似ていないので記録のみにしない (#{})".format(sid), r["reason"])
                 self.assertEqual(r["kind"], "性向")
-                self.assertIn("EC2': user の span が無いか", r["reason"])
-                self.assertEqual(len(store.list_seeds()), 1)
+                self.assertEqual(len(store.list_seeds()), 2)
                 self.assertEqual(self._conds(store, sid), ["検査用のログ", "30日"])
                 self.assertEqual(store.get_by_ids([sid])[0]["strength"], 2)
         store, sid = self._plant(EX1)
@@ -109,9 +111,11 @@ class TestNewValueInConditions(_Base):
             with self.subTest(action):
                 store, sid = self._plant(EX1)
                 r = self._imp(store, sid, user, A60, ["検査用のログ", "60日"], action)
-                self.assertEqual(r["echo_match"], sid)
+                assert_planted_apart(self, r)
+                self.assertIn("似ていないので記録のみにしない (#{})".format(sid), r["reason"])
                 self.assertEqual(r["kind"], "性向")
                 self.assertEqual(self._conds(store, sid), ["検査用のログ", "30日"])
+                self.assertEqual(store.get_by_ids([sid])[0]["strength"], 2)
 
     def test_confirmation_unchanged_with_value_in_conditions(self):  # C1
         user, asst = "検査用のログの保存期間は30日だっけ？", "はい、検査用のログの保存期間は30日です。"

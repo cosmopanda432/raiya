@@ -1,6 +1,7 @@
 """#104 (c): 併合・reinforce は縁を min(2, 小さい側の縁数) 語以上共有する種子にだけ (x9_3s で 1 語 → 2 語に)。類似度の式・閾値は変えない。
 
-縁が片側 0 語なら判定材料が無いので止めない (従来どおり)。テストが消すのは自作 tmp だけ。
+縁が片側 0 語なら判定材料が無いので止めない (従来どおり)。
+名指しなしの類似併合は無くなったので (spec 2026-12-23-one-saying-one-seed-impl §9.2)、縁の語数は名指しの強化が組にするかで見る。テストが消すのは自作 tmp だけ。
 """
 import os
 import shutil
@@ -12,6 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from raiya import alaya as alaya_mod  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_grouped  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 
 PROJ = "/home/dev/raiya"
@@ -19,8 +21,8 @@ TEXT_2 = "モジュール2の言語はGo2を採用 (Pythonは却下: 理由の�
 TEXT_3 = "モジュール3の言語はRust3を採用 (Pythonは却下: 理由の記載なし)"
 
 
-def _turn(text):
-    return LedgerTurn(user_text=text, assistant_text="", id=0, project=PROJ)
+def _turn(text, ledger_id=0):
+    return LedgerTurn(user_text=text, assistant_text="", id=ledger_id, project=PROJ)
 
 
 def _prop(text, conditions, **kw):
@@ -56,19 +58,17 @@ class TestSharedConditionMerge(_Case):
 
     def test_similar_content_with_shared_condition_still_merges(self):
         sid = self.plant_module2()
-        r = self.store.imprint([_turn(TEXT_2)], _prop(TEXT_2, ["モジュール2", "Go2"]))
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self.store.imprint([_turn(TEXT_2, 1)], _prop(TEXT_2, ["モジュール2", "Go2"], action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
 
     def test_shared_condition_is_case_insensitive(self):
-        r1 = self.store.imprint([_turn("Config は YAML で書く p/ 配置")],
-                                _prop("Config は YAML で書く", ["Config"], kind="所在",
-                                      evidence=[{"source": "user", "span": "Config は YAML で書く p/"}]))
-        r2 = self.store.imprint([_turn("config は YAML で書く p/ 配置")],
-                                _prop("config は YAML で書く", ["config"], kind="所在",
-                                      evidence=[{"source": "user", "span": "config は YAML で書く p/"}]))
-        self.assertTrue(r2.get("reinforced"))
-        self.assertEqual(self.store.get_by_ids([r1["seed"]["id"]])[0]["strength"], 2)
+        def _place(text, condition, ledger_id, **kw):
+            return self.store.imprint([_turn(text + " p/ 配置", ledger_id)],
+                                      _prop(text, [condition], kind="所在",
+                                            evidence=[{"source": "user", "span": text + " p/"}], **kw))
+        sid = _place("Config は YAML で書く", "Config", 0)["seed"]["id"]
+        r2 = _place("config は YAML で書く", "config", 1, action="reinforce", target_id=sid)
+        assert_grouped(self, self.store, r2, sid, 2)
 
     def test_seed_without_conditions_keeps_old_behaviour(self):
         r1 = self.store.imprint([_turn(TEXT_2)], _prop(TEXT_2, ["モジュール2"]))
@@ -76,8 +76,8 @@ class TestSharedConditionMerge(_Case):
         for s in self.store.state["seeds"]:  # 縁の無い旧形式の種子
             if s["id"] == sid:
                 s["conditions"] = []
-        r = self.store.imprint([_turn(TEXT_3)], _prop(TEXT_3, ["モジュール3", "Rust3"]))
-        self.assertTrue(r.get("reinforced"))
+        r = self.store.imprint([_turn(TEXT_3, 1)], _prop(TEXT_3, ["モジュール3", "Rust3"], action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
 
 
 TEXT_D2 = "モジュール2の言語はGo2を採用 (Pythonは却下: ユーザーの明示的な決定)"
@@ -113,9 +113,8 @@ class TestTwoWordRule(_Case):
     def test_two_shared_of_three_merges(self):
         sid = self.plant()
         text = "モジュール2の言語はRustを採用 (Pythonは却下: ユーザーの明示的な決定)"
-        r = self.store.imprint([_turn(text)], _prop(text, ["モジュール2", "Rust", "Python"]))
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self.store.imprint([_turn(text, 1)], _prop(text, ["モジュール2", "Rust", "Python"], action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
 
     def test_two_shared_value_change_plants_new(self):
         # Go2 -> Rust3 は数字を含む値の交代 (#3): 縁を 2 語共有しても併合せず new (値の食い違い)
@@ -128,33 +127,31 @@ class TestTwoWordRule(_Case):
 
     def test_explicit_reinforce_two_shared_works(self):
         sid = self.plant()
-        r = self.store.imprint([_turn(TEXT_D2)], _prop(TEXT_D2, ["Go2", "Python"], action="reinforce", target_id=sid))
-        self.assertTrue(r.get("reinforced"))
+        r = self.store.imprint([_turn(TEXT_D2, 1)], _prop(TEXT_D2, ["Go2", "Python"], action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
+
+    def _name(self, sid, text, conditions, ledger_id):
+        return self.store.imprint([_turn(text, ledger_id)], _prop(text, conditions, action="reinforce", target_id=sid))
 
     def test_smaller_side_one_condition_requires_that_one(self):
         sid = self.plant(TEXT_D2, ("Go2",))
-        r = self.store.imprint([_turn(TEXT_D3)], _prop(TEXT_D3, ["モジュール3", "Rust3", "Python"]))
-        self.assertTrue(r["is_new"])  # 共有 0 -> 併合しない
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 1)
-        r2 = self.store.imprint([_turn(TEXT_D2)], _prop(TEXT_D2, ["Go2", "モジュール2", "Python"]))
-        self.assertTrue(r2.get("reinforced"))  # その 1 語を共有 -> 併合
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self._name(sid, TEXT_D3, ["モジュール3", "Rust3", "Python"], 1)
+        self.assertTrue(r["is_new"])  # 共有 0 -> 組にしない
+        self.assertNotIn("same_as", r)
+        r2 = self._name(sid, TEXT_D2, ["Go2", "モジュール2", "Python"], 2)
+        assert_grouped(self, self.store, r2, sid, 2)  # その 1 語を共有 -> 組
 
     def test_single_grounded_condition_degrades_to_one_word(self):
-        """提案の縁が接地後 1 語だけ (Python) なら、小さい側 1 語 = 必要語数 1 に落ちて併合する (利用者裁定: 1 語の側はその語を要る)。"""
+        """提案の縁が接地後 1 語だけ (Python) なら、小さい側 1 語 = 必要語数 1 に落ちて組になる (利用者裁定: 1 語の側はその語を要る)。"""
         sid = self.plant()
-        r = self.store.imprint([_turn(TEXT_D3)], _prop(TEXT_D3, ["モジュールX", "RustX", "Python"]))
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(r["seed"]["id"], sid)
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self._name(sid, TEXT_D3, ["モジュールX", "RustX", "Python"], 1)
+        assert_grouped(self, self.store, r, sid, 2)
 
     def test_case_duplicate_conditions_count_once(self):
-        """["Python", "python"] は小文字化・重複除去で 1 語 = 必要語数 1 (seed 側の Python 1 語共有で併合)。"""
+        """["Python", "python"] は小文字化・重複除去で 1 語 = 必要語数 1 (seed 側の Python 1 語共有で組)。"""
         sid = self.plant()
-        r = self.store.imprint([_turn(TEXT_D3)], _prop(TEXT_D3, ["Python", "python"]))
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(r["seed"]["id"], sid)
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self._name(sid, TEXT_D3, ["Python", "python"], 1)
+        assert_grouped(self, self.store, r, sid, 2)
 
     def test_shares_condition_helper(self):
         seed = {"conditions": ["A", "b", "c"]}
@@ -178,16 +175,16 @@ class TestSharedConditionExplicitReinforce(_Case):
 
     def test_target_with_shared_condition_reinforces(self):
         sid = self.plant_module2()
-        r = self.store.imprint([_turn(TEXT_2)], _prop(TEXT_2, ["Go2"], action="reinforce", target_id=sid))
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(self.store.get_by_ids([sid])[0]["strength"], 2)
+        r = self.store.imprint([_turn(TEXT_2, 1)], _prop(TEXT_2, ["Go2"], action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
 
     def test_d_wins_over_shared_condition_for_user_span_target(self):
         sid = self.plant_module2()
-        w = [LedgerTurn(user_text="質問", assistant_text="Rust3 を採用し Python は却下", id=0, project=PROJ)]
-        p = {"content": "Rust3 を採用 (Python は却下)", "conditions": ["Rust3"], "polarity": "無記", "kind": "決定",
+        said = "モジュール2の言語はRust3を採用し Python は却下"   # 本文が似る (似ないと記録のみにしない、§3 の 3)
+        w = [LedgerTurn(user_text="質問", assistant_text=said, id=1, project=PROJ)]
+        p = {"content": said, "conditions": ["Rust3"], "polarity": "無記", "kind": "決定",
              "action": "reinforce", "target_id": sid,
-             "evidence": [{"source": "assistant", "span": "Rust3 を採用し Python は却下"}]}
+             "evidence": [{"source": "assistant", "span": said}]}
         r = self.store.imprint(w, p)
         self.assertEqual(r["user_span_match"], sid)
         self.assertIsNone(r["is_new"])

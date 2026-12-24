@@ -55,7 +55,7 @@ Q_ALL = "所在甲 所在乙 双子甲 双子乙 全域甲 全域乙"
 
 def _seed(seed_id, conditions, kind="決定", sansho="圓成實", strength=1, project=P, content=None, **extra):
     seed = {
-        "id": seed_id, "content": content if content is not None else "種子{}".format(seed_id), "strength": strength,
+        "id": seed_id, "content": content if content is not None else "記録の種子{}".format(seed_id), "strength": strength,
         "conditions": list(conditions), "polarity": "無記", "sansho": sansho, "kind": kind, "project": project,
         "superseded_by": None, "withdrawn": None, "evidences": [], "history": [], "planted_at": 1,
         "last_fired": None, "fire_count": 0, "miss_streak": 0,
@@ -195,9 +195,9 @@ class TestIndexWithGroups(_StateCase):
         eng = self.write()
         r = eng.recall("無関係", project=P)
         self.assertEqual(_ids(r["index"]), [1, 15, 6, 4, 10, 8, 11, 12, 14, 19, 9])
-        self.assertIn("- 決定: 種子1 (強度3) [群「方針」3 件・代表 #1]", r["narrative"])
+        self.assertIn("- 決定: 記録の種子1 (強度3) [群「方針」3 件・代表 #1]", r["narrative"])
         self.assertIn("【記録の索引 (全 11 件)】", r["narrative"])
-        self.assertIn("- 決定: 種子8 (強度1)\n", r["narrative"])  # 1 件の種子は今の行のまま (印なし)
+        self.assertIn("- 決定: 記録の種子8 (強度1)\n", r["narrative"])  # 1 件の種子は今の行のまま (印なし)
         self.assertEqual([g["representative"] for g in r["circles"]["groups"]], [1, 15, 6, 4, 14])
 
     def test_reasons_follow_the_inject_order(self):
@@ -266,9 +266,9 @@ class TestSiblingLines(_StateCase):
         eng = self.write()
         r = eng.recall(Q_ALL, project=P)
         lines = r["narrative"].split("\n")
-        i = lines.index("- 所在: 控えは /usr/bin にある (どの機械にもある path。代表 #13 が休眠・#14 は在る)(強度2)")
+        i = lines.index("- 所在: このプロジェクトの設計資料の置き場を書き留めている記録で、探すときは当面ここを最初に見る。ほかの機械へ移したら書き直し、古くなった行は消さずに残しておく約束にしている。控えは /usr/bin にある (どの機械にもある path。代表 #13 が休眠・#14 は在る)(強度2)")
         self.assertEqual(lines[i + 1], "  亦如是 [群「所在乙」2 件]: #13")   # ② は休眠を見ない (B10)
-        j = lines.index("- 決定: 種子15(強度2)")
+        j = lines.index("- 決定: 記録の種子15(強度2)")
         self.assertEqual(lines[j + 1], "  亦如是 [群「双子乙」2 件]: 他に 1 件")  # 双子 #16 は id に並べず k に入る
         self.assertEqual(r["circles"]["siblings"], [
             {"label": "所在乙", "kind": "所在", "project": P, "size": 2, "of": 14, "listed": [13], "more": 0},
@@ -290,7 +290,7 @@ class TestSiblingLines(_StateCase):
             self.assertFalse(hidden & set(_ids(x["index"])))
 
     def test_k_counts_unrendered_fired_members_and_caps_ids_at_five(self):
-        seeds = [_seed(i, ["共有甲", "共有乙", "個別{}".format(i)], content="種子{}".format(i)) for i in range(1, 10)]
+        seeds = [_seed(i, ["共有甲", "共有乙", "個別{}".format(i)], content="記録の種子{}".format(i)) for i in range(1, 10)]
         eng = self.write(seeds)
         x = eng.explain_recall("個別1", project=P)   # #1 だけ発芽。残り 8 件 -> 5 件並べて 他に 3 件
         sl = x["circles"]["siblings"][0]
@@ -308,7 +308,7 @@ class TestSiblingLines(_StateCase):
         y = eng.explain_recall("無関係", project=P)
         self.assertEqual(_ids(y["index"]), [2, 1])                        # ③ には 1 件ずつ (推定) で載る
         self.assertEqual(y["circles"]["groups"], [])
-        self.assertIn("- 決定(推定): 種子2 (強度2)\n- 決定(推定): 種子1 (強度2)", y["narrative"])
+        self.assertIn("- 決定(推定): 記録の種子2 (強度2)\n- 決定(推定): 記録の種子1 (強度2)", y["narrative"])
         self.assertNotIn("[群", y["narrative"])
         # 未分類 (sansho 欄なし) は今の class の門で落ちる
         un = _seed(3, ["未甲", "未乙"])
@@ -354,7 +354,7 @@ class TestGlobalLine(_StateCase):
         g = eng.recall("無関係", project=None)
         self.assertEqual(g["circles"]["global"], [])
         self.assertNotIn("全域の群", g["narrative"])
-        self.assertIn("- 決定: 種子17 (強度2) [群「全域乙」2 件・代表 #17]", g["narrative"])  # project=None では ③ に出る
+        self.assertIn("- 決定: 記録の種子17 (強度2) [群「全域乙」2 件・代表 #17]", g["narrative"])  # project=None では ③ に出る
         self.assertEqual(_ids(g["index"]), [17, 19])
 
     def test_never_names_another_project_and_counts_only_global(self):
@@ -778,8 +778,8 @@ class TestExplainCli(_StateCase):
         self.write()
         code, out, _ = self.run_cli("explain", "無関係", "--project", P)
         self.assertEqual(code, 0)
-        self.assertIn("\n  #1 決定 圓成實: 種子1 [群「方針」3 件・代表]\n", out)
-        self.assertIn("\n  #8 決定 圓成實: 種子8\n", out)     # 1 件の種子に印は付かない
+        self.assertIn("\n  #1 決定 圓成實: 記録の種子1 [群「方針」3 件・代表]\n", out)
+        self.assertIn("\n  #8 決定 圓成實: 記録の種子8\n", out)     # 1 件の種子に印は付かない
         self.assertIn("\n同じ群 (②):\n  (なし)\n", out)
         self.assertIn("群「方針」の成員 (代表 #1)", out)
 
@@ -803,7 +803,7 @@ class TestExplainCli(_StateCase):
         self.assertEqual(set(data["circles"]), {"siblings", "groups", "global", "cut", "shortened", "chars", "max_chars"})
 
     def test_labels_are_escaped(self):
-        seeds = [_seed(1, ["a\x1b[31m", "b"], content="ひとつ"), _seed(2, ["a\x1b[31m", "b"], content="ふたつ")]
+        seeds = [_seed(1, ["a\x1b[31m", "b"], content="同じ群の記録の種子のひとつめ"), _seed(2, ["a\x1b[31m", "b"], content="同じ群の記録の種子のふたつめ")]
         self.write(seeds)
         code, out, _ = self.run_cli("explain", "無関係", "--project", P)
         self.assertEqual(code, 0)

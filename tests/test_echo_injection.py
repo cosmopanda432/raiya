@@ -19,6 +19,7 @@ from raiya import engine as engine_mod  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_echo_group, assert_grouped, assert_passed_ungrouped, assert_planted_apart, assert_no_record_rule  # noqa: E402
 
 PROJ = "/home/dev/raiya"
 
@@ -44,7 +45,7 @@ class TestAlayaR(unittest.TestCase):
                                _prop("設定は config.yaml に置く", ["配置"], "設定は config.yaml に置く"))
         self.assertEqual(r["seed"]["sansho"], "依他起")
         self.sid = r["seed"]["id"]
-        self.window = [_turn("続き 配置", "設定は config.yaml に置くのが良い 配置")]
+        self.window = [_turn("続き 配置", "設定は config.yaml に置くのが良い 配置", ledger_id=1)]
 
     def _echo(self, injected, explicit):
         kw = {"action": "reinforce", "target_id": self.sid} if explicit else {}
@@ -55,32 +56,37 @@ class TestAlayaR(unittest.TestCase):
         return self.store.get_by_ids([self.sid])[0]["strength"]
 
     def test_injected_echo_is_recorded_only_both_paths(self):
-        for explicit in (True, False):
+        # 名指しの経路は R が止める。名指しなしの経路は併合しないので R は通らず (§9.2)、次の段の EC2' が止める
+        for explicit, note in ((True, "R:"), (False, "EC2'")):
             r = self._echo({0: {self.sid}}, explicit)
             self.assertIsNone(r["seed"], explicit)
             self.assertIsNone(r["is_new"], explicit)
             self.assertEqual(r["echo_match"], self.sid, explicit)
             self.assertNotIn("reinforced", r)
-            self.assertIn("R:", r["reason"])
+            self.assertIn(note, r["reason"])
             self.assertEqual(self.strength(), 1)
             self.assertEqual(self.store.list_imprint_log()[-1]["seed_id"], self.sid)
-            self.assertIn("R:", self.store.list_imprint_log()[-1]["reason"])
+            self.assertIn(note, self.store.list_imprint_log()[-1]["reason"])
         self.assertEqual(len(self.store.list_seeds()), 1)
 
-    def test_not_injected_or_other_seed_or_keyword_absent_reinforces(self):
+    def test_not_injected_or_other_seed_or_keyword_absent_is_not_blocked(self):
         for injected in (None, {}, {0: {999}}, {1: {self.sid}}):
             for explicit in (True, False):
-                before = self.strength()
-                r = self._echo(injected, explicit)
-                self.assertTrue(r.get("reinforced"), (injected, explicit))
-                self.assertEqual(self.strength(), before + 1)
+                with self.subTest(injected=injected, explicit=explicit):
+                    self.setUp()
+                    r = self._echo(injected, explicit)
+                    if explicit:   # 名指しの強化は組になり、強さは和
+                        assert_grouped(self, self.store, r, self.sid, 2)
+                    else:          # 名指しなしは併合せず、自分の種子になる
+                        assert_planted_apart(self, r)
+                        self.assertEqual(self.strength(), 1)
 
     def test_user_span_proposal_is_not_blocked(self):
         w = [_turn("設定は config.yaml に置く 配置")]
         p = _prop("設定は config.yaml に置く", ["配置"], "設定は config.yaml に置く", action="reinforce", target_id=self.sid)
         p["evidence"][0]["source"] = "user"
         r = self.store.imprint(w, p, injected_by_turn={0: {self.sid}})
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_new_planting_is_not_blocked(self):
         p = _prop("全然別の話 ネットワーク", ["ネットワーク"], "ネットワーク")
@@ -138,7 +144,7 @@ class TestEc2(unittest.TestCase):
         r = self._propose(user_span="config/ の設定ファイルはここに置く。", kind="所在", injected_by_turn={0: {self.sid}})
         self.assertEqual(r["kind"], "所在")
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     # --- EC6 (#119, spec §9): (i) は疑の文を除いた残りで判定 ---
 
@@ -177,14 +183,14 @@ class TestEc2(unittest.TestCase):
         r = self._db_propose("DB は大事。前に決めた DB はどれだった？", "DB", {0: {sid}}, kind="性向")
         self.assertEqual(r["kind"], "性向")
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_ec6_mixed_span_keeps_non_question_sentence(self):
         u = "設定ファイルは config/ に置く。どこだった？"
         r = self._propose(user_span=u, kind="所在", injected_by_turn={0: {self.sid}})
         self.assertEqual(r["kind"], "所在")
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_ec6_condition_does_not_match_across_dropped_question(self):
         # 文ごとに渡す: 残りを連結すると「設定」+「ファイル」が問いを挟んで 設定ファイル に一致してしまう
@@ -227,7 +233,7 @@ class TestEc2(unittest.TestCase):
         r = self.store.imprint(window, p)
         self.assertEqual(r["decision"], "reject")
         self.assertIn(alaya.DISPOSITION_NEEDS_FORM_IN_USER_SPAN, r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_without_injected_by_turn_plants(self):
         for injected in (None, {}, {0: {999}}, {1: {self.sid}}):
@@ -258,7 +264,7 @@ class TestEc2(unittest.TestCase):
              "kind": "決定", "evidence": [{"source": "user", "span": self.USER_REQ}, {"source": "assistant", "span": self.ASSIST}]}
         r = self.store.imprint(w, p, injected_by_turn={0: {self.sid}})
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_superseded_or_withdrawn_injected_seed_does_not_block(self):
         self.store.state["seeds"][0]["superseded_by"] = 99
@@ -269,13 +275,14 @@ class TestEc2(unittest.TestCase):
         r = self._propose(injected_by_turn={0: {self.sid}})
         self.assertTrue(r["is_new"])
 
-    def test_direct_place_proposal_with_formless_user_span_is_recorded_only(self):
+    def test_direct_place_proposal_with_formless_user_span_is_not_counted(self):
         window = [_turn(self.USER_REQ, self.ASSIST, ledger_id=1)]
         p = {"content": "設定ファイルを config/ に配置する", "conditions": ["設定ファイル", "config"], "polarity": "無記",
              "kind": "所在", "evidence": [{"source": "user", "span": self.USER_REQ}, {"source": "assistant", "span": self.ASSIST}]}
         r = self.store.imprint(window, p, injected_by_turn={0: {self.sid}})
         self.assertEqual(r["kind"], "所在")
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 1)
+        self.assertIn("EC2'", r["reason"])
 
     def test_decision_with_condition_in_user_span_survives_and_ec2_not_applied(self):
         u = "認証は JWT に決めた。"
@@ -285,7 +292,7 @@ class TestEc2(unittest.TestCase):
         r = self.store.imprint(window, p, injected_by_turn={0: {self.sid}})
         self.assertTrue(r["is_new"])
         self.assertEqual(r["kind"], "決定")
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def _assist_only(self, kind="所在", conds=("設定ファイル", "config"), injected=None, **kw):
         window = [_turn("お願い", self.ASSIST, ledger_id=1)]
@@ -313,14 +320,14 @@ class TestEc2(unittest.TestCase):
         # fe1 型の穴: 縁 1 語共有 (min(2, 小さい側) = 2 に満たない) は素通り
         r = self._assist_only(conds=("config", "ディレクトリ"), injected={0: {self.sid}})
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
         self.assertEqual(len(self.store.list_seeds()), 2)
 
     def test_ec9_assistant_only_without_prior_injection_still_plants(self):
         # Q2 は開いたまま: その往復より前に注入が無ければ素通り
         r = self._assist_only(injected={})
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
         self.setUp()
         r = self._assist_only(injected={5: {self.sid}})
         self.assertTrue(r["is_new"])
@@ -328,12 +335,12 @@ class TestEc2(unittest.TestCase):
     def test_ec9_injected_by_turn_none_still_plants(self):
         r = self._assist_only(injected=None)
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_ec9_assistant_only_replacement_for_still_plants(self):
         r = self._assist_only(injected={0: {self.sid}}, replacement_for=self.sid)
         self.assertTrue(r["is_new"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_ec9_assistant_only_reinforce_missing_target_is_echo_match(self):
         r = self._assist_only(injected={0: {self.sid}}, action="reinforce", target_id=999)
@@ -423,9 +430,11 @@ class TestEngineConsolidateR(unittest.TestCase):
 
     def test_injection_in_another_session_still_reinforces(self):
         sid, d = self._echo_round("s2")
-        self.assertNotIn("echo_match", d)
+        assert_no_record_rule(self, d)
         self.assertTrue(d.get("reinforced"))
-        self.assertEqual(self._strength(sid), 2)
+        self.assertEqual(d["same_as"], sid)
+        self.assertEqual(d["seed"]["strength"], 2)   # 組の和
+        self.assertEqual(self._strength(sid), 1)     # 既に在る行は書き換えない
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-28T12:11:35.946986+00:00",
+  "generated_at": "2026-12-24T03:48:05.765439+00:00",
   "§5.1_決定論fixture": {
     "捏造遮断率": {
       "非接地提案数": 4,
@@ -45,11 +45,15 @@
     "想起精度": {
       "期待id": [
         3,
-        6
+        4,
+        7,
+        8
       ],
       "実発芽id": [
         3,
-        6
+        4,
+        7,
+        8
       ],
       "precision": 1.0,
       "recall": 1.0
@@ -82,7 +86,7 @@
       ]
     },
     "hit": true,
-    "judged_at": "2026-11-28T12:11:35.946971+00:00"
+    "judged_at": "2026-12-24T03:48:05.765421+00:00"
   },
   "形の検査": {
     "件数": 16,
@@ -639,26 +643,26 @@
         "label": "no_e_means_ordinary_reinforce",
         "expected": {
           "decision": "依他起",
-          "is_new": false,
+          "is_new": true,
           "seed": "present",
           "twin_match": null,
-          "seed_id": 2,
+          "seed_id": 3,
           "log_rows": 1,
-          "seeds": 1,
-          "h_strength": 3,
-          "h_evidences": 1,
+          "seeds": 2,
+          "h_strength": 2,
+          "h_evidences": 0,
           "superseded": false
         },
         "got": {
           "decision": "依他起",
-          "is_new": false,
+          "is_new": true,
           "seed": "present",
           "twin_match": null,
-          "seed_id": 2,
+          "seed_id": 3,
           "log_rows": 1,
-          "seeds": 1,
-          "h_strength": 3,
-          "h_evidences": 1,
+          "seeds": 2,
+          "h_strength": 2,
+          "h_evidences": 0,
           "superseded": false
         }
       },
@@ -720,26 +724,26 @@
         "label": "withdrawn_e_no_longer_shadows",
         "expected": {
           "decision": "依他起",
-          "is_new": false,
+          "is_new": true,
           "seed": "present",
           "twin_match": null,
-          "seed_id": 2,
+          "seed_id": 3,
           "log_rows": 1,
-          "seeds": 2,
-          "h_strength": 3,
-          "h_evidences": 1,
+          "seeds": 3,
+          "h_strength": 2,
+          "h_evidences": 0,
           "superseded": false
         },
         "got": {
           "decision": "依他起",
-          "is_new": false,
+          "is_new": true,
           "seed": "present",
           "twin_match": null,
-          "seed_id": 2,
+          "seed_id": 3,
           "log_rows": 1,
-          "seeds": 2,
-          "h_strength": 3,
-          "h_evidences": 1,
+          "seeds": 3,
+          "h_strength": 2,
+          "h_evidences": 0,
           "superseded": false
         }
       }

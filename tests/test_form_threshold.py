@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from raiya import alaya as alaya_mod  # noqa: E402
+from tests._same_as import assert_echo_group  # noqa: E402
 from raiya import engine as engine_mod  # noqa: E402
 from raiya import sansho  # noqa: E402
 from raiya.alaya import GERMINATION_REASON_STRENGTH, GERMINATION_REASON_TWIN, form_in_user_evidence  # noqa: E402
@@ -247,7 +248,7 @@ class TestSharedPredicateWithE(_Case):
                 "target_id": e["seed"]["id"], "evidence": [{"source": s, "span": t} for s, t in mixed]}
         r2 = store.imprint([turn], prop)
         self.assertEqual(store.get_by_ids([e["seed"]["id"]])[0], before)
-        self.assertNotEqual((r2.get("seed") or {}).get("id"), e["seed"]["id"])
+        assert_echo_group(self, store, r2, e["seed"]["id"], before["strength"])   # 強めず、復唱の組にする
 
     def test_8_e_cross_workaround(self):
         content = "デプロイを手で流す → 本番が壊れた原因は順序 → 順序を守る"

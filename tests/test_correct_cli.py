@@ -451,14 +451,15 @@ class TestReplaceVariants(_Case):
                  "seeds": list(self.load_seeds().values()) + [seed]}
         self.write_alaya(state)
 
-    def test_replace_merge_label_and_replaced_by(self):
+    def test_replace_beside_live_seed_is_planted_and_labelled(self):
         self._plant(_seed(3, ["docs/new"], [], content="設計書は docs/new にある"))
         code, out, err = _run(self.replace_argv())
         self.assertEqual(code, 0, err)
-        self.assertIn("置き換え: #3 (併合)", out)
+        self.assertNotIn("(併合)", out)   # 人の置き換えは必ず自分の種子になる (spec 2026-12-23-one-saying-one-seed-impl §9.5)
+        self.assertIn("置き換え: #4", out)
         seeds = self.load_seeds()
-        self.assertEqual(seeds[1]["withdrawn"]["replaced_by"], 3)
-        self.assertEqual(sorted(seeds), [1, 2, 3])
+        self.assertEqual(seeds[1]["withdrawn"]["replaced_by"], 4)
+        self.assertEqual(sorted(seeds), [1, 2, 3, 4])
 
     def test_replace_resume_point_supersedes_live_one(self):
         self._plant(_seed(3, ["docs/new"], [], kind="再開点", content="前の再開点"))

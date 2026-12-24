@@ -20,6 +20,7 @@ from raiya import alaya  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from _state_fixture import alaya_store_at  # noqa: E402
 from test_layered_circles import _seed, _StateCase  # noqa: E402
+from _same_as import assert_echo_group, assert_grouped, assert_passed_ungrouped, assert_planted_apart  # noqa: E402
 
 P = "/proj"
 OLD = ["検査用のログ", "保存期間", "30日"]
@@ -294,30 +295,28 @@ class TestImprintValueConflict(_Base):
         for name in ("TWOADD", "TWOADDc"):
             self.assert_falls_to_new("P", name, "new", 2)
 
-    def test_reverse_order_still_merges(self):
+    def test_reverse_order_still_joins(self):
         store, sid = self.plant("P")
-        r = self.run_fx(store, sid, "ORD1")
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(store, sid), 3)
+        r = self.run_fx(store, sid, "ORD1", "reinforce", content=SCAFFOLDS["P"]["content"])
+        assert_grouped(self, store, r, sid, 3)
         self.assertNotIn(NOTE, r["reason"])
 
-    def test_back_still_merges(self):
+    def test_back_still_joins(self):
         store, sid = self.plant("P")
-        r = self.run_fx(store, sid, "BACK")
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(store, sid), 3)
+        r = self.run_fx(store, sid, "BACK", "reinforce", content=SCAFFOLDS["P"]["content"])
+        assert_grouped(self, store, r, sid, 3)
 
-    def test_assistant_keep_still_merges(self):
+    def test_assistant_keep_still_joins(self):
         """HEAD の固定。観た事実 (3 つ): (1) `key in old_keys or` を外すだけでは落ちない。(2) それに、`_ImprintJudge.vd_of` の said と user の両方に 依他起 の span も入れる (`if True:`) 壊しを足しても落ちない。(3) `key in old_keys or` を外す + said にだけ 依他起 の span を入れる (user は 圓成實 の span のまま) 2 か所を同時に壊すと落ちる。said だけに入れる壊しの単独は試していない。"""
         store, sid = self.plant("P")
-        r = self.propose(store, sid, "検査用のログの保存期間を決めて。", KEEP_USER, OLD, content=KEEP_CONTENT)
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(store, sid), 3)
+        r = self.propose(store, sid, "検査用のログの保存期間を決めて。", KEEP_USER, OLD, action="reinforce", content=SCAFFOLDS["P"]["content"])
+        assert_grouped(self, store, r, sid, 3)
 
-    def test_echo_still_record_only(self):
+    def test_echo_bringing_a_new_value_is_planted(self):
         store, sid = self.plant("P")
-        r = self.run_fx(store, sid, "ECHO")
-        self.assertEqual(r["echo_match"], sid)
+        # 復唱の縁 (60日) は相手の縁にも本文にも無いので、本文が同じでも記録のみにしない (spec 2026-12-23-one-saying-one-seed-impl §9.13)
+        r = self.run_fx(store, sid, "ECHO", content=SCAFFOLDS["P"]["content"])
+        assert_passed_ungrouped(self, r, sid)
         self.assertEqual(self.strength(store, sid), 2)
 
     def test_question_form_unchanged(self):
@@ -345,8 +344,8 @@ class TestImprintValueConflict(_Base):
         self.assertEqual(self.strength(store, sid), 1)
         self.assertNotIn(NOTE, r["reason"])
 
-    def test_kind_disposition_same_class_still_merges(self):
-        # 性向 は VD の対象外: 同じ class (圓成實) で縁を 2 語共有し値が違っても HEAD と同じく併合する (注記なし)
+    def test_kind_disposition_same_class_still_joins(self):
+        # 性向 は VD の対象外: 同じ class (圓成實) で縁を 2 語共有し値が違っても 組になる (注記なし)
         store = self.new_store()
         u0 = "検査用のログの保存期間は30日がいい。"
         r0 = store.imprint([_turn(u0, "了解しました。", 1)],
@@ -358,10 +357,9 @@ class TestImprintValueConflict(_Base):
         u1 = "検査用のログの保存期間は60日がいい。"
         r = store.imprint([_turn(u1, "了解しました。", 3)],
                           {"content": "検査用ログの保存期間は60日がいい。", "conditions": ONLY60, "polarity": "無記", "kind": "性向",
-                           "action": "new", "evidence": [{"source": "user", "span": u1}]},
+                           "action": "reinforce", "target_id": sid, "evidence": [{"source": "user", "span": u1}]},
                           injected_by_turn={}, session_by_turn=["s2"])
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(store, sid), 2)
+        assert_grouped(self, store, r, sid, 2)
         self.assertNotIn(NOTE, r["reason"])
 
     def test_withdrawn_old_value_still_withdrawal_match(self):
@@ -375,8 +373,8 @@ class TestImprintValueConflict(_Base):
         self.assertEqual(len(store.list_seeds()), 1)
         self.assertNotIn(NOTE, r["reason"])
 
-    def test_twin_hidden_old_value_still_twin_match(self):
-        # 双子に隠された H (guard) にも VD を当てない: 値が違っても双子照合のまま
+    def test_twin_hidden_old_value_is_still_judged_as_twin(self):
+        # 双子に隠された H (guard) にも VD を当てない: 値が違っても双子照合の分かれ方に入る (利用者の言が在るので植える、spec 2026-12-23-one-saying-one-seed-impl §3)
         store, eid = self.plant("E")
         r0 = store.imprint(
             [_turn(H30_USER, "承知しました。" + H30_ASST, 2)],
@@ -388,52 +386,48 @@ class TestImprintValueConflict(_Base):
         self.assertEqual(alaya._twin_shadows(store.state["seeds"]).get(id(store._find_seed(hid))), eid)
         store.begin_new_life()
         r = self.run_fx(store, eid, "D60", "new")
-        self.assertEqual(r.get("twin_match"), hid, r["reason"])
-        self.assertIsNone(r["is_new"])
+        assert_planted_apart(self, r)
+        self.assertIn("記録のみにしない (#{})".format(hid), r["reason"])
         self.assertNotIn(NOTE, r["reason"])
 
     def test_replacement_not_subject_to_vd(self):
-        # 人の置き換え (replacement_for) には VD を当てない: HEAD と同じく併合 (強めて reinforced)
+        # 人の置き換え (replacement_for) には VD を当てない: 注記は付かない。人の置き換えは必ず自分の種子になる (spec 2026-12-23-one-saying-one-seed-impl §9.5)
         store, sid = self.plant("P")
         user, asst, conds = FX["D60"][:3]
         w = [_turn(user, "承知しました。" + asst, 3)]
         p = {"content": DEFAULT_CONTENT, "conditions": list(conds), "polarity": "無記", "kind": "決定", "action": "new",
              "evidence": [{"source": "user", "span": user}, {"source": "assistant", "span": asst}]}
         r = store.imprint(w, p, replacement_for=999, injected_by_turn={}, session_by_turn=["s2"])
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(len(store.list_seeds()), 1)
-        self.assertEqual(self.strength(store, sid), 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(self.strength(store, sid), 2)
         self.assertNotIn(NOTE, r["reason"])
 
-    def test_back_with_old_first_after_new_value(self):
-        """受け入れた限界 (設計書 §7 L18、裁定 2026-11-28): 旧い値を先に言い新しい値を後で退ける戻しの言い方は、(b) が後に言われた数字を新しい値と読むので、退けた値の種子に併合される。直すときはこの期待を反転させる。"""
+    def test_back_with_old_first_after_new_value_is_not_merged(self):
+        """設計書 §7 L18 の限界 (旧い値を先に言い新しい値を後で退ける戻しの言い方) は、(b) が後に言われた数字を新しい値と読むが、類似の併合が無くなったので退けた値の種子には入らない (spec 2026-12-23-one-saying-one-seed-impl §9.2)。"""
         store, sid = self.plant("P")
         r1 = self.run_fx(store, sid, "D60", "new")
         self.assertTrue(r1["is_new"], r1["reason"])
         sid60 = r1["seed"]["id"]
         store.begin_new_life()
         r2 = self.propose(store, sid, "検査用のログの保存期間は30日に戻して、60日はやめる。", "検査用のログの保存期間を30日に戻します。", BOTH)
-        self.assertTrue(r2.get("reinforced"), r2["reason"])
-        self.assertEqual(r2["seed"]["id"], sid60)
+        assert_planted_apart(self, r2)
         self.assertIn("この種子には併合・強めをしない", r2["reason"])
-        self.assertNotIn("new として扱う", r2["reason"])   # 別の種子に併合されたのに new と書かない
-        self.assertEqual(len(store.list_seeds()), 2)
+        self.assertEqual(len(store.list_seeds()), 3)
         self.assertEqual(self.strength(store, sid), 2)
-        self.assertEqual(self.strength(store, sid60), 2)
+        self.assertEqual(self.strength(store, sid60), 1)
 
-    def test_keep_old_reject_new_after_split_limit(self):
-        """受け入れた限界 (設計書 §7 L18 の 2 つ目の言い方、裁定 2026-11-28): 「30日で、60日にはしない」も、(b) が後に言われた数字を新しい値と読むので、退けた値の種子に併合される。直すときはこの期待を反転させる。"""
+    def test_keep_old_reject_new_after_split_is_not_merged(self):
+        """設計書 §7 L18 の限界 (「30日で、60日にはしない」) は、(b) が後に言われた数字を新しい値と読むが、類似の併合が無くなったので退けた値の種子には入らない (spec 2026-12-23-one-saying-one-seed-impl §9.2)。"""
         store, sid = self.plant("P")
         r1 = self.run_fx(store, sid, "D60", "new")
         self.assertTrue(r1["is_new"], r1["reason"])
         sid60 = r1["seed"]["id"]
         store.begin_new_life()
         r2 = self.propose(store, sid, "検査用のログの保存期間は30日で、60日にはしない。", "検査用のログの保存期間は30日のままにします。", BOTH)
-        self.assertTrue(r2.get("reinforced"), r2["reason"])
-        self.assertEqual(r2["seed"]["id"], sid60)
-        self.assertEqual(len(store.list_seeds()), 2)
+        assert_planted_apart(self, r2)
+        self.assertEqual(len(store.list_seeds()), 3)
         self.assertEqual(self.strength(store, sid), 2)
-        self.assertEqual(self.strength(store, sid60), 2)
+        self.assertEqual(self.strength(store, sid60), 1)
 
     def test_other_values_fall_to_new(self):
         for name, (scaffold, user, asst, conds, content) in OTHER.items():
@@ -489,20 +483,20 @@ class TestImprintValueConflictEnjoujitsu(_Base):
             self.assertEqual(len(store.list_seeds()), 2, name)
             self.assertEqual(self.strength(store, sid), 1, name)
 
-    def test_keep_still_merges(self):
+    def test_keep_still_joins(self):
         """test_keep_old_value と同じ。`key in old_keys` と `o_key != key` を同時に外しても落ちず、さらに (b) の `< j` を `<= j` にした 3 か所を同時に壊したときに初めて落ちる。"""
         store, sid = self.plant("E")
-        r = self.propose(store, sid, KEEP_USER, KEEP_USER, OLD, content=KEEP_CONTENT)
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(store, sid), 2)
+        r = self.propose(store, sid, KEEP_USER, KEEP_USER, OLD, action="reinforce", content=E_CONTENT)
+        assert_grouped(self, store, r, sid, 2)
 
     def test_reinforce_arm_matches_new_arm_for_sc(self):
         for action in ("reinforce", "new"):
             store, sid = self.plant("E")
             r = self.propose(store, sid, FX["N2a"][0], "検査用のログの保存期間を60日にします。", BOTH, action=action, content=E_CONTENT)
-            self.assertEqual(r.get("settled_match"), sid, "{}: {}".format(action, r["reason"]))
+            # SC' は当たるが、利用者の言が在り値の食い違う相手とは組にしない (spec 2026-12-23-one-saying-one-seed-impl §9.1)
+            assert_passed_ungrouped(self, r, sid)
             self.assertEqual(self.strength(store, sid), 1)
-            self.assertEqual(len(store.list_seeds()), 1)
+            self.assertEqual(len(store.list_seeds()), 2)
 
 
 def _seeds_of(store):
@@ -512,9 +506,9 @@ def _seeds_of(store):
 class TestCarrierRead(_Helpers, _StateCase):
     """T2: 読む側。state は imprint で植えて作り、seeds を _StateCase.write に写す。"""
 
-    def build(self, scaffold, name, action="new", extra=()):
+    def build(self, scaffold, name, action="new", extra=(), **kw):
         store, sid = self.plant(scaffold)
-        r = self.run_fx(store, sid, name, action)
+        r = self.run_fx(store, sid, name, action, **kw)
         for user, conds in extra:
             self.propose(store, sid, user, None, conds, action="new")
         return store, sid, r
@@ -541,7 +535,7 @@ class TestCarrierRead(_Helpers, _StateCase):
         self.assertIn("60日", self.narrative(eng))
 
     def test_twin_still_hidden_when_same_value(self):
-        store, sid, r = self.build("E", "BACK")
+        store, sid, r = self.build("E", "BACK", content="検査用ログの保存期間は30日を採用する。")   # 群は本文が似る員だけ (spec 2026-12-23-one-saying-one-seed-impl §4)
         seeds, eng = self.seeds_and_engine(store)
         new = next(s for s in seeds if s["id"] == r["seed"]["id"])
         self.assertEqual(self.shadows(seeds).get(id(new)), sid)

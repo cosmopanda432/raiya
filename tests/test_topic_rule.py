@@ -18,6 +18,7 @@ from raiya import alaya, engine, manas, markers, sansho  # noqa: E402
 from raiya.alaya import APPROVAL_PAIR_NOTE  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_echo_group, assert_no_record_rule, assert_planted_apart  # noqa: E402
 
 PROJ = "/proj/topic"
 COND = ["SQLite"]
@@ -317,9 +318,9 @@ class TestValueDivergenceWithBorrowedTopic(_Base):
         self.assertNotIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
         return r
 
-    def borrowed(self, store, say, conds, content):
+    def borrowed(self, store, say, conds, content, **kw):
         rows = [_row(self.ASK, say, ledger_id=1), _row(GO, "了解です", ledger_id=2)]
-        r = self.imp(rows, [("user", GO)], store=store, conds=conds, content=content)
+        r = self.imp(rows, [("user", GO)], store=store, conds=conds, content=content, **kw)
         self.assertEqual(r["kind"], "決定", r["reason"])
         self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
         return r
@@ -364,12 +365,12 @@ class TestValueDivergenceWithBorrowedTopic(_Base):
         self.assert_separate(first, second, store)
 
     def test_same_value_borrowed_still_merges(self):
-        # 値が同じなら食い違わない (併合・強化のまま)。VD を広げすぎていない対照
+        # 値が同じなら食い違わない (名指しの強化は組になる)。VD を広げすぎていない対照
         store = self._store()
         first = self.borrowed(store, self.SAY30, self.OLD, self.C30)
-        second = self.borrowed(store, self.SAY30, self.OLD, self.C30)
-        self.assertFalse(second["is_new"], second["reason"])
-        self.assertEqual(second["seed"]["id"], first["seed"]["id"])
+        second = self.borrowed(store, self.SAY30, self.OLD, self.C30, action="reinforce", target_id=first["seed"]["id"])
+        self.assertTrue(second.get("reinforced"), second["reason"])
+        self.assertEqual(second["same_as"], first["seed"]["id"])
         self.assertNotIn("値の食い違い", second["reason"])
 
     def test_direct_decision_vd_unchanged(self):
@@ -449,25 +450,25 @@ class TestEchoGateOnBorrowedTopic(_Base):
 
     def _borrowed(self, evidence, injected):
         rows = [_row("DB はどうしますか", self.ASSIST, ledger_id=11), _row(GO, "了解です", ledger_id=12)]
-        # content は S と似せない (似ると、新規の前の類似併合に入って EC2' まで来ない)
-        return self.imp(rows, evidence, conds=self.CONDS, content="保存先は軽量な組み込みの仕組みに決める", injected_by_turn=injected, session_by_turn=["s", "s"])
+        # content は S に似せる (似ていれば復唱の組になり、当たった規則が注記に残る)
+        return self.imp(rows, evidence, conds=self.CONDS, content="DB は SQLite を使う", injected_by_turn=injected, session_by_turn=["s", "s"])
 
     def test_assistant_quote_with_injected_seed_is_recorded_only(self):
         sid = self._injected_seed()
+        strength = self.store.get_by_ids([sid])[0]["strength"]
         r = self._borrowed([("assistant", self.ASSIST), ("user", GO)], {0: {sid}})
-        self.assertEqual(r.get("echo_match"), sid, r["reason"])
-        self.assertIsNone(r["seed"])
+        assert_echo_group(self, self.store, r, sid, strength)
         self.assertIn("EC2'", r["reason"])
         self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
         # 対照: 注入されていなければ植わる
         r2 = self._borrowed([("assistant", self.ASSIST), ("user", GO)], {})
-        self.assertNotIn("echo_match", r2)
+        assert_no_record_rule(self, r2)
         self.assertIn(alaya.TOPIC_BORROWED_NOTE, r2["reason"])
 
     def test_without_assistant_quote_the_gate_does_not_act(self):
         sid = self._injected_seed()
         r = self._borrowed([("user", GO)], {0: {sid}, 1: {sid}})
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
         self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
         self.assertIsNotNone(r["seed"])
 
@@ -479,11 +480,11 @@ class TestTwinAndRequestEchoOnBorrowedTopic(_Base):
     ASSIST = "DB は SQLite を使う案があります。"
     CONTENT = "DB は SQLite を使う"
 
-    def _mixed(self, store, injected=None):
+    def _mixed(self, store, injected=None, **kw):
         """題を借りた、user の言 + 助ける側の引用 の提案 (依他起)。"""
         rows = [_row("DB はどうしますか", self.ASSIST, ledger_id=1), _row(GO, "了解です", ledger_id=2)]
         r = self.imp(rows, [("assistant", self.ASSIST), ("user", GO)], store=store, conds=self.CONDS, content=self.CONTENT,
-                     injected_by_turn=injected, session_by_turn=["s", "s"])
+                     injected_by_turn=injected, session_by_turn=["s", "s"], **kw)
         return r
 
     def test_twin_match_applies_to_borrowed_mixed_proposal(self):
@@ -496,23 +497,22 @@ class TestTwinAndRequestEchoOnBorrowedTopic(_Base):
         e = self.imp(rows, [("user", "DB は SQLite にした")], store=store, conds=self.CONDS, content="DB は SQLite に決定")
         self.assertEqual((e["kind"], e["sansho"]), ("決定", "圓成實"), e["reason"])
         again = self._mixed(store)
-        self.assertEqual(again["decision"], "双子照合", again["reason"])
-        self.assertEqual(again["twin_match"], h["seed"]["id"])
-        self.assertIsNone(again["seed"])
+        # 利用者の言が在る双子は植える (組にはしない。H は変わらない)
+        assert_planted_apart(self, again)
+        self.assertIn("記録のみにしない (#{})".format(h["seed"]["id"]), again["reason"])
+        self.assertEqual(store.get_by_ids([h["seed"]["id"]])[0]["strength"], h["seed"]["strength"])
 
     def test_request_echo_applies_to_borrowed_mixed_proposal(self):
-        # R': 注入済みの依他起の種子 S の値 (assistant の span にだけ在る縁) を、user の題を借りた言が言わない復唱は記録のみ
+        # R': 注入済みの依他起の種子 S の値 (assistant の span にだけ在る縁) を、user の題を借りた言が言わない復唱は強さに数えない
         store = self._store()
         first = self._mixed(store)
         self.assertEqual(first["kind"], "決定", first["reason"])
         self.assertIn(alaya.TOPIC_BORROWED_NOTE, first["reason"])
         store.begin_new_life()
         sid = first["seed"]["id"]
-        again = self._mixed(store, injected={0: {sid}})
-        self.assertEqual(again.get("echo_match"), sid, again["reason"])
+        again = self._mixed(store, injected={0: {sid}}, action="reinforce", target_id=sid)   # R' は名指しの腕で働く (§9.2)
+        assert_echo_group(self, store, again, sid, first["seed"]["strength"])
         self.assertIn("R':", again["reason"])
-        self.assertIsNone(again["seed"])
-        self.assertEqual(store.get_by_ids([sid])[0]["strength"], first["seed"]["strength"])
 
 
 class TestPartialQuoteOfBarredTurn(_Base):
@@ -585,13 +585,13 @@ class TestSameValueReapproval(_Base):
     REC = "**推奨: 案2（保存期間30日・Issue #25 の続き・3 本）**"
     CONTENT = "検査用ログの保存期間は30日を採用。"
 
-    def borrowed(self, store, conds):
+    def borrowed(self, store, conds, **kw):
         rows = [_row(self.ASK, self.SAY, ledger_id=1), _row(GO, "了解です", ledger_id=2)]
-        return self.imp(rows, [("user", GO)], store=store, conds=conds, content=self.CONTENT)
+        return self.imp(rows, [("user", GO)], store=store, conds=conds, content=self.CONTENT, **kw)
 
-    def pair(self, store, conds):
+    def pair(self, store, conds, **kw):
         rows = [_row(self.ASK, "3 案あります。" + self.REC, ledger_id=1), _row("推奨でGO", "了解です", ledger_id=2)]
-        return self.imp(rows, [("assistant", self.REC), ("user", "推奨でGO")], store=store, conds=conds, content=self.CONTENT)
+        return self.imp(rows, [("assistant", self.REC), ("user", "推奨でGO")], store=store, conds=conds, content=self.CONTENT, **kw)
 
     def _check(self, make, expect_note):
         for extra in (["案2"], ["Issue #25"]):
@@ -600,10 +600,11 @@ class TestSameValueReapproval(_Base):
                 first = make(store, self.OLD)
                 self.assertEqual(first["kind"], "決定", first["reason"])
                 self.assertIn(expect_note, first["reason"])
-                second = make(store, self.OLD + extra)
-                self.assertFalse(second["is_new"], second["reason"])
-                self.assertEqual(second["seed"]["id"], first["seed"]["id"])
-                self.assertEqual(len(store.list_seeds()), 1)
+                second = make(store, self.OLD + extra, action="reinforce", target_id=first["seed"]["id"])
+                self.assertTrue(second.get("reinforced"), second["reason"])
+                self.assertEqual(second["same_as"], first["seed"]["id"], second["reason"])
+                self.assertNotIn("値の食い違い", second["reason"])
+                self.assertEqual(len(alaya.current_seeds(store.list_seeds())), 1)
         with self.subTest(extra="30日が3本に入れ替わる"):
             store = self._store()
             first = make(store, self.OLD)

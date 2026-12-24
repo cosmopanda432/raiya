@@ -20,6 +20,7 @@ from raiya.alaya import APPROVAL_PAIR_NOTE  # noqa: E402
 from raiya import manas  # noqa: E402
 from raiya import engine  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
+from tests._same_as import assert_echo_group  # noqa: E402
 from raiya.ledger import GATE_CUT, LedgerTurn, gate_text  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 from tests.test_index_reach import _naive, _rand_text  # noqa: E402
@@ -206,11 +207,12 @@ class TestApprovalPair(_Base):
         x = self._plant_injected()
         before = len(self.store.list_seeds())
         r = self.store.imprint(
-            self.prev_window(), _proposal(self.prev_evidence(), content="案3 を採る SQLite"), injected_by_turn={0: {x["id"]}})
+            self.prev_window(), _proposal(self.prev_evidence(), content="既に決めた案3 で行く"), injected_by_turn={0: {x["id"]}})
         self.assertEqual(r["kind"], "決定")
-        self.assertEqual(r["echo_match"], x["id"])
-        self.assertIsNone(r["seed"])
-        self.assertEqual(len(self.store.list_seeds()), before)
+        # 承認の対は利用者の言が在るので復唱の組になり、強さは足さない (spec 2026-12-23-one-saying-one-seed-impl §3 の 2)
+        assert_echo_group(self, self.store, r, x["id"], x["strength"])
+        self.assertIn("EC2'", r["reason"])
+        self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), before)
 
     def test_r_blocks_reinforce_by_pair_on_injected_seed(self):
         y = self.store.imprint(self.prev_window(), _proposal(self.prev_evidence()))["seed"]
@@ -219,8 +221,8 @@ class TestApprovalPair(_Base):
         r = self.store.imprint(
             window, _proposal([("assistant", RECOMMEND), ("user", "GO")], action="reinforce", target_id=y["id"]),
             injected_by_turn={0: {y["id"]}})
-        self.assertEqual(r["echo_match"], y["id"])
-        self.assertEqual(self.store.get_by_ids([y["id"]])[0]["strength"], y["strength"])
+        assert_echo_group(self, self.store, r, y["id"], y["strength"])
+        self.assertIn("R: ", r["reason"])
 
     def test_reinforce_by_pair_on_uninjected_seed_still_strengthens(self):
         y = self.store.imprint(self.prev_window(), _proposal(self.prev_evidence()))["seed"]
@@ -229,7 +231,9 @@ class TestApprovalPair(_Base):
             window, _proposal([("assistant", RECOMMEND), ("user", "GO")], action="reinforce", target_id=y["id"]),
             injected_by_turn={0: set()})
         self.assertTrue(r.get("reinforced"))
-        self.assertGreater(self.store.get_by_ids([y["id"]])[0]["strength"], y["strength"])
+        self.assertEqual(r["same_as"], y["id"], r["reason"])
+        self.assertNotIn("same_as_echo", r)
+        self.assertGreater(r["seed"]["strength"], y["strength"])
 
     def test_plant_precheck_agrees_with_imprint_on_repointed_project(self):
         # 窓の最初の GO は project A、対の往復 (推奨 + GO) は project B。imprint は承認の span を対の往復へ付け替えてから project を判定するので、
@@ -810,15 +814,16 @@ class TestPriorAssistantPair(_Base):
         self.assertEqual(alaya._assistant_parts(blank), ("", "  本文"))
 
     def test_echo_rule_still_applies_to_prior_pair(self):
-        # 穴 7 の今の挙動の固定: 欄の推奨の span が注入済みの種子の復唱なら、対の 決定 も記録のみ (今の対と同じ)
+        # 穴 7 の今の挙動の固定: 欄の推奨の span が注入済みの種子の復唱なら、対の 決定 も強さに数えない (今の対と同じ)
         x = self._plant_injected()
         before = len(self.store.list_seeds())
         rows = [self._row("推奨でGO", "了解です", prior=RECOMMEND)]
-        r = self._imprint(rows, [("assistant", RECOMMEND), ("user", "推奨でGO")], injected_by_turn={0: {x["id"]}})
+        proposal = _proposal([("assistant", RECOMMEND), ("user", "推奨でGO")], content="既に決めた案3 で行く")
+        r = self.store.imprint(self._gate(rows), proposal, injected_by_turn={0: {x["id"]}})
         self.assertEqual(r["kind"], "決定")
-        self.assertEqual(r["echo_match"], x["id"])
-        self.assertIsNone(r["seed"])
-        self.assertEqual(len(self.store.list_seeds()), before)
+        assert_echo_group(self, self.store, r, x["id"], x["strength"])
+        self.assertIn("EC2'", r["reason"])
+        self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), before)
 
     def _plant_injected(self):
         span = "案3 で SQLite にした。"

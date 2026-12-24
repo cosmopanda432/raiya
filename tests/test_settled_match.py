@@ -9,10 +9,11 @@ import unittest
 os.environ["RAIYA_CONFIG"] = ""
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from raiya import config  # noqa: E402
+from raiya import alaya, config  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_no_record_rule  # noqa: E402
 
 S1 = "キャッシュは Memcached に決めた。単純なキー値用途だから。"
 CONTENT = "キャッシュに Memcached を採用（単純なキー値用途のため）"
@@ -65,17 +66,28 @@ class SettledMatchBase(unittest.TestCase):
         return MemoryEngine(state_dir=self.tmp, new_life=False).inspect_seeds()
 
     def assertRecordedOnly(self, r, eid=1):
+        """利用者の言が無いとき: 記録のみ (spec 2026-12-23-one-saying-one-seed-impl §3 の 1)。"""
         self.assertEqual(r.get("settled_match"), eid, r)
         self.assertIsNone(r["seed"])
         self.assertIsNone(r["is_new"])
 
-    def assertPlanted(self, r):
+    def assertNotCounted(self, r, eid=1):
+        """利用者の言が在るとき: E と復唱の組にし、強さは足さない (§3 の 2・§9.3)。"""
+        self.assertEqual((r.get("is_new"), r.get("reinforced"), r.get("same_as"), r.get("same_as_echo")),
+                         (True, False, eid, True), r)
         self.assertNotIn("settled_match", r)
+        self.assertIn("当たった規則: 圓成實 の種子 #{} と同じ内容の 依他起 の提案".format(eid), r["reason"])
+
+    def shown(self):
+        return alaya.current_seeds(self.seeds())
+
+    def assertPlanted(self, r):
+        assert_no_record_rule(self, r)
         self.assertTrue(r["is_new"], r)
 
 
 class TestStopped(SettledMatchBase):
-    def test_request_forms_are_recorded_only(self):
+    def test_request_forms_are_not_counted(self):
         for i, user in enumerate(REQUESTS):
             with self.subTest(user=user):
                 shutil.rmtree(self.tmp, ignore_errors=True)
@@ -84,12 +96,12 @@ class TestStopped(SettledMatchBase):
                 self.plant_first()
                 before = [dict(s) for s in self.seeds()]
                 r = self.propose(user)
-                self.assertRecordedOnly(r)
-                after = self.seeds()
+                self.assertNotCounted(r)
+                after = self.shown()
                 self.assertEqual(len(after), 1)
                 self.assertEqual(before[0]["strength"], after[0]["strength"])
                 self.assertEqual(before[0]["content"], after[0]["content"])
-                self.assertEqual(before[0]["evidences"], after[0]["evidences"])
+                self.assertEqual(before[0], self.seeds()[0])   # E の行は書き換えない
 
     def test_imprint_log_row_has_seed_id_and_note(self):
         import sqlite3
@@ -99,26 +111,27 @@ class TestStopped(SettledMatchBase):
         self.addCleanup(con.close)
         names = [r[1] for r in con.execute("PRAGMA table_info(imprint_log)")]
         rows = [dict(zip(names, r)) for r in con.execute("SELECT * FROM imprint_log")]
-        hits = [r for r in rows if NOTE in str(r)]
+        hits = [r for r in rows if NOTE.split("記録のみ")[0].rstrip(": ") in str(r)]
         self.assertEqual(len(hits), 1, rows)
-        self.assertEqual(hits[0].get("seed_id"), 1)
+        self.assertIn("#1 の復唱として組にする", str(hits[0]))
+        self.assertEqual(hits[0].get("seed_id"), 2)   # 植えた復唱の種子
 
     def test_existing_seed_with_one_condition(self):
         self.plant_first(conds=CONDS[:1])
         r = self.propose(REQUESTS[0], conds=CONDS[:1])
-        self.assertRecordedOnly(r)
-        self.assertEqual(len(self.seeds()), 1)
+        self.assertNotCounted(r)
+        self.assertEqual(len(self.shown()), 1)
 
     def test_existing_one_condition_proposal_two(self):
         self.plant_first(conds=CONDS[:1])
         r = self.propose(REQUESTS[0])
-        self.assertRecordedOnly(r)
+        self.assertNotCounted(r)
 
     def test_action_new_without_target(self):
         self.plant_first()
         r = self.propose(REQUESTS[0], action="new", target=None)
-        self.assertRecordedOnly(r)
-        self.assertEqual(len(self.seeds()), 1)
+        self.assertNotCounted(r)
+        self.assertEqual(len(self.shown()), 1)
 
 
 class TestNotStopped(SettledMatchBase):
@@ -156,20 +169,20 @@ class TestNotStopped(SettledMatchBase):
                 ans = pc + "ということです。"
                 r = self.propose("{} について教えて。".format("・".join(pcond)), content=pc, conds=pcond, kind=kind,
                                  action="new", target=None, answer=ans)
-                self.assertNotIn("settled_match", r)
+                assert_no_record_rule(self, r)
                 self.assertEqual(r["sansho"], "依他起", r)
                 self.assertTrue(r["is_new"], r)
 
-    def test_whitespace_and_case_only_difference_is_recorded_only(self):
+    def test_whitespace_and_case_only_difference_is_not_counted(self):
         self.plant_first()
         r = self.propose(REQUESTS[0], content="キャッシュに memcached を採用 （単純なキー値用途のため）", action="new", target=None)
-        self.assertRecordedOnly(r)
-        self.assertEqual(len(self.seeds()), 1)
+        self.assertNotCounted(r)
+        self.assertEqual(len(self.shown()), 1)
 
     def test_empty_content_pair_is_not_a_hit(self):
         self.plant_first(content="")
         r = self.propose(REQUESTS[0], content="", action="new", target=None)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
 
     def test_whitespace_only_content_is_not_a_hit(self):
         for blank in ("  ", "\u3000", " \n "):
@@ -179,13 +192,13 @@ class TestNotStopped(SettledMatchBase):
                 self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
                 self.plant_first(content=blank)
                 r = self.propose(REQUESTS[0], content=blank, action="new", target=None)
-                self.assertNotIn("settled_match", r)
+                assert_no_record_rule(self, r)
                 self.assertTrue(r["is_new"], r)
 
     def test_identical_content_without_shared_condition_is_planted(self):
         self.plant_first()
         r = self.propose("理由を教えて。", conds=["理由", "単純"], action="new", target=None)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
         self.assertEqual(r["kind"], "決定")
         self.assertTrue(r["is_new"], r)
 
@@ -199,7 +212,7 @@ class TestNotStopped(SettledMatchBase):
         self.assertTrue(r2["is_new"], r2)
         self.assertEqual(len(self.seeds()), 2)
         r = self.propose(REQUESTS[0], conds=CONDS + ["単純", "キー値用途"], action="new", target=None, tid=3)
-        self.assertRecordedOnly(r, 1)
+        self.assertNotCounted(r, 1)
 
     def test_sp_excluded_target_is_not_E(self):
         # SP1'': 旧 #1 の user の文「DB は SQLite…」に新しい言が触れない supersede は new に倒れる。倒された target は E にしない。
@@ -210,7 +223,7 @@ class TestNotStopped(SettledMatchBase):
         r = self.propose(user, content=c, conds=["Redis", "Memcached", "SQLite"], action="supersede", target=1,
                          answer="SQLite はそのままです")
         self.assertIn("部分交代", r["reason"], r)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
         self.assertEqual(r["sansho"], "依他起", r)
         self.assertTrue(r["is_new"], r)
 
@@ -221,8 +234,10 @@ class TestNotStopped(SettledMatchBase):
         r1 = self.engine().imprint([LedgerTurn(user_text="続けて", assistant_text=ans, id=1, project="p")], [p])[0]
         self.assertEqual(r1["sansho"], "依他起", r1)
         r2 = self.engine().imprint([LedgerTurn(user_text="続けて", assistant_text=ans, id=2, project="p")], [p])[0]
-        self.assertNotIn("settled_match", r2)
-        self.assertTrue(r2.get("reinforced"), r2)
+        assert_no_record_rule(self, r2)
+        self.assertTrue(r2["is_new"], r2)   # 名指しなしは併合しない (§9.2)
+        self.assertNotIn("same_as", r2)
+        self.assertEqual(len(self.seeds()), 2)
 
     def test_settled_match_precedes_ec2_on_consolidate_path(self):
         # 性向 の 依他起 提案が注入済みの 圓成實 E と同一 content: EC2' (echo_match) でなく SC' (settled_match)。
@@ -265,15 +280,15 @@ class TestNotStopped(SettledMatchBase):
         # (この形は path が違い縁を共有しないので、所在 が対象でも当たらない。除外そのものを固定するのは次のテスト。)
         r = self._place_case("/b/cfg.yaml")
         self.assertEqual(r["sansho"], "依他起", r)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
         self.assertTrue(r["is_new"], r)
 
     def test_place_identical_content_and_path_is_out_of_scope(self):
         r = self._place_case("/a/cfg.yaml")
         self.assertEqual(r["sansho"], "依他起", r)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
 
-    def test_workaround_identical_content_is_recorded_only(self):
+    def test_workaround_identical_content_is_not_counted(self):
         store = alaya_store_at(os.path.join(self.tmp, "alaya.json"), os.path.join(self.tmp, "imprint_log.json"))
         store.begin_new_life()
         c = "docs/old を直接書き換えた → 壊れたため元に戻した"
@@ -288,13 +303,13 @@ class TestNotStopped(SettledMatchBase):
                                "evidence": [{"source": "assistant", "span": "docs/old を生成物に書き換えました"},
                                             {"source": "user", "span": "元に戻してください"}]})
         self.assertEqual(r["sansho"], "依他起", r)
-        self.assertEqual(r.get("settled_match"), 1, r)
-        self.assertEqual(len(store.list_seeds()), 1)
+        self.assertNotCounted(r)
+        self.assertEqual([x["strength"] for x in alaya.current_seeds(store.list_seeds())], [r1["seed"]["strength"]])
 
     def test_paraphrase_same_conditions_is_planted_known_limit(self):
         self.plant_first()
         r = self.propose(REQUESTS[0], content="キャッシュは Memcached を使う")
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
 
     def test_different_project_is_planted(self):
         self.plant_first(project="p")
@@ -304,7 +319,7 @@ class TestNotStopped(SettledMatchBase):
     def test_different_kind_is_planted(self):
         self.plant_first(kind="決定")
         r = self.propose(REQUESTS[0], kind="所在", action="new", target=None)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
 
     def test_withdrawn_seed_keeps_its_own_behaviour(self):
         self.plant_first()
@@ -313,7 +328,7 @@ class TestNotStopped(SettledMatchBase):
         eng.withdraw_seed(1, "太郎", "誤り", ledger_ids=[1])
         r = self.propose(REQUESTS[0])
         # 取り下げ中の W は生きていないので SC' の E にならない (圓成實 W は 依他起 の併合候補でもない)。
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
         self.assertTrue(r["is_new"], r)
 
     def test_horizontally_superseded_seed_is_not_a_hit(self):
@@ -345,7 +360,7 @@ class TestNotStopped(SettledMatchBase):
         self.plant_first(kind="再開点", content="次はキャッシュの Memcached を調べる", conds=CONDS,
                          user="次はキャッシュの Memcached を調べる。")
         r = self.propose(REQUESTS[0], kind="再開点", content="次はキャッシュの Memcached を調べる", action="new", target=None)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
 
 
 class TestUnaffectedPaths(SettledMatchBase):
@@ -359,9 +374,10 @@ class TestUnaffectedPaths(SettledMatchBase):
         self.plant_first()
         before = self.seeds()[0]["strength"]
         r = self.propose("キャッシュは Redis ではなく Memcached で行く。")
-        self.assertNotIn("settled_match", r)
-        self.assertEqual(r["seed"]["id"], 1, r)
-        self.assertGreater(self.seeds()[0]["strength"], before)
+        assert_no_record_rule(self, r)
+        self.assertEqual(r["same_as"], 1, r)   # 越境して組になり、強さは和
+        self.assertGreater(r["seed"]["strength"], before)
+        self.assertEqual(self.seeds()[0]["strength"], before)
 
     def test_settled_proposal_never_stopped(self):
         self.plant_first()
@@ -371,8 +387,8 @@ class TestUnaffectedPaths(SettledMatchBase):
               "evidence": [{"source": "user", "span": S1}]}],
         )[0]
         self.assertEqual(r["sansho"], "圓成實")
-        self.assertNotIn("settled_match", r)
-        self.assertTrue(r.get("reinforced"), r)
+        assert_no_record_rule(self, r)
+        self.assertTrue(r["is_new"], r)
 
     def test_replacement_for_untouched(self):
         # SC' は replacement_for を持つ提案には効かない (人の置き換えは必ず植える)。Alaya 直 (engine は replacement_for を出さない)。
@@ -387,7 +403,7 @@ class TestUnaffectedPaths(SettledMatchBase):
                           {"content": CONTENT, "conditions": CONDS, "polarity": "無記", "kind": "決定", "action": "new",
                            "evidence": ev},
                           replacement_for=1)
-        self.assertNotIn("settled_match", r)
+        assert_no_record_rule(self, r)
         self.assertTrue(r["is_new"], r)
 
     def test_twin_match_wins_where_it_applied(self):
@@ -397,8 +413,11 @@ class TestUnaffectedPaths(SettledMatchBase):
         self.assertPlanted(r2)
         self.assertEqual(r2["seed"]["id"], 2)
         r3 = self.propose(REQUESTS[1], content="キャッシュは Memcached を使う", target=2, tid=3)
-        self.assertEqual(r3.get("twin_match"), 2, r3)
-        self.assertNotIn("settled_match", r3)
+        # 利用者の言が在る提案は双子照合では組にしない (§3 の 2)。記録のみをやめて植える
+        self.assertNotIn("twin_match", r3)
+        self.assertNotIn("same_as", r3)
+        self.assertTrue(r3["is_new"], r3)
+        self.assertIn("記録のみにしない (#2)", r3["reason"])
 
 
 if __name__ == "__main__":

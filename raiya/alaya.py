@@ -6,16 +6,16 @@ LLM に一切依存しない純粋ロジック。種子の発芽・熏習を管�
 
 種子スキーマ (記憶機能設計書 §3.1):
     id           連番
-    content      傾向・記憶の一文。LLM の要約。併合/reinforce では不変。書き換わるのは
+    content      傾向・記憶の一文。LLM の要約。強化は相手を書き換えない。書き換わるのは
                  supersede のときだけで、旧値は history に残る (改修4 §5)
-    strength     熏習強度 (熏習のたび、接地した往復の数だけ加算。ただし supersede で値が替わるときは
+    strength     熏習強度 (植えた熏習で接地した往復の数。強化は新しい種子になり、組の強さは読むときに足す。ただし supersede で値が替わるときは
                  今回の接地分から数え直す (旧い強度は history の superseded の項の `strength`)。
                  同じ記 (`_same_claim`) の supersede は変えない。各 span は
                  sansho.classify_span_in_window が返す 1 往復に帰属する -- 同じ span が
                  窓内の複数の往復に現れても 1 往復ぶんにしかならない。同じ往復から何本
                  span を引いても +1。1 往復の提案は常に +1)
     conditions   縁 = 発芽条件の話題語リスト (往復本文に実在が確認された語のみ)
-    polarity     善 / 不善 / 無記 (改修5 で併合/reinforce の条件からは外れた。表示用に残す)
+    polarity     善 / 不善 / 無記 (改修5 で reinforce の条件からは外れた。表示用に残す)
     kind         決定 / 回避策 / 所在 / 再開点 / 性向 (改修5 §3)。提案が自己申告するが、形の
                  検査 (`_resolve_kind`・§4.3) で読み替え/却下される。欄の無い提案は 性向
     project      種子が属する project (改修5 §4.2)。接地した往復の project 集合が 1 種類なら
@@ -61,6 +61,7 @@ import collections
 import copy
 import functools
 import itertools
+import operator
 import os
 import re
 import typing
@@ -99,7 +100,7 @@ class KindSpec(typing.NamedTuple):
     user_span_form: bool                         # 圓成實 の形を form_in_user_spans_for_kind で見る (L)・EC2' の対象
     settled_match: bool                          # SC' の対象
     echo_new_guard: bool                         # R'-new の対象
-    similarity_merge: bool                       # target の無い提案を類似で既存の種子へ併合するか
+    similarity_merge: bool                       # 類似の門の候補に生きた種子も入れるか (併合はしない。真なら、近い生きた種子が取り下げ中の種子を隠す)
     form_rule: typing.Optional[typing.Callable]  # 種類だけの門の関数 (grounded_spans, window) -> Optional[str]。None = 無し
     windows: typing.FrozenSet[str]               # 植えてよい窓 (WINDOW_HUMAN = 人との往復・WINDOW_OBSERVED = 観測の往復)
 
@@ -262,11 +263,15 @@ VALID_ACTIONS = ("new", "reinforce", "supersede")  # 提案の action (改修4 �
 # 併合(同趣旨)判定の類似度閾値 (記憶機能設計書 §3.5・裁定枠d: 初期値0.5。波2の fixture で
 # 較正済み。以後は定数として凍結し、判断で動かさない)。
 MERGE_SIMILARITY_THRESHOLD = 0.5
+ECHO_QUOTE_COVERAGE = 0.5  # 利用者の言の無い復唱: 答えの引用が相手の本文の字をこの割合以上含めば記録のみ (一つの言から一つの種 §3)
 _D_NOTE = "user の逐語を持つ種子 #{} に assistant だけの提案が一致: 記録のみ、強度は変えない"
 _EC2_NOTE = "EC2': user の span が無いか (疑の文を除いた残りが) 形を担わず、assistant の span は注入済み #{} の復唱 (縁共有) のため記録のみ、強度は変えない"
 _EC2_TARGET_NOTE = "EC2': user の span が無いか (疑の文を除いた残りが) 形を担わず、assistant の span は注入済みの target_id #{} の復唱 (縁共有 1 語) のため記録のみ、強度は変えない"
 _SC_NOTE = "圓成實 の種子 #{} と同じ内容の 依他起 の提案: 記録のみ、別に植えない"
 _R_REQ_NOTE = "R': 注入済みの種子 #{} の値の縁 ({}) は assistant の span にだけ在り、user の span は値を言っていない: 記録のみ、強度は変えない"
+# 記録のみをやめて次の段へ進むときの注記 (spec 2026-12-23-one-saying-one-seed-impl §9.4)
+_PASS_UNLIKE_NOTE = "似ていないので記録のみにしない (#{})"
+_PASS_UNGROUPED_NOTE = "組にできないので記録のみにしない (#{})"
 _R_REQ_NEW_NOTE = "R': 注入済みの種子 #{} の値の縁 ({}) を assistant の span だけが言う復唱: 記録のみ、別に植えない"
 _R_NOTE = "R: 同 session で注入済みの種子 #{} を assistant だけが言い直した提案: 記録のみ、強度は変えない"
 _VD_NOTE = "値の食い違い: 種子 #{} の値の縁 ({}) と提案の値の縁 ({}) が食い違うため、この種子には併合・強めをしない"
@@ -496,24 +501,75 @@ def _within_boundary(members):
     return [m for m, b in bounds if m["id"] >= bound or b == bound]
 
 
+def _is_value_entry(entry):
+    """history の項が、値の替わった置き換え (`evidences_before` を持つ `superseded`) か。"""
+    return isinstance(entry, dict) and entry.get("reason") == "superseded" and "evidences_before" in entry
+
+
+def _has_value_history(seed):
+    history = seed.get("history")
+    return isinstance(history, (list, tuple)) and any(_is_value_entry(e) for e in history)
+
+
+def _is_echo_member(seed):
+    """復唱の員: `same_as_echo` が真で、値の替わった置き換えの歴を持たない員 (spec 2026-12-23-one-saying-one-seed-impl §9.15)。
+    後で値が替わった (歴を持つ) 種子は、印が残っていてもふつうの員。欄は書き換えない。"""
+    return seed.get("same_as_echo") is True and not _has_value_history(seed)
+
+
+def _history_owner(members, rep):
+    """§9.12: 代表に値の替わった置き換えの歴が無いとき、歴を貸す員 (境の持ち主。`seeds_before` の無い旧い歴だけなら id の最も大きいもの)。
+    取り下げ中の員は貸さない (取り下げた言を「前の言」に出さない)。無ければ None。"""
+    if _has_value_history(rep):
+        return None
+    found = [m for m in members if m is not rep and not is_withdrawn(m) and _has_value_history(m)]
+    return max(found, key=lambda m: (_seeds_before(m) or 0, m["id"]), default=None)
+
+
+class _LentView(dict):
+    """前の世代を借りて assistant の根拠を除いた写し。除く前の全部は属性 `lent_previous` に持つ (承認した案の要約を添えるかの判定
+    `manas._previous_saying_text` だけが読む)。属性なので dict の項を読む公開の出力 (返り値・JSON) には出ない。"""
+
+
+def _lent_history(owner, verbatim):
+    """`owner` から写しへ貸す `(前の世代の根拠, history, 除く前の全部か None)`。`verbatim` (代表が 圓成實) なら根拠から assistant の分を除き (§9.9)、境の項の `evidences_before` を残った件数に合わせる。境の項より後の、値の替わらない置き換えの項は落とす
+    (「前の言」がその `life` を境に読むと、ほかの員の今の言を拾う)。どれも写しの中だけで、行は変えない。"""
+    stored = owner.get("evidences")
+    stored = list(stored) if isinstance(stored, (list, tuple)) else []
+    whole = stored[:len(stored) - len(current_generation_evidences(owner))]
+    previous = [e for e in whole if not (verbatim and isinstance(e, dict) and e.get("source") == "assistant")]
+    history = list(owner["history"])
+    last = max(i for i, entry in enumerate(history) if _is_value_entry(entry))
+    later = [e for e in history[last + 1:] if not (isinstance(e, dict) and e.get("reason") == "superseded")]
+    entry = dict(history[last], evidences_before=len(previous))
+    return previous, history[:last] + [entry] + later, whole if len(previous) < len(whole) else None
+
+
 def _group_copy(members, rep):
     """組の代表の写し。`members` は id の順の、境の内の員 (`_within_boundary`。`rep` はその 1 つ)。浅い写しで、変える欄 (strength・evidences) だけ新しい物にする。
+    代表が 圓成實 のとき、代表でない員の assistant の根拠は写しに入れない (利用者の言だけの記に、後ろの員のせいで「一部推定」が付かないように。
+    spec 2026-12-23-one-saying-one-seed-impl §9.9。代表自身の根拠はそのまま・強さと往復の数えには影響しない)。
     数える員 = 代表と、取り下げ中・superseded でない員。
     世代の読みは `current_generation_evidences`。evidences = 代表の前の世代 → 代表でない員の今の世代 (id の順) → 代表の今の世代
-    (代表の history の `evidences_before` の位置はそのまま効く)。往復の重なりも今の世代だけで見る。"""
+    (代表の history の `evidences_before` の位置はそのまま効く)。往復の重なりも今の世代だけで見る。
+    代表に値の替わった置き換えの歴が無く員に在るときは、history と前の世代の根拠をその員から借りる (§9.12・`_history_owner`。
+    前の世代の根拠は強さにも閾値にも数えない = 今の世代の外)。"""
     counted = [m for m in members if m is rep or is_live(m)]
     stored = rep.get("evidences")
     stored = list(stored) if isinstance(stored, (list, tuple)) else []
     current = current_generation_evidences(rep)
+    verbatim = rep.get("sansho") == "圓成實"
     strength = 0
     rounds = set()
     others = []
     for member in counted:
+        if _is_echo_member(member):
+            continue   # 復唱の員は強さにも根拠にも入れない (往復も「数えた」にしない)。代表の根拠は `stored` から入る (§9.15)
         own_evidences = current_generation_evidences(member)
         if member is not rep:
-            others.extend(own_evidences)
-        if member.get("same_as_echo") is True:
-            continue   # 復唱の員は強さに数えない (往復も「数えた」にしない)
+            others.extend(
+                e for e in own_evidences if not (verbatim and isinstance(e, dict) and e.get("source") == "assistant")
+            )
         own = _group_rounds(own_evidences)
         strength += max(member["strength"] - len(own & rounds), 0)
         rounds |= own
@@ -521,7 +577,14 @@ def _group_copy(members, rep):
     view["strength"] = strength
     view["evidences"] = stored[:len(stored) - len(current)] + others + current
     history = rep.get("history")
-    if isinstance(history, (list, tuple)):
+    owner = _history_owner(members, rep)
+    if owner is not None:
+        previous, view["history"], whole = _lent_history(owner, verbatim)
+        view["evidences"] = previous + view["evidences"]
+        if whole is not None:
+            view = _LentView(view)
+            view.lent_previous = whole
+    elif isinstance(history, (list, tuple)):
         # history は元のまま。ただし件数より大きい壊れた `evidences_before` は、根拠が増える写しでは範囲に入ってしまうので、
         # 範囲外の値 (-1) に置いて「全部が今の世代」の読みを保つ。
         view["history"] = [
@@ -571,8 +634,10 @@ def _current_view(seeds):
         positions = sorted(positions, key=lambda i: seeds[i]["id"])
         members = [seeds[i] for i in positions]
         eligible = _within_boundary(members)
-        # 代表 = 境の内の員のうち三性の強い方、同じなら id が大きい方 (分類の無い種子は最弱)。
-        rep_seed = min(eligible, key=lambda m: (sansho.sansho_sort_key(m)[0], -m["id"]))
+        # 代表 = 境の内の員のうち三性の強い方、同じなら id が大きい方 (分類の無い種子は最弱)。復唱でない員が在れば復唱の員は選ばない
+        # (置き換えた前の値を復唱しただけで、前の値が今の値として戻らないように。§9.15)。
+        rep_seed = min([m for m in eligible if not _is_echo_member(m)] or eligible,
+                       key=lambda m: (sansho.sansho_sort_key(m)[0], -m["id"]))
         rep_pos = next(i for i in positions if seeds[i] is rep_seed)
         view = _group_copy(eligible, rep_seed)
         copies[rep_pos] = view
@@ -588,8 +653,10 @@ def current_seeds(seeds):
     """`same_as` で繋がる組を代表 1 件にして返す読み (spec 2026-12-23-one-saying-one-seed-impl §2)。純関数・何も書かない。
 
     組でない種子は元の dict そのもの・元の並び (組が 1 つも無ければ `seeds` そのもの)。組は代表の位置に代表の写しを置き、
-    ほかの員は返さない。組の状態は代表の状態 (取り下げ中・superseded の欄は写しに残る)。写しの strength は数える員の和
-    (同じ往復は 1 度だけ・`same_as_echo` は 0)、evidences は数える員の根拠 (id の順・代表が最後)。書く処理は写しに書かない。"""
+    ほかの員は返さない。組の状態は代表の状態 (取り下げ中・superseded の欄は写しに残る)。数える員は、置き換えの境 (`seeds_before`) の内の、
+    代表と取り下げ中・superseded でない員。写しの strength は数える員の和 (同じ往復は 1 度だけ・復唱の員 `_is_echo_member` は 0 で根拠も入れない)、evidences は
+    代表の前の世代 → 代表でない員の今の世代 (id の順) → 代表の今の世代 (代表が 圓成實 なら員の assistant の根拠は除く)。
+    書く処理は写しに書かない。"""
     return _current_view(seeds)[0]
 
 
@@ -666,7 +733,7 @@ RESUME_NEW_ENJOUJITSU_ONLY = "再開点 の新規は 圓成實 のみ"
 
 
 def plant_precheck(window, proposal, seeds=None, exclude_id=None):
-    """提案が `imprint` で植わる (新規 / 併合 / 再開点の置換) かの事前検査。純関数・何も書かない。
+    """提案が `imprint` で植わる (新規 / 再開点の置換) かの事前検査。純関数・何も書かない。
 
     `imprint` と同じ規則だけを同じ順に再利用する (新しい規則は足さない): 三性ゲート
     (`sansho.evaluate_proposal`) -> 窓の検査 (生の kind を `_kind_window_refusal` で見る・`_resolve_kind` の前)
@@ -826,7 +893,7 @@ def _value_carriers(seeds):
     return carriers
 
 
-def _twin_shadows(seeds):
+def _twin_shadows(seeds, carriers_of=None):
     """依他起の双子の判定 (twin-seed-index spec §2.2/§2.3)。戻り値 `{id(H): E の seed id}`。
 
     H = 生きている依他起、E = 生きている圓成實で、同 kind ∧ 同 project ∧ 縁 (str・重複除去・完全一致) を
@@ -871,7 +938,7 @@ def _twin_shadows(seeds):
         hits = [e_id for e_id, n in counts.items() if n >= HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS]
         if hits and _seed_kind(seed) == "決定":
             if carriers is None:
-                carriers = _value_carriers(seeds)
+                carriers = carriers_of() if carriers_of is not None else _value_carriers(seeds)
             hits = [e_id for e_id in hits if (seed.get("id"), e_id) not in carriers]
             # T2 (#6, spec 2026-11-28-partial-replace-approved-design §3.3): H が値を言っていない決定で、E の user の言が
             # H の値の事を 1 つ残す (SPA の述語) なら E は H を隠さない。読むときの派生・何も書かない。
@@ -884,17 +951,18 @@ def _twin_shadows(seeds):
     return shadows
 
 
-def _seed_groups_by_seed(seeds):
+def _seed_groups_by_seed(seeds, carriers_of=None):
     """群の計算本体 (layered-memory plan §1)。戻り値 `(groups, {id(seed): group_index})`。純粋関数・何も書かない。
 
     `is_live` の種子だけが対象。bucket = (kind, project) (全域は独立)。辺 = 相異なる縁 (str・空でない) を
     `HORIZONTAL_SUPERSEDE_SHARED_CONDITIONS` 語以上、完全一致で共有すること (casefold / `sansho._n` / 部分一致は使わない)。
     「2 語以上共有」は「同じ縁のペアを持つ」と同値なので、ペア鍵の union-find で O(Σ C(k,2)) で連結を取る。
-    1 件だけの連結は群として返さない。"""
+    連結のうち畳むのは、見出し (`_index_sort_key` の先頭 = `representative`) と本文が似る員だけで、似ない員は群に入らない
+    (spec 2026-12-23-one-saying-one-seed-impl §4・§9.8)。残りが 1 件だけの連結は群として返さない。"""
     # id が int でない種子 (bool 含む) は成員にしない (member_ids を None 混じりにしない)。
     live = [s for s in seeds if is_live(s) and _is_int(s.get("id"))]
     # T2 (#5): 値の食い違いを運ぶ種子 (carrier(y, x) の y) は群の計算から外す (単独で並ぶ)
-    carrier_ids = {y for y, _x in _value_carriers(live)}
+    carrier_ids = {y for y, _x in (carriers_of() if carriers_of is not None else _value_carriers(live))}
     if carrier_ids:
         live = [s for s in live if s.get("id") not in carrier_ids]
     parent = list(range(len(live)))
@@ -930,7 +998,14 @@ def _seed_groups_by_seed(seeds):
         if len(members) < 2:
             continue
         members = sorted(members, key=lambda i: _index_sort_key(live[i]))
-        raw.append(members)
+        # 本文の比較は縁で群の候補になった組だけ。見出しの n-gram は 1 度だけ作る。
+        head = _content_ngrams(live[members[0]].get("content"))
+        members = members[:1] + [
+            i for i in members[1:]
+            if _jaccard(head, _content_ngrams(live[i].get("content"))) >= MERGE_SIMILARITY_THRESHOLD
+        ]
+        if len(members) >= 2:
+            raw.append(members)
     raw.sort(key=lambda m: (_index_sort_key(live[m[0]]), m[0]))
 
     # 不共の判定用: bucket ごとに、縁 -> その縁を持つ群 (size >= 2) の番号の集合
@@ -955,7 +1030,7 @@ def _seed_groups_by_seed(seeds):
         candidates = [c for c, n in counts.items() if n >= 2]
         table = cond_groups[bucket]
         unique = [c for c in candidates if table[c] == {gi}]
-        pool = unique or candidates
+        pool = unique or candidates or list(counts)   # 似ない員を除くと、2 件以上が持つ縁が残らないことがある
         label = min(pool, key=lambda c: (-counts[c], sansho._n(c), c))
         groups.append({
             "label": label,
@@ -2787,9 +2862,20 @@ class _ImprintRecord:
         self.result[key] = seed["id"]
         return self.result
 
+    def withdrawn_match(self, w_id, score, sansho_class):
+        """取り下げ照合: 取り下げ中の種子 #`w_id` と同趣旨 = 植えず記録だけ残す。"""
+        self.note("取り下げ中の種子 #{} と同趣旨 (類似度 {:.2f}) のため植えない".format(w_id, score))
+        self.log_entry["decision"] = self.result["decision"] = "取り下げ照合"
+        self.log_entry["seed_id"] = w_id
+        self.result["sansho"] = sansho_class
+        self.result["seed"] = None
+        self.result["is_new"] = None
+        self.result["withdrawn_match"] = w_id
+        return self.result
+
     def twin_match(self, seed, e_id, sansho_class):
         """双子照合 (#78): 依他起の提案が生きた圓成實 #`e_id` に隠された双子 `seed` (H) へ落ちた = 植えず・強度を変えず記録だけ残す (H は不変)。
-        `_ImprintJudge.twin_match` が呼ぶ。双子照合の結果 (`decision`・`sansho` など) を書くのはこの記の側。"""
+        `AlayaStore._on_record_only` が呼ぶ。双子照合の結果 (`decision`・`sansho` など) を書くのはこの記の側。"""
         self.note("生きた圓成實 #{} に隠された双子 #{} への再提案のため積まない".format(e_id, seed["id"]))
         self.log_entry["decision"] = self.result["decision"] = "双子照合"
         self.log_entry["seed_id"] = seed["id"]
@@ -3062,19 +3148,51 @@ def _read_proposal(window, proposal, decision, life, rec, replacement_for, injec
     )
 
 
+def _user_span_holds_form(reading):
+    """圓成實 の span の、疑の文を除いた残りが形を担うか (`form_in_user_spans_for_kind`。所在・性向 以外の kind は常に真)。
+    EC2' の (i) (EC6, spec §9) と `_user_stated_content` が共有する。残りは span ごとに窓の user の本文で切り、文ごとに渡す
+    (`sansho._n` が CJK 隣接の空白を消すので、連結すると縁が文境を跨いで一致しうる)。"""
+    remainders_of = _span_remainders_fn(reading.window)
+    user_spans = [
+        piece
+        for sp in reading.decision["spans"]
+        if sp.get("sansho") == "圓成實"
+        for r in remainders_of(sp)
+        for piece in r.split("\n")
+        if piece.strip()
+    ]
+    return form_in_user_spans_for_kind(reading.kind, user_spans, reading.grounded)
+
+
+def _user_stated_content(reading):
+    """利用者が中身を言った提案か (spec 2026-12-23-one-saying-one-seed-impl §9.16): 利用者の span が在り、かつ (a) 承認の対・題を借りた 決定、
+    (b) 決定・回避策 (形は利用者の言が担っている。(a) もここに入る)、(c) 所在・性向 で利用者の span の残りが形を担う、のどれか。
+    依頼の言・問いだけの提案は言っていない側。"""
+    if not reading.proposal_has_user_span:
+        return False
+    if reading.kind in USER_FORM_KINDS:
+        return True
+    return reading.kind in USER_SPAN_FORM_KINDS and _user_span_holds_form(reading)
+
+
+def _withdrawn_gate_applies(reading):
+    """取り下げ照合を引く提案か: 人の置き換えでない ∧ 再開点 でない。"""
+    return reading.replacement_for is None and reading.kind != "再開点"
+
+
 def _twin_applies(reading):
     """双子照合 (#78) を引く提案か: 依他起 ∧ 人の置き換えでない ∧ 再開点 でない。圓成實の提案・人の置き換え (replacement_for)・再開点では引かない。"""
     return reading.sansho_class == "依他起" and reading.replacement_for is None and reading.kind != "再開点"
 
 
 class _ImprintJudge:
-    """`AlayaStore.imprint` 1 回分の、種子を見て判じる道具とその覚え (整理 2 段目)。併合できるか・越境・双子・復唱・値の食い違い・部分交代の材料。
+    """`AlayaStore.imprint` 1 回分の、種子を見て判じる道具とその覚え (整理 2 段目)。類似の照合の候補になれるか・組にできるか・越境・双子・復唱・値の食い違い・部分交代の材料。
     種子は書かない (種子・隔離を書くのは `AlayaStore` の段だけ)。理由の文と記録のみの結果は `_ImprintRecord` に書く (双子照合の結果 = `rec.twin_match`)。
 
     覚えは 2 つ: `_sp_cache` (部分交代・値の食い違いの材料。1 回の imprint で 1 度だけ求める。門が効かないときは窓を読まない) と
     `_vd_cache` (値の食い違いの結果。種子ごとに 1 度だけ。理由の文は判じながら足すので、先に全部求めない)。"""
 
-    def __init__(self, reading, rec, seeds, rep_of=None, originals=None):
+    def __init__(self, reading, rec, seeds, rep_of=None, originals=None, withdrawn_back=None):
         self.reading = reading
         self.rec = rec
         # `seeds` は `current_seeds` の結果 (1 回の imprint で使い回す)。`rep_of` = 組の員の id -> 代表の写し、
@@ -3082,6 +3200,7 @@ class _ImprintJudge:
         self.seeds = seeds
         self._rep_of = rep_of or {}
         self._originals = originals or {}
+        self._withdrawn_back = withdrawn_back or {}   # id -> 取り下げ中の後ろの員 (倉庫の dict)
         # 双子照合 (#78・spec 2026-10-26-paste-recall-and-twin-reinforce-design.md P5〜P7): 依他起の提案が
         # 生きた圓成實 E に隠された双子 H へ落ちるなら、植えず・強度を変えず記録だけ残す。
         # 影は imprint 1 回につき 1 回だけ読み取り時に導く (書かない)。圓成實の提案・人の置き換え
@@ -3089,11 +3208,16 @@ class _ImprintJudge:
         self.shadows = _twin_shadows(seeds) if _twin_applies(reading) else {}
         self._sp_cache = {}
         self._vd_cache = {}
+        self.distrusted = None   # 段 8 が当てにしなかった名指しの相手 (§9.16。復唱の組の相手にしない)
 
     def find(self, seed_id):
-        """id で読む列の種子を引く (無ければ None・bool は除く)。組の後ろの員の id は代表に読み替える。"""
+        """id で読む列の種子を引く (無ければ None・bool は除く)。組の後ろの員の id は代表に読み替える。
+        ただし、その員自身が取り下げ中なら読み替えず員を返す (取り下げ照合の道へ。spec 2026-12-23-one-saying-one-seed-impl §3)。"""
         if not isinstance(seed_id, int) or isinstance(seed_id, bool):
             return None
+        withdrawn = self._withdrawn_back.get(seed_id)
+        if withdrawn is not None:
+            return withdrawn
         found = self._rep_of.get(seed_id)
         if found is not None:
             return found
@@ -3103,7 +3227,7 @@ class _ImprintJudge:
         return None
 
     def merge_candidates(self, store_seeds):
-        """類似併合の候補 `(照合する種子, 当たったときの相手, 門か)` を倉庫の順で返す。門 = 併合先でなく取り下げ照合だけの候補 (spec §2):
+        """類似の照合の候補 `(照合する種子, 当たったときの相手, 門か)` を倉庫の順で返す。門 = 取り下げ照合だけの候補 (spec §2):
         取り下げ中の後ろの員と、代表が取り下げ中の組の後ろの員。相手は、員が取り下げ中ならその員、そうでなければ取り下げ中の代表の写し。
         組が無ければ読む列そのまま。"""
         if not self._rep_of:
@@ -3126,7 +3250,7 @@ class _ImprintJudge:
         return self._originals.get(id(seed), seed)
 
     def mergeable(self, seed):
-        """併合/reinforce の候補になれるか (改修5 §5.1): 同クラス ∧ 同 kind ∧ 同 project ∧
+        """類似の照合の候補になれるか (改修5 §5.1): 同クラス ∧ 同 kind ∧ 同 project ∧
         superseded でない。取り下げ中かどうかは見ない (B4: 呼び手が最良候補の生死で分岐する)。
         polarity は見ない (LLM が毎回付けるので揺れる)。"""
         r = self.reading
@@ -3147,13 +3271,6 @@ class _ImprintJudge:
             and not _is_superseded(seed)
             and not is_withdrawn(seed)
         )
-
-    def twin_match(self, seed):
-        """seed が影の H なら 双子照合 の結果 (`rec.twin_match` が書く記) を返す (H は不変)。そうでなければ None。"""
-        e_id = self.shadows.get(id(seed))
-        if e_id is None:
-            return None
-        return self.rec.twin_match(seed, e_id, self.reading.sansho_class)
 
     # D / E (#101 裁定 §6): 植え付け・置換の権利は class の順位でなく user の逐語 span の有無で決める。
     # 判定はゲートの span 判定 (decision["spans"]) だけを読む。提案の自称 (source / sansho 欄) は読まない。
@@ -3212,18 +3329,19 @@ class _ImprintJudge:
             return []
         return _injected_echo_values(seed, r.decision["spans"], r.grounded, r.window, r.content)
 
-    def record_only_d_r_rreq(self, seed):
-        """D → R → R' の「記録のみ」の並び (明示 reinforce の腕と類似併合の腕が使う。順は 取り下げ照合 → 双子照合 → D → R → R')。
-        当たれば `rec.record_only` の結果、どれも当たらなければ None。D: user span 0 本の提案は user の逐語を持つ種子を強められない
+    def d_r_rreq(self, seed):
+        """D → R → R' の「記録のみ」の並び (明示 reinforce の腕が使う。順は 取り下げ照合 → 双子照合 → D → R → R')。
+        当たれば `(理由の文, 結果の欄の名)`、どれも当たらなければ None (記録は書かない = 呼び手の `_on_record_only` が分ける)。
+        D: user span 0 本の提案は user の逐語を持つ種子を強められない
         (人の置き換えは除く。類似度・縁の共有は見ない)。R (#105): 同 session で注入済みの種子の復唱。R' (Issue #1): 依頼文の復唱。"""
         r = self.reading
         if r.replacement_for is None and not r.proposal_has_user_span and self.holds_user_span(seed):
-            return self.rec.record_only(seed, _D_NOTE.format(seed["id"]), "user_span_match")
+            return _D_NOTE.format(seed["id"]), "user_span_match"
         if self.echoes_injection(seed):
-            return self.rec.record_only(seed, _R_NOTE.format(seed["id"]), "echo_match")
+            return _R_NOTE.format(seed["id"]), "echo_match"
         v = self.request_echo(seed)
         if v:
-            return self.rec.record_only(seed, _R_REQ_NOTE.format(seed["id"], "・".join(v)), "echo_match")
+            return _R_REQ_NOTE.format(seed["id"], "・".join(v)), "echo_match"
         return None
 
     def sp_touched_text(self):
@@ -3444,8 +3562,8 @@ class AlayaStore:
                               seeds=None):
         """発芽の判定 (`germinate` と観測 `engine.explain_recall` の唯一の判定箇所・inspect spec §3.1)。
 
-        戻り値: 全種子の `(seed, fired, reason, matched_conditions)` のリスト。**状態は変えない**
-        (seed は内部 state の dict そのもの。呼び出し側が書き換えないこと)。並び = 発芽する種子
+        戻り値: `current_seeds` が返す種子ごと (組は代表 1 件) の `(seed, fired, reason, matched_conditions)` のリスト。**状態は変えない**
+        (seed は内部 state の dict そのもの、組の代表は写し。呼び出し側が書き換えないこと)。並び = 発芽する種子
         (本番の発芽順 = `germination_sort_key`: クラス→一致した縁の異なり語の数→strength 降順) → 上限で落ちた候補 (同じ順) → それ以外 (倉庫の順)。
         `reason` は発芽したとき None、落ちたときは最初に引っかかった理由 (GERMINATION_REASON_*)。
         判定の順は superseded → 取り下げ → project → 強度 → 再開点 → 性向 → 双子 → 休眠 → 縁 → 上限。どれも独立の条件なので
@@ -3583,8 +3701,8 @@ class AlayaStore:
                         seeds=None):
         """索引の判定 (`index` / `seed_count` / `engine.explain_recall` の唯一の判定箇所・inspect spec §3.1)。
 
-        戻り値: 全種子の `(seed, included, reason)` のリスト。**状態は変えない** (seed は内部 state の
-        dict そのもの)。並び = 載る種子 (本番の索引順) → 上限で落ちた候補 (索引の並び順) → 候補に
+        戻り値: `current_seeds` が返す種子ごと (組は代表 1 件) の `(seed, included, reason)` のリスト。**状態は変えない** (seed は内部 state の
+        dict そのもの、組の代表は写し)。並び = 載る種子 (本番の索引順) → 上限で落ちた候補 (索引の並び順) → 候補に
         ならなかった種子 (倉庫の順)。`reason` は載るとき None、落ちたときは最初に引っかかった理由
         (INDEX_REASON_*)。候補 (= `seed_count` が数える limit 前の件数) は reason が None か
         INDEX_REASON_MAX のもの。
@@ -3765,11 +3883,19 @@ class AlayaStore:
 
         種子の走査・`_twin_shadows`・`_seed_groups_by_seed` を 1 回ずつ行い、`_germination_verdicts` と
         inject 用の `_index_verdicts` (fired_ids つき) を 1 回ずつ呼ぶ。休眠の stat は path ごとに高々 2 回
-        (発芽で 1 回・③ の代表選びで 1 回)。戻り値 dict の seed は内部 state の dict そのもの (呼び手は書き換えない)。
+        (発芽で 1 回・③ の代表選びで 1 回)。戻り値 dict の seed は内部 state の dict そのもの、組の代表は写し (呼び手は書き換えない)。
         `fired_limit` = ① の描画件数 (None なら発芽した全件)。germination / fired_ids (発芽した全件) / index (3 つ組の列) / entries (`[{"seed","group"}]`・③ の順) / entry_total /
         siblings (② の材料) / global_counts (④ の材料。project が str のときだけ)。"""
         seeds = current_seeds(self.state["seeds"])   # 1 回の想起で同じ列を使い回す (双子・群の鍵は id(seed))
-        shadows = _twin_shadows(seeds)
+        # 値の食い違いを運ぶ対は双子と群の両方が読むので、この想起の中で 1 度だけ作る (要るときだけ・呼び出しをまたいで残さない)。
+        # 対は同じ project の 2 種子だけで決まるので、project で絞った列の分は全体の分に含まれる。
+        found = []
+
+        def carriers_of():
+            if not found:
+                found.append(_value_carriers(seeds))
+            return found[0]
+        shadows = _twin_shadows(seeds, carriers_of)
         germination = self._germination_verdicts(
             input_text, context_texts, project, include_dispositions, shadows=shadows, seeds=seeds
         )
@@ -3779,7 +3905,7 @@ class AlayaStore:
         # 発芽したが ① に出ない種子は今までどおり ③ に落ちる (情報を落とさない)。
         rendered = fired if fired_limit is None else fired[:fired_limit]   # fired は既に発芽の順 (manas と同じ集合)
         rendered_ids = {seed["id"] for seed in rendered if _is_int(seed.get("id"))}
-        groups, by_seed = _seed_groups_by_seed([s for s in seeds if _project_matches(s, project)])
+        groups, by_seed = _seed_groups_by_seed([s for s in seeds if _project_matches(s, project)], carriers_of)
         members_of = self._group_members(seeds, by_seed)
         plan = self._inject_index_plan(
             project, include_dispositions, INDEX_MAX, rendered_ids, shadows=shadows, grouping=(groups, by_seed, members_of),
@@ -3880,7 +4006,8 @@ class AlayaStore:
     def resume_point(self, project):
         """同 project (または全域) の、superseded でも取り下げ中でもない 再開点 を 1 件返す (無ければ None)。
         同 project の 再開点 があればその中で id 最大、無ければ全域 (project が str でない) の中で id 最大 (#135 S2)。
-        同 project に 1 件の特則 (§5.3) で通常は高々 1 件。imprint の `_live_resume_point` は別 (完全一致)。"""
+        同 project に 1 件の特則 (§5.3) で通常は高々 1 件。imprint の `_live_resume_point` は別 (完全一致)。
+        再開点 は組にならない (強化も類似の併合もせず置き換えだけ) ので、`current_seeds` を通さず生の列を読む。"""
         found = None
         found_global = None
         for seed in self.state["seeds"]:
@@ -4001,11 +4128,12 @@ class AlayaStore:
              値が替わるときは history の項に `evidences_before` (今回の分を足す前の evidences の件数 = 閾値 §8 の世代の境) も書く。
              値を言っていない 依他起 の 決定 は assistant の span の句で事を分け、新しい言が名指さない値の事が残れば new に倒す
              (SPA #6、`_untouched_ratified_value`。承認の対の提案は除く。横断 supersede でも同じ門)。
-           - "reinforce" + target_id: 同クラス∧同 kind∧同 project∧superseded でない∧取り下げ中でない なら
-             strength += 接地した往復の数・evidences 追記・content 不変 (polarity は見ない=改修5 §5.1)。
-           - 条件を満たさない supersede/reinforce と "new": 類似度併合 (同クラス∧同 kind∧同
-             project∧superseded でない∧取り下げ中でない∧類似度>=閾値 -> reinforce と同じ) か新規作成 (strength =
-             接地した往復の数)。満たさなかった理由は reason に注記する。
+           - "reinforce" + target_id: 同クラス∧同 kind∧同 project∧superseded でない∧取り下げ中でない∧縁を必要語数共有∧
+             値が食い違わない なら、相手を書き換えず新しい種子を植える。本文が相手と似れば (2-gram Jaccard >= 閾値) `same_as`
+             で組にする (読むときに `current_seeds` が強さを足す。spec 2026-12-23-one-saying-one-seed-impl §3)。
+           - 条件を満たさない supersede/reinforce と "new": 新しい種子 (strength = 接地した往復の数)。既存の種子への類似併合はしない
+             (取り下げ照合と双子照合の門だけ)。満たさなかった理由は reason に注記する。
+           - 記録のみの規則 (D・R・R'・SC'・EC2'・R'-new・双子照合) に当たった提案の分かれ方は `_on_record_only`。
            - supersede が成立したら横断 supersede (改修5 §5.2): 同 project∧同 kind で接地済み縁を
              2 語以上共有する他の種子に superseded_by を立てる (越境は不可)。
         `session_by_turn` (#145 X1/X2b・既定 None = 効かない): 窓と同じ順の座 (session_id、str 以外は None という
@@ -4016,7 +4144,7 @@ class AlayaStore:
 
         strength は span の本数ではなく**接地した往復の数**で数える (改修4)。同じ往復から
         同趣旨の引用を 2 本挙げれば strength 2 = 依他起でも即発芽、という抜け道を塞ぐため:
-        裏付けの厚みを決めるのは提案の書き方ではなく、別々の往復で観測されたかどうか。
+        裏付けの厚みを決めるのは提案の書き方ではなく、別々の往復で観測されたかどうか。組の強さは読むときに別々の往復で数える。
         evidences には (重複を除いた) span を全て記録する。
         種子は削除されない。content が変わるのは supersede だけで、旧値は history に残る。
 
@@ -4027,8 +4155,10 @@ class AlayaStore:
         戻り値: {"sansho","decision","grounded_conditions","reason","spans","seed","is_new",
         "kind","project"} (+ 取り下げ照合 時 "withdrawn_match": W の id・seed=None・is_new=None、
         双子照合 時 "twin_match": H の id・seed=None・is_new=None・H は不変 (#78)、
-        user span 0 本の提案が user の逐語を持つ種子へ併合されるとき "user_span_match": その id・seed=None・is_new=None・種子は不変 (decision は三性のまま、#101 D)、同 session で注入済みの種子への assistant だけの言い直し (R, #105) は "echo_match" で同形、user の span を持つ提案でも、注入済みの 依他起 の種子 S の縁をすべて span が言い、その値 (assistant の span にだけ在る縁) を user の span が言わず持ち込みも無ければ "echo_match" で同形 (R', Issue #1。強める側 = 明示 reinforce・併合、植える側 = 決定・回避策の新規の直前で S と同じ kind・project のとき。どちらも content が値を言い (e5)、利用者と答えが共有する ASCII の連が S に無いものを持たず (e6)、値の縁がどれも ASCII の連を持つ (e7) ときだけ = 値の交代は止めない)、依他起 の提案 (kind 決定・回避策・性向 のみ、所在 は除外 §7.2) が同 kind・同 project の生きた 圓成實 と content 同一 (`sansho._n` + strip + casefold・§7.1) ∧ 縁共有 なら新規の直前に "settled_match" (SC', #152) で同形、+ supersede 時 "superseded": True と "also_superseded": [ids]、
-        reinforce/併合時 "reinforced": True、遍計所執時 "quarantine_entry": 記帳した観測用エントリ。
+        組になったとき is_new=True・"same_as": 相手 (代表) の id・seed=組の写し (強さは和)・"reinforced": True
+        (復唱の組は "reinforced": False と "same_as_echo": True)、
+        user span 0 本の提案が user の逐語を持つ種子への明示 reinforce で記録のみのとき "user_span_match": その id・seed=None・is_new=None・種子は不変 (decision は三性のまま、#101 D)、同 session で注入済みの種子への assistant だけの言い直し (R, #105) は "echo_match" で同形、user の span を持つ提案でも、注入済みの 依他起 の種子 S の縁をすべて span が言い、その値 (assistant の span にだけ在る縁) を user の span が言わず持ち込みも無ければ "echo_match" で同形 (R', Issue #1。強める側 = 明示 reinforce、植える側 = 決定・回避策の新規の直前で S と同じ kind・project のとき。どちらも content が値を言い (e5)、利用者と答えが共有する ASCII の連が S に無いものを持たず (e6)、値の縁がどれも ASCII の連を持つ (e7) ときだけ = 値の交代は止めない)、依他起 の提案 (kind 決定・回避策・性向 のみ、所在 は除外 §7.2) が同 kind・同 project の生きた 圓成實 と content 同一 (`sansho._n` + strip + casefold・§7.1) ∧ 縁共有 なら新規の直前に "settled_match" (SC', #152) で同形、+ supersede 時 "superseded": True と "also_superseded": [ids]、
+        遍計所執時 "quarantine_entry": 記帳した観測用エントリ。
         却下 (decision "reject") のときは kind/project が無いことがある)。
         """
         window = sansho.as_window(turns)
@@ -4054,7 +4184,11 @@ class AlayaStore:
         reading = _read_proposal(window, proposal, decision, life, rec, replacement_for, injected_by_turn, session_by_turn)
         if reading is None:
             return rec.result
-        judge = _ImprintJudge(reading, rec, seeds, rep_of, originals)
+        withdrawn_back = {
+            s["id"]: s for s in self.state["seeds"]
+            if rep_of and is_withdrawn(s) and s.get("id") in rep_of and originals[id(rep_of[s["id"]])] is not s
+        }
+        judge = _ImprintJudge(reading, rec, seeds, rep_of, originals, withdrawn_back)
         choice = self._choose_target(reading, rec, judge)   # 段 6
         if choice is None:
             return rec.result
@@ -4066,8 +4200,8 @@ class AlayaStore:
                 return rec.result
         if action == "reinforce" and self._reinforce_target(target, reading, rec, judge):   # 段 8
             return rec.result
-        # 段 9〜12 (順は 取り下げ照合 → 双子照合 → D → R → R' → SC' → EC2' → R'-new)。当たれば記録のみ (または併合) で終わる。
-        for step in (self._merge_similar, self._match_settled, self._match_echo, self._match_request_echo):
+        # 段 9〜12 (順は 取り下げ照合 → 双子照合 → SC' → EC2' → R'-new)。当たれば記録のみ (または復唱の組) で終わる。
+        for step in (self._match_similar, self._match_settled, self._match_echo, self._match_request_echo):
             if step(target, excluded, reading, rec, judge):
                 return rec.result
         return self._plant_seed(reading, rec)   # 段 13
@@ -4146,7 +4280,7 @@ class AlayaStore:
     def _supersede_target(self, target, reading, rec, judge):
         """段 7: action が supersede の提案の置き換え。成立すれば種子を書き換え (横断の分は `_supersede_siblings`)、`(True, None)`。
         成立しなければ理由を `rec` に書き、`(False, 外す相手)` を返す (外す相手 = 部分交代の門で倒した target。それ以外は None)。
-        種子を書く 4 つの段の 1 つ。"""
+        種子を書く 2 つの段の 1 つ (もう 1 つは `_plant_seed`)。"""
         kind = reading.kind
         excluded = None
         if target is None:
@@ -4189,7 +4323,9 @@ class AlayaStore:
             same = _same_claim(target, reading.content, reading.grounded, reading.sansho_class)
             # 値が替わるときだけ、閾値 §8 の世代の境 (今回の分を足す前の evidences の件数) も残す (spec 2026-11-28-threshold-generation-design §3.2)。
             seed = judge.stored(target)   # 判定は代表 (写し)、書くのは元の種子
-            hist_extra = {} if same else {"evidences_before": len(seed.setdefault("evidences", []))}
+            # `seeds_before` = この時点の `next_id`。組では、これより前の員を数えない (spec 2026-12-23-one-saying-one-seed-impl §2・§9.7)。
+            hist_extra = {} if same else {
+                "evidences_before": len(seed.setdefault("evidences", [])), "seeds_before": self.state["next_id"]}
             seed.setdefault("history", []).append(
                 _history_entry(seed, reading.life, "superseded", strength=seed["strength"], **hist_extra))
             seed["content"] = reading.content
@@ -4243,26 +4379,100 @@ class AlayaStore:
             rec.note("横断 supersede: #{} が {} を隠した".format(target["id"], also))
         return also
 
-    def _reinforce_seed(self, seed, reading, rec):
-        """種子 `seed` を強める (強度 += 接地した往復の数・evidences 追記・content 不変)。種子を書く 4 つの段の 1 つ。
-        明示 reinforce (`_reinforce_target`) と類似併合 (`_merge_similar`) から呼ぶ。"""
-        rec.log_entry["seed_id"] = seed["id"]
-        seed["strength"] += reading.gained
-        seed.setdefault("evidences", []).extend(reading.evidence_entries)
-        rec.result["seed"] = copy.deepcopy(seed)
-        rec.result["is_new"] = False
-        rec.result["reinforced"] = True
-        return rec.result
+    def _groupable(self, partner, reading, judge, excluded, any_place=False):
+        """提案の新しい種子を `partner` (読む列の種子) と `same_as` の組にしてよいか (spec 2026-12-23-one-saying-one-seed-impl §9.1・§9.3・§9.5):
+        相手が生きていて、種類と project が提案と同じで、本文が似る。人の置き換え・部分交代の門で倒した相手・値の食い違う相手 (VD) とは組にしない。
+        `any_place` = 種類と project は見ない (§9.13: 復唱で、そこだけが違って組にできないかを見る)。"""
+        return (
+            reading.replacement_for is None
+            and partner is not excluded
+            and is_live(partner)
+            and (any_place or (_seed_kind(partner) == reading.kind and _seed_project(partner) == reading.project))
+            and _content_similar(partner.get("content"), reading.content)
+            and not judge.vd_of(partner)
+        )
+
+    def _on_record_only(self, partner, note, key, reading, rec, judge, excluded):
+        """記録のみの規則 (D・R・R'・SC'・EC2'・R'-new・双子照合) が相手 `partner` に当たった提案の分かれ方 (spec 2026-12-23-one-saying-one-seed-impl §3):
+        利用者の言が無く、相手と本文が似るか答えの引用が相手の本文の半分以上を含む → 記録のみ。利用者の言が在り組にできる →
+        復唱の組 (強さは足さない。双子照合は組にしない)。本文は似るのに種類か project が違うために組にできず、接地した縁がすべて相手の縁か
+        本文に在る → 記録のみ (§9.13。植えると復唱のたびに行が増える。相手に無い縁を持ち込む提案は植える)。どれでもない → 理由に注記して次の段へ (False)。imprint を終えるなら True。
+        記録のみの欄 (`key`) は記録のみにするときだけ書く (§9.4)。双子照合は `key="twin_match"`・`note=None`。"""
+        similar = _content_similar(partner.get("content"), reading.content)
+        if not reading.proposal_has_user_span:
+            if similar or _quotes_partner(partner, reading.evidence_entries):
+                if key == "twin_match":
+                    rec.twin_match(partner, judge.shadows[id(partner)], reading.sansho_class)
+                else:
+                    rec.record_only(partner, note, key)
+                return True
+        elif key != "twin_match" and self._groupable(partner, reading, judge, excluded):
+            if partner is judge.distrusted:
+                # 当てにしなかった名指しの相手は組の相手にしない。植えると名指しなし (復唱の組に隠れる) より多く出るので、記録のみ (§9.16)。
+                rec.record_only(partner, note, key)
+                return True
+            # どの規則が復唱と見たかを残す (規則の文の「記録のみ」より前)
+            rec.note("#{} の復唱として組にする (強さは足さない)。当たった規則: {}".format(partner["id"], note.split("記録のみ")[0].rstrip(": ")))
+            self._plant_seed(reading, rec, same_as=partner["id"], echo=True)
+            return True
+        elif (key != "twin_match" and _conditions_within(partner, reading.grounded)
+              and self._groupable(partner, reading, judge, excluded, any_place=True)):
+            rec.record_only(partner, note, key)
+            return True
+        passed = (_PASS_UNGROUPED_NOTE if similar else _PASS_UNLIKE_NOTE).format(partner["id"])
+        if passed not in rec.result["reason"]:   # 同じ相手に 2 つの段が当たっても 1 度だけ
+            rec.note(passed)
+        return False
+
+    def _withdrawn_by_content(self, target, reading, judge, named_only=False):
+        """§9.16: 名指しの強化の腕の取り下げ照合。取り下げ中の種子 (組の後ろの員と、代表が取り下げ中の組の員を含む) のうち本文が最も似るものが、
+        閾値以上で、比べる生きた種子のどれよりも似るなら `(報じる id, 似かた)`、そうでなければ None。本文だけを見る
+        (縁だけが似る取り下げ中の種子では止めない)。取り下げ中の種子は、同じ project の superseded でないものを三性・種類を問わず照らす。
+        比べる生きた種子は、同じ範囲の全部 (止める門) か、`named_only` なら名指された `target` だけ (名指しを当てにするかの判定。
+        ほかの生きた種子が近いことは、名指された相手と組にしてよい理由にならない)。"""
+        own = _content_ngrams(reading.content)
+        gone_hit, gone_sim = None, 0.0
+        live_sim = _jaccard(own, _content_ngrams(target.get("content"))) if named_only else 0.0
+        for seed, hit, gate in judge.merge_candidates(self.state["seeds"]):
+            gone = gate or is_withdrawn(seed)
+            in_scope = _seed_project(seed) == reading.project and not _is_superseded(seed)
+            if not in_scope and not (seed is target and not gone and not _is_superseded(seed)):
+                continue
+            sim = _jaccard(own, _content_ngrams(seed.get("content")))
+            if gone:
+                if sim > gone_sim:
+                    gone_hit, gone_sim = hit, sim
+            elif not named_only:
+                live_sim = max(live_sim, sim)
+        if gone_hit is None or gone_sim < MERGE_SIMILARITY_THRESHOLD or gone_sim <= live_sim:
+            return None
+        return gone_hit["id"], gone_sim
 
     def _reinforce_target(self, target, reading, rec, judge):
-        """段 8: action が reinforce の提案の強化。強めた・記録のみにした (= imprint を終える) なら True、new として次の段へ進むなら理由を `rec` に書いて False。"""
+        """段 8: action が reinforce の提案の強化。植えた・記録のみにした (= imprint を終える) なら True、new として次の段へ進むなら理由を `rec` に書いて False。
+        相手の種子は書き換えない (植えるのは `_plant_seed`)。"""
         proposal = reading.proposal
         kind = reading.kind
+        # 植える・組にする・復唱の組にする、のどれよりも先に取り下げ照合 (§9.16)。利用者が中身を言っていない提案は広い範囲で止める。
+        # 言った提案を狭い範囲で止めるのは、次の段の類似の門 (`_match_similar`)。
+        if _withdrawn_gate_applies(reading):
+            if not _user_stated_content(reading):
+                gone = self._withdrawn_by_content(target, reading, judge)
+                if gone is not None:
+                    rec.withdrawn_match(gone[0], gone[1], reading.sansho_class)
+                    return True
+            # 原則: 名指しは、名指しなしより多くを戻さない (§9.16)。取り下げ中の種子の方が名指された相手より本文で近いなら、名指しを
+            # 当てにせず、名指しなしと同じに次の段へ進む。後の段の復唱の規則も、この相手は組の相手にしない (`_on_record_only`)。
+            if target is not None and self._withdrawn_by_content(
+                    target, reading, judge, named_only=True) is not None:
+                judge.distrusted = target
+                rec.note("取り下げ中の種子の方が本文で近いので名指し #{} は当てにしない".format(target["id"]))
+                return False
         if target is None:
             rec.note("reinforce 不可: target_id {!r} が存在しないため new として扱う".format(proposal.get("target_id")))
         elif target.get("sansho") != reading.sansho_class and not judge.may_cross(target):
             # D は越境判定より先に効く (#105): user span 0 本の提案が user の逐語を持つ種子を指すなら、
-            # 越境で new に倒さず記録のみ (出力は併合経路の D と同形)。target と提案の類似度は見ない。
+            # 越境で new に倒す前に記録のみの分かれ方にかける (出力は併合経路の D と同形)。
             # 取り下げ中・superseded・他 project の target は従来どおり new。双子として隠された H は同 class なのでこの腕に来ない。
             # kind は H で 性向 に読み替わりうるので、target の kind が提案の読み替え後 kind か自称 kind と同じなら対象とする。
             if (
@@ -4274,8 +4484,9 @@ class AlayaStore:
                 and not _is_superseded(target)
                 and not is_withdrawn(target)
                 and _seed_kind(target) in (kind, proposal.get("kind"))
+                and self._on_record_only(
+                    target, _D_NOTE.format(target["id"]), "user_span_match", reading, rec, judge, None)
             ):
-                rec.record_only(target, _D_NOTE.format(target["id"]), "user_span_match")
                 return True
             rec.note("reinforce 不可: クラスが一致しない(越境)ため new として扱う")
         elif is_withdrawn(target):
@@ -4283,31 +4494,40 @@ class AlayaStore:
         elif not judge.target_fits(target):
             rec.note("reinforce 不可: target の kind/project が違うか superseded のため new として扱う")
         else:
-            # 順序: 取り下げ (上の腕) → 双子照合 (#78) → D → R。双子として隠された H は従来どおり 双子照合。
-            if judge.twin_match(target) is not None:
-                return True
-            # D: 同クラスでも越境腕と同じく記録のみ (利用者裁定 2026-10-30)。類似度・縁の共有は見ない。
+            # 順序: 取り下げ (上の腕) → 双子照合 (#78) → D → R。
+            if judge.shadows.get(id(target)) is not None:
+                return self._on_record_only(target, None, "twin_match", reading, rec, judge, None)
+            # D: 同クラスでも越境腕と同じく記録のみの分かれ方 (利用者裁定 2026-10-30)。縁の共有は見ない。
             # R' (Issue #1) は縁の共有より前に置く (値を言わない依頼文は共有 1 語で new に倒れうる)。
-            if judge.record_only_d_r_rreq(target) is not None:
-                return True
+            hit = judge.d_r_rreq(target)
+            if hit is not None:
+                return self._on_record_only(target, hit[0], hit[1], reading, rec, judge, None)
             if not _shares_condition(target, reading.grounded):
                 # D / R の後に置く: user の逐語を持つ種子・注入済みの種子への誤 target は記録のみが安全側 (人の裁定)。
                 rec.note("reinforce 不可: target と縁を必要語数共有しないため new として扱う")
             elif not judge.vd_of(target):
-                # VD (#3): 値の縁が食い違うなら強めず、類似併合へ進む (そこでも同じ vd_of で target は候補から外れる = この種子には併合しない。ほかの種子に併合するか new になるかは併合の規則どおり)
-                self._reinforce_seed(judge.stored(target), reading, rec)
+                # VD (#3): 値の縁が食い違うなら下の return False で類似の照合へ進む。
+                if self._groupable(target, reading, judge, None):
+                    rec.note("#{} と同じとして組にする".format(target["id"]))
+                    self._plant_seed(reading, rec, same_as=target["id"])
+                else:
+                    rec.note("#{} とは組にしない".format(target["id"]))
+                    self._plant_seed(reading, rec)
                 return True
         return False
 
     def _best_similar(self, reading, judge, excluded, shadow_on):
-        """段 9 の候補選び: 候補集合から最良 1 件を選ぶ (best_any / best_seed の二本立てはやめた: 縁を共有しない生きた種子が
+        """段 9 の候補選び: 候補集合から最良 1 件を選ぶ (最良は本文の似かた、同じなら類似度、それも同じなら倉庫の順。§9.17:
+        縁が同じというだけの生きた種子が、同文の取り下げ中の種子を隠さない)。ただし取り下げ中の種子・双子の陰 (門番) が生きた種子に本文で
+        勝てるのは本文の似かたが閾値以上のときだけで、閾値未満の門番と生きた種子は類似度、同じなら倉庫の順で比べる (縁だけが似る
+        取り下げ中の種子が、どちらとも別の新しい提案を止めない)。候補の集め方は (best_any / best_seed の二本立てはやめた: 縁を共有しない生きた種子が
         類似度で勝って、取り下げ中の W を隠すのを防ぐ)。`(最良の種子か None, その類似度)`。種子は書かない。
           生きた (双子に隠されていない) 種子: 類似度 >= 閾値 ∧ 縁を min(2, 小さい側の縁数) 語以上共有 (片側の縁が 0 語なら共有扱い、#104)。
           取り下げ中の種子 (shadow_on。組の後ろの員は `merge_candidates` の門) と双子に隠された H: 類似度 >= 閾値のみ。これらは併合先でなく門番で、
           縁の共有を求めると縁の語の差し替えで人の取り下げ・双子照合を迂回できてしまう (HIGH の再発)。"""
-        best_seed = None
-        best_score = 0.0
-        for seed, hit, gate in judge.merge_candidates(self.state["seeds"]):
+        candidates = []   # (本文の似かた, 類似度, -倉庫の順, 当たったときの相手, 門番か)
+        own = _content_ngrams(reading.content)
+        for order, (seed, hit, gate) in enumerate(judge.merge_candidates(self.state["seeds"])):
             if (
                 not judge.mergeable(seed)
                 or ((gate or is_withdrawn(seed)) and not shadow_on)
@@ -4323,44 +4543,41 @@ class AlayaStore:
                 reading.kind not in SIMILARITY_MERGE_KINDS or not _shares_condition(seed, reading.grounded) or judge.vd_of(seed)
             ):
                 continue
-            if score > best_score:
-                best_score = score
-                best_seed = hit
+            candidates.append((_jaccard(own, _content_ngrams(seed.get("content"))), score, -order, hit, guard))
+        live = [c for c in candidates if not c[4]]
+        by_content, by_score = (lambda c: c[:3]), (lambda c: c[1:3])
+        best_live = max(live, key=by_content, default=None)
+        closest = max(live, key=by_score, default=None)
+        # 門番は、生きた種子のどれにも勝つときだけ残る (本文が閾値以上なら本文で、未満なら類似度で)。
+        guards = [
+            c for c in candidates if c[4] and (
+                not live
+                or (c[0] >= MERGE_SIMILARITY_THRESHOLD and by_content(c) > by_content(best_live))
+                or (c[0] < MERGE_SIMILARITY_THRESHOLD and by_score(c) > by_score(closest))
+            )
+        ]
+        best = max(guards, key=by_content, default=best_live)
+        best_seed, best_score = (None, 0.0) if best is None else (best[3], best[1])
         return best_seed, best_score
 
-    def _merge_similar(self, target, excluded, reading, rec, judge):
-        """段 9: new: 同クラス∧同 kind∧同 project∧superseded でない∧類似度>=閾値 の既存種子があれば
-        併合 (§3.5・改修5 §5.1)、無ければ次の段へ (False)。併合時 polarity は既存の値を保つ。
-        候補は生きた種子 ∪ 取り下げ中の種子 (B4)。最良が取り下げ中の W なら植えない (取り下げ照合)。
-        取り下げ前に W へ併合されていた提案だけが止まり、より弱い生きた種子を強めることもない。
-        無効: 人間の置き換え (replacement_for) と 再開点 (取り下げ前も併合経路に来ない)。
-        クラス跨ぎの言い直しは止まらない (取り下げ前と同じ。R5-3 の限界)。ただし 依他起 → 圓成實 の向きで content が同一 (正規化後) のものだけ
+    def _match_similar(self, target, excluded, reading, rec, judge):
+        """段 9: 類似の門。同クラス∧同 kind∧同 project∧superseded でない∧類似度>=閾値 の既存種子があっても併合しない
+        (spec 2026-12-23-one-saying-one-seed-impl §3・§9.2)。門になるのは、最良の候補が取り下げ中の種子 (取り下げ照合・B4) か
+        双子に隠された H (双子照合) のときだけで、最良が生きた種子なら次の段へ進む (False)。候補の選び方は `_best_similar`。
+        無効: 人間の置き換え (replacement_for) と 再開点 (取り下げ照合の門)。
+        クラス跨ぎの言い直しは止まらない (R5-3 の限界)。ただし 依他起 → 圓成實 の向きで content が同一 (正規化後) のものだけ
         SC' (#152) が新規植え付けの直前で止める (`_match_settled`。越境禁止は不変)。
-        最良が W なら 取り下げ照合、H なら 双子照合、それ以外は D → R → reinforce。終わるなら True。"""
-        shadow_on = reading.replacement_for is None and reading.kind != "再開点"
+        最良が W なら 取り下げ照合、H なら 双子照合の分かれ方 (`_on_record_only`)。終わるなら True。"""
+        shadow_on = _withdrawn_gate_applies(reading)
         best_seed, best_score = self._best_similar(reading, judge, excluded, shadow_on)
         if best_seed is None:
             return False
         if is_withdrawn(best_seed):  # shadow_on のときだけ候補に入る
-            w_id = best_seed["id"]
-            rec.note("取り下げ中の種子 #{} と同趣旨 (類似度 {:.2f}) のため植えない".format(w_id, best_score))
-            rec.log_entry["decision"] = rec.result["decision"] = "取り下げ照合"
-            rec.log_entry["seed_id"] = w_id
-            rec.result["sansho"] = reading.sansho_class
-            rec.result["seed"] = None
-            rec.result["is_new"] = None
-            rec.result["withdrawn_match"] = w_id
+            rec.withdrawn_match(best_seed["id"], best_score, reading.sansho_class)
             return True
-        # 順序: 取り下げ照合 → 双子照合 (#78) → D → R。
-        if judge.twin_match(best_seed) is not None:
-            return True
-        # D (併合経路): user span 0 本の提案は user の逐語を持つ種子を強められない。#78 の双子照合と同じ扱い =
-        # 植えず・強度を変えず記録だけ残す。人の置き換え (replacement_for) は必ず種子を植えるので対象外。
-        # R (#105): 同 session で注入済みの種子を assistant だけが言い直した = 自己強化。記録のみ。R' (Issue #1)。
-        if judge.record_only_d_r_rreq(best_seed) is not None:
-            return True
-        self._reinforce_seed(judge.stored(best_seed), reading, rec)
-        return True
+        if judge.shadows.get(id(best_seed)) is not None:
+            return self._on_record_only(best_seed, None, "twin_match", reading, rec, judge, excluded)
+        return False
 
     def _match_settled(self, target, excluded, reading, rec, judge):
         """段 10: SC' (#152, spec 2026-11-10-request-span-crossing-design §7 / §7.1 / §7.2): 新規植え付けの直前。依他起 の提案 (kind は 決定・回避策・性向 のみ = 再開点・所在 を除く。所在 は値が span に在る §7.2。人の置き換えも除く) が、
@@ -4391,8 +4608,8 @@ class AlayaStore:
                     if sc_best is None or seed["id"] < sc_best["id"]:
                         sc_best = seed
             if sc_best is not None:
-                rec.record_only(sc_best, _SC_NOTE.format(sc_best["id"]), "settled_match")
-                return True
+                return self._on_record_only(
+                    sc_best, _SC_NOTE.format(sc_best["id"]), "settled_match", reading, rec, judge, excluded)
         return False
 
     def _match_echo(self, target, excluded, reading, rec, judge):
@@ -4400,9 +4617,9 @@ class AlayaStore:
         (spec 2026-12-16-topic-rule-design §7.5 の 3。助ける側の span が無い提案は、下の indexes が空なので働かない)。user の span が無い、または user の span がどれも 所在・性向 の
         形を担わず (疑の文を除いた残りで判定。依頼文・問いだけ)、assistant の span が接地した往復に注入済みの種子と縁を共有する (復唱) なら植えず記録のみ。
         順は 取り下げ照合 → 双子照合 → D → R → SC' → EC2'。人の置き換え・injected_by_turn なしでは効かない。user の span 0 本 (assistant だけ) の提案も
-        EC9 (#124, spec 2026-11-05-assistant-only-echo-new-design §8) で対象 (ec_user_spans が空 = (i) は成り立つ)。縁共有は min(2, 小さい側) のまま (例外 #148 (a): target_id が指す注入済みの種子 (action reinforce / supersede) だけ 1 語)。
+        EC9 (#124, spec 2026-11-05-assistant-only-echo-new-design §8) で対象 (形を担う利用者の span が無い = (i) は成り立つ)。縁共有は min(2, 小さい側) のまま (例外 #148 (a): target_id が指す注入済みの種子 (action reinforce / supersede) だけ 1 語)。
         開いたまま = Q2 (往復の前に注入が無い提案は素通り)。記録のみにしたら True。
-        `excluded` (段 7 が外す相手) は今も見ない (整理 2 段目の設計書 §7)。"""
+        `excluded` (段 7 が外す相手) は当たりの判定では見ない (整理 2 段目の設計書 §7。復唱の組の相手にはしない = `_groupable`)。"""
         kind = reading.kind
         proposal = reading.proposal
         injected_by_turn = reading.injected_by_turn
@@ -4411,19 +4628,9 @@ class AlayaStore:
             and reading.replacement_for is None
             and (kind in USER_SPAN_FORM_KINDS or (kind == "決定" and (reading.approval_pair_only or reading.topic_borrowed)))
         ):
-            # (i) は疑の文を除いた残りで判定する (EC6, spec §9): 圓成實 の span ごとに窓の user の本文で切った残りを文ごとに渡す
-            # (文ごと = `sansho._n` が CJK 隣接の空白を消すので、連結すると縁が文境を跨いで一致しうる)。
-            ec_remainders_of = _span_remainders_fn(reading.window)
-            ec_user_spans = [
-                piece
-                for sp in reading.decision["spans"]
-                if sp.get("sansho") == "圓成實"
-                for r in ec_remainders_of(sp)
-                for piece in r.split("\n")
-                if piece.strip()
-            ]
             # T1: 承認の対の 決定 は、承認の span が形を担わないので (i) は真とみなす。題を借りた 決定 も、縁が user の逐語に無いので同じ (§7.5 の 3)。
-            if reading.approval_pair_only or reading.topic_borrowed or not form_in_user_spans_for_kind(kind, ec_user_spans, reading.grounded):
+            # (i) は疑の文を除いた残りで判定する (EC6, spec §9)。
+            if reading.approval_pair_only or reading.topic_borrowed or not _user_span_holds_form(reading):
                 # 接地した往復 = assistant の span (圓成實 でない span) の往復だけ (spec §5.3/§7「その span が接地した往復」)
                 indexes = [sp.get("turn_index") for sp in reading.decision["spans"] if sp.get("sansho") != "圓成實"]
                 if indexes and all(i in injected_by_turn for i in indexes):
@@ -4449,11 +4656,11 @@ class AlayaStore:
                     # 従来の 2 語規則で通る種子を優先 (変種の注記は (a) で初めて通った提案だけを数える、spec §11 観測)。
                     if default_hits:
                         hit = min(default_hits, key=lambda sd: sd["id"])
-                        rec.record_only(hit, _EC2_NOTE.format(hit["id"]), "echo_match")
-                        return True
+                        return self._on_record_only(
+                            hit, _EC2_NOTE.format(hit["id"]), "echo_match", reading, rec, judge, excluded)
                     if relaxed_hit is not None:
-                        rec.record_only(relaxed_hit, _EC2_TARGET_NOTE.format(relaxed_hit["id"]), "echo_match")
-                        return True
+                        return self._on_record_only(
+                            relaxed_hit, _EC2_TARGET_NOTE.format(relaxed_hit["id"]), "echo_match", reading, rec, judge, excluded)
         return False
 
     def _match_request_echo(self, target, excluded, reading, rec, judge):
@@ -4496,12 +4703,15 @@ class AlayaStore:
                         rn_hit, rn_values = seed, v
                         break
                 if rn_hit is not None:
-                    rec.record_only(rn_hit, _R_REQ_NEW_NOTE.format(rn_hit["id"], "・".join(rn_values)), "echo_match")
-                    return True
+                    return self._on_record_only(
+                        rn_hit, _R_REQ_NEW_NOTE.format(rn_hit["id"], "・".join(rn_values)), "echo_match",
+                        reading, rec, judge, excluded)
         return False
 
-    def _plant_seed(self, reading, rec):
-        """段 13: どの段にも当たらなかった提案を新しい種子として植える。種子を書く 4 つの段の 1 つ。戻り値は `imprint` の戻り値 (`rec.result`)。"""
+    def _plant_seed(self, reading, rec, same_as=None, echo=False):
+        """段 13: 提案を新しい種子として植える (どの段にも当たらなかったときと、強化・復唱)。種子を書く 2 つの段の 1 つ (もう 1 つは
+        置き換えの段 7)。`same_as` (相手の代表の id) と `echo` (復唱 = 強さに数えない) は植えるときだけ書く (spec 2026-12-23-one-saying-one-seed-impl §1)。
+        戻り値は `imprint` の戻り値 (`rec.result`)。組になったときの `seed` は組の写し (強さは和)。"""
         new_seed = {
             "id": self.state["next_id"],
             "content": reading.content,
@@ -4519,11 +4729,22 @@ class AlayaStore:
             "fire_count": 0,
             "miss_streak": 0,
         }
+        if same_as is not None:
+            new_seed["same_as"] = same_as
+            if echo:
+                new_seed["same_as_echo"] = True
         self.state["next_id"] += 1
         self.state["seeds"].append(new_seed)
         rec.log_entry["seed_id"] = new_seed["id"]
-        rec.result["seed"] = copy.deepcopy(new_seed)
         rec.result["is_new"] = True
+        if same_as is None:
+            rec.result["seed"] = copy.deepcopy(new_seed)
+            return rec.result
+        rec.result["seed"] = copy.deepcopy(_current_view(self.state["seeds"])[1][new_seed["id"]])
+        rec.result["reinforced"] = not echo
+        rec.result["same_as"] = same_as
+        if echo:
+            rec.result["same_as_echo"] = True
         return rec.result
 
     def list_seeds(self):
@@ -4600,15 +4821,46 @@ def _char_ngrams(text, n=2):
         return frozenset()
     if len(s) < n:
         return frozenset({s})
+    if n == 2:
+        return frozenset(map(operator.add, s, s[1:]))   # 下の式と同じ集合を速く作る (群の判定は想起の中で呼ぶ)
     return frozenset(s[i : i + n] for i in range(len(s) - n + 1))
 
 
 def _jaccard(a, b):
     """|a∩b| / |a∪b|。両方空集合なら 0.0 (証跡が無いものは似ているとみなさない)。"""
-    union = a | b
+    shared = len(a & b)
+    union = len(a) + len(b) - shared   # 和集合は作らずに数える
     if not union:
         return 0.0
-    return len(a & b) / len(union)
+    return shared / union
+
+
+def _content_ngrams(content):
+    """種子の本文の文字 n-gram (str でない壊れた値は空 = 何とも似ない)。"""
+    return _char_ngrams(content) if isinstance(content, str) else frozenset()
+
+
+def _content_similar(a, b):
+    """本文どうしが似る = 文字2-gram Jaccard が `MERGE_SIMILARITY_THRESHOLD` 以上 (縁は見ない)。組と群の判定 (spec 2026-12-23-one-saying-one-seed-impl §9.1)。"""
+    return _jaccard(_content_ngrams(a), _content_ngrams(b)) >= MERGE_SIMILARITY_THRESHOLD
+
+
+def _conditions_within(partner, grounded):
+    """提案の接地した縁 (`grounded`) がすべて相手の縁か本文に在るか (`sansho._n` + casefold の部分一致。縁が 0 本なら False)。
+    相手に無い縁を持ち込む提案は別の事 (spec 2026-12-23-one-saying-one-seed-impl §9.13)。純関数。"""
+    texts = list(seed_conditions(partner))
+    if isinstance(partner.get("content"), str):
+        texts.append(partner["content"])
+    folded = [sansho._n(t).casefold() for t in texts]
+    return bool(grounded) and all(any(sansho._n(c).casefold() in t for t in folded) for c in grounded)
+
+
+def _quotes_partner(partner, evidence_entries):
+    """答えの引用 (source == "assistant" の根拠の span) が、相手の本文の文字2-gram の半分以上を含むか
+    (spec 2026-12-23-one-saying-one-seed-impl §3 の 1)。純関数。"""
+    own = _content_ngrams(partner.get("content"))
+    quoted = frozenset().union(*[_char_ngrams(e["span"]) for e in evidence_entries if e["source"] == "assistant"])
+    return bool(own) and len(own & quoted) / len(own) >= ECHO_QUOTE_COVERAGE
 
 
 def _cond_key(c):
@@ -4638,7 +4890,7 @@ def _same_claim(seed, content, conditions, sansho_class):
 
 
 def _shares_condition(seed, conditions, min_shared=None):
-    """#104: 併合/reinforce は縁を min(`MERGE_SHARED_CONDITIONS`, 小さい側の縁の数) 語以上共有する種子にだけ
+    """#104: 類似の照合と reinforce は縁を min(`MERGE_SHARED_CONDITIONS`, 小さい側の縁の数) 語以上共有する種子にだけ
     (語の正規化は #147 以降 `_cond_key` (下記)・空の鍵は除外)。どちらかの縁が 0 語なら判定材料が
     無いので止めない (従来どおり)。1 語だけの共有 (例: 却下側の "Python") では併合させない (x9_3s)。
     `min_shared` は min(need, len(a), len(b)) の need を `MERGE_SHARED_CONDITIONS` の代わりに置く (EC2' が target_id の種子にだけ渡す、#148 (a))。

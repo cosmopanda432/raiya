@@ -15,6 +15,7 @@ from raiya import engine as engine_mod  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 from tests.test_withdrawal import _record, _seed, _write_state  # noqa: E402
+from tests._same_as import assert_no_record_rule, assert_planted_apart  # noqa: E402
 
 USER_EV = [{"source": "user", "span": "設定は config.yaml に置く"}]
 
@@ -81,16 +82,15 @@ class TestShadowsIgnoreSharedConditionFilter(_Case):
         self.assertEqual(r["twin_match"], 2)
         self.assertEqual(store.get_by_ids([2])[0], before_h)
 
-    def test_non_sharing_best_any_does_not_block_merge_into_sharing_seed(self):
+    def test_unnamed_proposal_beside_live_seeds_is_planted_apart(self):
         a = _seed(1, ["鳥"], content="猫が好き", project=None, sansho_class="依他起", strength=2)
         b = _seed(2, ["猫", "犬"], content="猫が好きです", project=None, sansho_class="依他起", strength=2)
         store = self.store([a, b])
         win = [_turn("", "猫が好き 猫")]
         r = store.imprint(win, _prop("猫が好き", ["猫"], [("assistant", "猫が好き")]))
-        self.assertTrue(r.get("reinforced"), r)
-        self.assertEqual(r["seed"]["id"], 2)
+        assert_planted_apart(self, r)   # 名指しなしは併合しない (spec 2026-12-23-one-saying-one-seed-impl §9.2)
         self.assertEqual(store.get_by_ids([1])[0]["strength"], 2)
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
 
 
 class TestCandidatePredicate(_Case):
@@ -116,23 +116,23 @@ class TestCandidatePredicate(_Case):
         self.assertEqual(len(store.list_seeds()), 2)
         self.assertEqual(store.get_by_ids([2])[0]["strength"], before)
 
-    def test_sharing_live_scoring_higher_than_withdrawn_is_merged(self):
+    def test_sharing_live_scoring_higher_than_withdrawn_is_not_gated(self):
         live = _seed(2, ["配置"], content=self.X, project=None)
         store = self.store([self._w(), live])
         r = self._imprint(store, ["配置"])
-        self.assertTrue(r.get("reinforced"), r)
-        self.assertEqual(r["seed"]["id"], 2)
+        assert_planted_apart(self, r)   # 最良が生きた種子なら門に当たらない (§9.2)。併合もしない
         self.assertNotIn("withdrawn_match", r)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], live["strength"])
 
-    def test_same_class_d_dissimilar_target(self):
+    def test_same_class_d_does_not_stop_dissimilar_target(self):
         s = _seed(1, ["配置"], content="全く別の内容 abc", project=None, sansho_class="依他起", strength=2,
                   evidences=[{"source": "user", "span": "config.yaml"}, {"source": "assistant", "span": "別"}])
         store = self.store([s])
         win = [_turn("質問 鳥", self.X + " 鳥")]
         r = store.imprint(win, _prop(self.X, ["鳥"], [("assistant", self.X)], action="reinforce", target_id=1))
-        self.assertEqual(r.get("user_span_match"), 1, r)
-        self.assertIsNone(r["seed"])
-        self.assertEqual(len(store.list_seeds()), 1)
+        assert_planted_apart(self, r)   # 似ていない提案は捨てない (§3 の 3)
+        self.assertIn("似ていないので記録のみにしない (#1)", r["reason"])
+        self.assertEqual(len(store.list_seeds()), 2)
         self.assertEqual(store.get_by_ids([1])[0]["strength"], 2)
 
 
@@ -152,10 +152,12 @@ class TestRPrecedenceAndScope(_Case):
 
     def test_d_wins_over_r(self):
         store = self.store([self._seed_mixed()])
-        for extra in ({}, {"action": "reinforce", "target_id": 1}):
-            r = self._echo(store, {0: {1}}, **extra)
-            self.assertEqual(r.get("user_span_match"), 1, extra)
-            self.assertNotIn("echo_match", r)
+        r = self._echo(store, {0: {1}}, action="reinforce", target_id=1)
+        self.assertEqual(r.get("user_span_match"), 1)
+        self.assertNotIn("echo_match", r)
+        r = self._echo(store, {0: {1}})   # 名指しなしは併合しないので D・R は通らず EC2' が止める (§9.2)
+        self.assertEqual(r.get("echo_match"), 1, r)
+        self.assertNotIn("user_span_match", r)
         self.assertEqual(store.get_by_ids([1])[0]["strength"], 2)
 
     def test_injected_withdrawn_is_still_withdrawn_match(self):
@@ -164,7 +166,7 @@ class TestRPrecedenceAndScope(_Case):
         store = self.store([s])
         r = self._echo(store, {0: {1}})
         self.assertEqual(r["decision"], "取り下げ照合")
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_injected_twin_h_is_still_twin_match(self):
         e = _seed(1, ["配置", "場所"], content=self.SPAN, project=None)
@@ -181,18 +183,20 @@ class TestRPrecedenceAndScope(_Case):
         win = [_turn("q0", "設定は config.yaml に 配置", 0), _turn("q1", "置く で決まり 配置", 1)]
         spans = [("assistant", "設定は config.yaml に"), ("assistant", "置く で決まり")]
         store = self.store([s])
-        r = store.imprint(win, _prop(self.SPAN, ["配置"], spans), injected_by_turn={0: {1}})
+        named = {"action": "reinforce", "target_id": 1}
+        r = store.imprint(win, _prop(self.SPAN, ["配置"], spans, **named), injected_by_turn={0: {1}})
         self.assertEqual([sp["turn_index"] for sp in r["spans"]], [0, 1])
-        self.assertNotIn("echo_match", r)
-        self.assertTrue(r.get("reinforced"), r)
-        r2 = store.imprint(win, _prop(self.SPAN, ["配置"], spans), injected_by_turn={0: {1}, 1: {1}})
-        self.assertEqual(r2.get("echo_match"), 1, r2)
+        assert_no_record_rule(self, r)
+        self.assertEqual((r.get("reinforced"), r.get("same_as")), (True, 1), r)
+        # 組の後ろの員になった #1 が注入済み = 代表 (新しい方) が注入済みと読む
+        r2 = store.imprint(win, _prop(self.SPAN, ["配置"], spans, **named), injected_by_turn={0: {1}, 1: {1}})
+        self.assertEqual(r2.get("echo_match"), r["seed"]["id"], r2)
 
     def test_r_off_for_resume_point(self):
         s = _seed(1, ["配置"], kind="再開点", content=self.SPAN, project=None, sansho_class="依他起", strength=2)
         store = self.store([s])
         r = self._echo(store, {0: {1}}, kind="再開点", action="reinforce", target_id=1)
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_r_off_for_replacement_for(self):
         s = _seed(1, ["配置"], content=self.SPAN, project=None, sansho_class="依他起", strength=2)
@@ -200,7 +204,7 @@ class TestRPrecedenceAndScope(_Case):
         win = [_turn("質問 配置", self.SPAN + " 配置")]
         r = store.imprint(win, _prop(self.SPAN, ["配置"], [("assistant", self.SPAN)]),
                           replacement_for=1, injected_by_turn={0: {1}})
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
 
 class TestInjectedByTurnReading(unittest.TestCase):

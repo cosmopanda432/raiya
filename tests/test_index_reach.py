@@ -293,7 +293,7 @@ class TestScriptBoundaryAndContext(_Base):
 
     def test_group_measured_by_representative_not_by_other_members(self):
         def seed(i, conds, span):
-            return {"id": i, "content": "種子%d" % i, "strength": 1, "conditions": conds, "polarity": "無記",
+            return {"id": i, "content": "同じ群の扱いを定める記録の成員%d" % i, "strength": 1, "conditions": conds, "polarity": "無記",
                     "sansho": "圓成實", "kind": "決定", "project": PROJ, "superseded_by": None, "withdrawn": None,
                     "evidences": [{"life": 1, "source": "user", "span": span, "ledger_id": None}],
                     "history": [], "planted_at": 1, "last_fired": None, "fire_count": 0, "miss_streak": 0}

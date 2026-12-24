@@ -432,7 +432,8 @@ def _previous_saying_text(seed, scope, key, entry):
     saying = "・前の言 (往復 {}): {}".format(key[1], SPAN_JOIN.join(spans))
     if entry is not None:
         summary = entry.get("content")
-        previous = dict(seed, evidences=scope)   # 前の世代だけを種子と見る: kind = 今の kind、身分・縁 = その項 (`sansho` 欄は写すだけで、ゲートの出力でない値は書かない)
+        # 組の写しが前の世代を借りて assistant の根拠を除いたときは、除く前の全部で判じる (spec 2026-12-23-one-saying-one-seed-impl §9.9・§9.12)
+        previous = dict(seed, evidences=getattr(seed, "lent_previous", None) or scope)   # 前の世代だけを種子と見る: kind = 今の kind、身分・縁 = その項 (`sansho` 欄は写すだけで、ゲートの出力でない値は書かない)
         for field in ("sansho", "conditions"):
             previous[field] = entry.get(field)
         if isinstance(summary, str) and _one_line(summary) and approval_only(previous):

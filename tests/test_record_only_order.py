@@ -1,5 +1,5 @@
-"""`AlayaStore.imprint` の段 `_ImprintJudge.record_only_d_r_rreq` (整理 1 段目 B・挙動不変) の順序の pin。
-明示 reinforce の腕と類似併合の腕のどちらでも、D (user span 0 本の提案は user の逐語を持つ種子を強めない) が R (注入済みの種子の復唱) より先に効く:
+"""`AlayaStore.imprint` の段 `_ImprintJudge.d_r_rreq` の順序の pin。
+明示 reinforce の腕で、D (user span 0 本の提案は user の逐語を持つ種子を強めない) が R (注入済みの種子の復唱) より先に効く:
 D と R の両方に当たる種子では記録の鍵は `user_span_match` で `echo_match` ではない。D に当たらない種子 (user の逐語が無い) では R が効く。
 R と R' は排他 (R は user span 0 本か承認の対、R' は user span ありで承認の対でない) なので、両方に当たる種子は作れない。
 LLM は使わない。テストが消すのは自作 tmp だけ。"""
@@ -14,6 +14,7 @@ os.environ["RAIYA_CONFIG"] = ""
 
 from raiya import storage  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_grouped, assert_no_record_rule, assert_planted_apart  # noqa: E402
 
 P = "/proj"
 USER = "検査用のログの保存期間は30日にする。"
@@ -51,35 +52,45 @@ class TestRecordOnlyOrder(unittest.TestCase):
         return store.imprint([_turn("検査", ASST, 2)], _prop([("assistant", ASST)], **extra),
                              injected_by_turn=({0: {sid}} if injected else None))
 
-    def test_d_and_r_both_hit_d_wins_in_both_arms(self):
-        for arm in ("explicit", "merge"):
-            with self.subTest(arm=arm):
-                store, sid = self._store_with(with_user_span=True)
-                r = self._assistant_only(store, sid, arm, injected=True)   # D も R も当たる
-                self.assertEqual(r.get("user_span_match"), sid, r["reason"])
-                self.assertNotIn("echo_match", r)
-                self.assertIsNone(r["seed"])
-                self.assertEqual(store.get_by_ids([sid])[0]["strength"], 1)
-                self.assertEqual(store.list_imprint_log()[-1]["seed_id"], sid)
+    def test_d_and_r_both_hit_d_wins_in_the_explicit_arm(self):
+        store, sid = self._store_with(with_user_span=True)
+        r = self._assistant_only(store, sid, "explicit", injected=True)   # D も R も当たる
+        self.assertEqual(r.get("user_span_match"), sid, r["reason"])
+        self.assertNotIn("echo_match", r)
+        self.assertIsNone(r["seed"])
+        self.assertEqual(store.get_by_ids([sid])[0]["strength"], 1)
+        self.assertEqual(store.list_imprint_log()[-1]["seed_id"], sid)
 
-    def test_r_alone_hits_echo_match_in_both_arms(self):
-        for arm in ("explicit", "merge"):
-            with self.subTest(arm=arm):
-                store, sid = self._store_with(with_user_span=False)   # D は当たらない (user の逐語なし)
-                r = self._assistant_only(store, sid, arm, injected=True)
+    def test_r_alone_hits_echo_match_in_the_explicit_arm(self):
+        store, sid = self._store_with(with_user_span=False)   # D は当たらない (user の逐語なし)
+        r = self._assistant_only(store, sid, "explicit", injected=True)
+        self.assertEqual(r.get("echo_match"), sid, r["reason"])
+        self.assertIn("R:", r["reason"])
+        self.assertNotIn("user_span_match", r)
+        self.assertEqual(store.get_by_ids([sid])[0]["strength"], 1)
+
+    def test_unnamed_arm_runs_neither_d_nor_r(self):
+        # 名指しなしは併合しないので D・R は通らない (spec 2026-12-23-one-saying-one-seed-impl §9.2)。注入済みの復唱は EC2' が止める
+        for with_user_span in (True, False):
+            with self.subTest(with_user_span=with_user_span):
+                store, sid = self._store_with(with_user_span)
+                r = self._assistant_only(store, sid, "merge", injected=True)
                 self.assertEqual(r.get("echo_match"), sid, r["reason"])
+                self.assertIn("EC2'", r["reason"])
                 self.assertNotIn("user_span_match", r)
                 self.assertEqual(store.get_by_ids([sid])[0]["strength"], 1)
 
-    def test_no_injection_no_user_span_reinforces_in_both_arms(self):
+    def test_no_injection_no_user_span_is_counted_by_name_only(self):
         for arm in ("explicit", "merge"):
             with self.subTest(arm=arm):
                 store, sid = self._store_with(with_user_span=False)
                 r = self._assistant_only(store, sid, arm, injected=False)   # D・R・R' とも当たらない
-                self.assertTrue(r.get("reinforced"), r["reason"])
-                self.assertNotIn("echo_match", r)
-                self.assertNotIn("user_span_match", r)
-                self.assertEqual(store.get_by_ids([sid])[0]["strength"], 2)
+                if arm == "explicit":
+                    assert_grouped(self, store, r, sid, 2)
+                else:
+                    assert_planted_apart(self, r)
+                assert_no_record_rule(self, r)
+                self.assertEqual(store.get_by_ids([sid])[0]["strength"], 1)   # 既に在る行は書き換えない
 
 
 if __name__ == "__main__":

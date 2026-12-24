@@ -257,8 +257,8 @@ class TestConsolidateEndToEnd(_StateCase):
         debug = {}
         prompt = self._consolidate(eng, "alpha の話", debug=debug)
         self.assertIn("#1 [決定] [圓成實] アルファの記録 | 縁: alpha", prompt)
-        self.assertNotIn("#2 [決定] [圓成實] 種子2 | 縁:", prompt)  # 触れていない種子は related に出ない
-        self.assertIn("#2 [決定] [圓成實] 種子2 | 群「", prompt)       # 群の見出しの代表は出る
+        self.assertNotIn("#2 [決定] [圓成實] 記録の種子2 | 縁:", prompt)  # 触れていない種子は related に出ない
+        self.assertIn("#2 [決定] [圓成實] 記録の種子2 | 群「", prompt)       # 群の見出しの代表は出る
         self.assertEqual(debug["related_ids"], [1])
         self.assertEqual(debug["group_rep_ids"], [2])
 
@@ -324,12 +324,12 @@ class TestConsolidationReview(_StateCase):
     def test_b_group_rep_is_located_by_identity_with_duplicate_ids(self):
         eng = self.write([
             _seed(5, ["zz"], content="単独"),
-            _seed(5, ["a", "b"], content="成員"),
-            _seed(6, ["a", "b"], content="仲間"),
+            _seed(5, ["a", "b"], content="同じ群の記録の成員"),
+            _seed(6, ["a", "b"], content="同じ群の記録の仲間"),
         ])
         v = _view(eng.alaya, ["なし"])
         self.assertEqual(len(v["groups"]), 1)
-        self.assertEqual(v["groups"][0]["rep"]["content"], "成員")
+        self.assertEqual(v["groups"][0]["rep"]["content"], "同じ群の記録の成員")
 
     def test_c_multi_project_window_and_global_only(self):
         eng = self.write([

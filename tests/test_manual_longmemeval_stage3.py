@@ -383,16 +383,15 @@ class TestWriteSide(_EngineBase):
         self.assertEqual(out["class"], "superseded_in_place")
         self.assertEqual(out["old_seed_ids"], out["new_seed_ids"])
 
-    def test_merged_keeps_old_content(self):
+    def test_reinforce_keeps_old_content_beside_the_new_seed(self):
         def script(engine):
             return [self._old_new(),
                     (NEW_SENTENCE, lambda: [_prop("決定", "5K best 25:50", NEW_SENTENCE, ["5K", "personal"],
                                                   action="reinforce", target_id=_old_id(engine))])]
         _, _, seeds, _, out = self.measure(script)
-        self.assertEqual(len(seeds), 1)
-        self.assertEqual(seeds[0]["content"], "5K best 27:12")
-        self.assertEqual(out["class"], "merged")
-        self.assertIs(out["content_from_new"], False)
+        # 名指しの強化は相手を書き換えない (spec 2026-12-23-one-saying-one-seed-impl §3)。測り手は生の行を見るので両方が生きている
+        self.assertEqual([s["content"] for s in seeds], ["5K best 27:12", "5K best 25:50"])
+        self.assertEqual(out["class"], "both_live")
 
     def test_both_live_split_shown_llm_new(self):
         script = lambda engine: [self._old_new(),

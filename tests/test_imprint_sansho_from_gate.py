@@ -95,7 +95,7 @@ def _scene_user_span_seed_then_assistant_only(store, imprint):
 
 
 def _scene_merge_similar(store, imprint):
-    # 類似度併合 (段 9): 同じ内容の 2 回目の new は既存の種子を強める。
+    # 類似の門 (段 9): 同じ内容の 2 回目の new は、最良が生きた種子なので併合せず次の段へ進む。
     imprint([T("猫は外に出す", "")], _prop([("user", "猫は外に出す")], content="猫は外に出す", conds=("猫", "外")))
     imprint([T("猫は外に出す", "")], _prop([("user", "猫は外に出す")], content="猫は外に出す", conds=("猫", "外")))
 
@@ -314,14 +314,20 @@ class TestImprintSanshoComesFromTheGate(unittest.TestCase):
                         self.assertIn(result["decision"], _RECORD_ONLY_DECISIONS)
                     self.assertEqual(row["decision"], result["decision"])
                     if result["seed"] is not None:
-                        self.assertEqual(result["seed"]["sansho"], last["decision"])
+                        # 組の写しの身分は代表のもの。書いた行 (記録行の seed_id) の身分が、この呼び出しのゲートの出力
+                        written = row["seed_id"] if "same_as" in result else result["seed"]["id"]
+                        stored = {s["id"]: s for s in store.list_seeds()}[written]
+                        self.assertEqual(stored["sansho"], last["decision"])
+                        if "same_as" not in result:
+                            self.assertEqual(result["seed"]["sansho"], last["decision"])
                     if "quarantine_entry" in result:
                         self.assertEqual(result["quarantine_entry"]["sansho"], last["decision"])
                         self.assertEqual(last["decision"], "遍計所執")
                 # 書かれた種子の身分は、それを書いた呼び出しの最後のゲートの出力 (最後の呼び出しが種子を書いたとき)。
                 result, gates = calls[-1]
                 if result["seed"] is not None:
-                    live = [s for s in store.list_seeds() if s["id"] == result["seed"]["id"]]
+                    written = log[-1]["seed_id"] if "same_as" in result else result["seed"]["id"]
+                    live = [s for s in store.list_seeds() if s["id"] == written]
                     self.assertEqual([s["sansho"] for s in live], [gates[-1]["decision"]])
                 for entry in store.state["quarantine"]:
                     self.assertEqual(entry["sansho"], "遍計所執")
@@ -362,23 +368,24 @@ class TestImprintSanshoComesFromTheGate(unittest.TestCase):
         return calls[-1][0], store
 
     def test_self_reported_sansho_does_not_change_settled_match(self):
-        # SC' (段 10)。場面がその段に届いていること (settled_match) と、自称を 3 通りに替えても観測が変わらないこと。
+        # SC' (段 10)。場面がその段に届いていること (利用者の言が在るので #1 との復唱の組) と、自称を 3 通りに替えても観測が変わらないこと。
         r, _ = self._first_result(_scene_settled_match)
-        self.assertEqual(r.get("settled_match"), 1, r)
+        self.assertEqual((r.get("same_as"), r.get("same_as_echo")), (1, True), r)
+        self.assertIn("と同じ内容の 依他起 の提案", r["reason"])
         self.assertEqual(r["sansho"], "依他起")
         base = self._observed(*self._run(_scene_settled_match))
         for claim in (("圓成實", "user"), ("依他起", "assistant"), ("遍計所執", "user")):
             with self.subTest(claim=claim):
                 self.assertEqual(self._observed(*self._run(_scene_settled_match, claim)), base)
                 r, _ = self._first_result(_scene_settled_match, claim)
-                self.assertEqual(r.get("settled_match"), 1, r)
+                self.assertEqual((r.get("same_as"), r.get("same_as_echo")), (1, True), r)
 
     def test_other_gates_reach_their_stage_and_ignore_the_self_report(self):
         # 場面ごとに、届く段の印 (結果の鍵・理由の文) と、自称を替えても観測が変わらないこと。印が無ければ、その場面は何も決めない。
         stages = (
-            (_scene_echo_match, "echo_match", "EC2'"),
-            (_scene_echo_match_two_injected, "echo_match", "EC2'"),
-            (_scene_request_echo_new, "echo_match", "別に植えない"),
+            (_scene_echo_match, "same_as", "EC2'"),
+            (_scene_echo_match_two_injected, "same_as", "EC2'"),
+            (_scene_request_echo_new, "same_as", "だけが言う復唱"),
             (_scene_withdrawn_match, "withdrawn_match", "取り下げ中の種子"),
             (_scene_resume_point_special, None, "読み替える"),
         )
@@ -393,12 +400,12 @@ class TestImprintSanshoComesFromTheGate(unittest.TestCase):
                     with self.subTest(claim=claim):
                         self.assertEqual(self._observed(*self._run(scene, claim)), base)
 
-    def test_echo_match_picks_smallest_id_among_default_hits(self):
-        # EC2' の 2 語規則で当たる注入済みの種子が 2 つあるとき、id の小さい方が echo_match (alaya.py の `_match_echo` の `min(default_hits`)。
+    def test_echo_guard_picks_smallest_id_among_default_hits(self):
+        # EC2' の 2 語規則で当たる注入済みの種子が 2 つあるとき、id の小さい方が相手 (alaya.py の `_match_echo` の `min(default_hits`)。
         r, store = self._first_result(_scene_echo_match_two_injected)
-        self.assertEqual([s["id"] for s in store.list_seeds()], [1, 2])
-        self.assertEqual(r["echo_match"], 1)
-        self.assertEqual(store.list_imprint_log()[-1]["seed_id"], 1)
+        self.assertEqual([s["id"] for s in store.list_seeds()], [1, 2, 3])
+        self.assertEqual(r["same_as"], 1)
+        self.assertEqual(store.list_imprint_log()[-1]["seed_id"], 3)
 
 
 class TestEchoGuardOnEmptyOrMissingTurnIndex(unittest.TestCase):
@@ -500,7 +507,9 @@ class TestImprintSanshoOnRandomScenes(unittest.TestCase):
                     if result["decision"] != last["decision"]:
                         ok = ok and result["decision"] in _RECORD_ONLY_DECISIONS
                     if result.get("seed") is not None:
-                        ok = ok and result["seed"]["sansho"] == last["decision"]
+                        # 組の写しの身分は代表のもの。書いた行 (記録行の seed_id) の身分を見る
+                        written = row["seed_id"] if "same_as" in result else result["seed"]["id"]
+                        ok = ok and [s["sansho"] for s in store.list_seeds() if s["id"] == written] == [last["decision"]]
                     if "quarantine_entry" in result:
                         ok = ok and result["quarantine_entry"]["sansho"] == last["decision"]
                     checked[0] += 1

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from raiya import alaya  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_echo_group, assert_passed_ungrouped  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 
 PROJ = "/home/dev/raiya"
@@ -65,11 +66,10 @@ class TestTargetIdEcho(_Base):
         assist = "確認: 設定ファイルは config に置くのではなく別の場所の話です"
         r = self._propose(assist, ["設定ファイル", "別の場所"], action="reinforce", target_id=self.sid,
                           injected_by_turn={0: {self.sid}})
-        self.assertIsNone(r["seed"])
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 1)
         self.assertIn("target_id #%d" % self.sid, r["reason"])
         self.assertIn("縁共有 1 語", r["reason"])
-        self.assertEqual(self.n_seeds(), 2)
+        self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), 2)
         self.assertEqual(self.strength(self.sid), 1)
         self.assertIn("縁共有 1 語", self.store.list_imprint_log()[-1]["reason"])
 
@@ -77,9 +77,9 @@ class TestTargetIdEcho(_Base):
         assist = "確認: 設定ファイルは config に置くのではなく別の場所の話です"
         r = self._propose(assist, ["設定ファイル", "別の場所"], action="supersede", target_id=self.sid,
                           injected_by_turn={0: {self.sid}})
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 1)
         self.assertIn("縁共有 1 語", r["reason"])
-        self.assertEqual(self.n_seeds(), 2)
+        self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), 2)
 
     def test_x29_shape_decision_seed_demoted_to_disposition(self):
         # 注入済みの 決定 (縁 3) への reinforce。提案は 性向 (縁 2、共有 1)。
@@ -94,17 +94,16 @@ class TestTargetIdEcho(_Base):
         assist = "確認: 設定ファイルは config に触れず、補足の話だけです"
         r = self._propose(assist, ["設定ファイル", "補足"], kind="性向", action="reinforce", target_id=dec,
                           injected_by_turn={0: {dec}})
-        self.assertIsNone(r["seed"])
-        self.assertEqual(r["echo_match"], dec)
-        self.assertIn("target_id #%d" % dec, r["reason"])
+        # 補足 は相手の縁にも本文にも無い = 記録のみにせず植える (spec 2026-12-23-one-saying-one-seed-impl §9.13)。相手の強さは変わらない
+        assert_passed_ungrouped(self, r, dec)
         self.assertEqual(self.strength(dec), 1)
 
     def test_one_word_via_cond_key(self):
         sid2 = self._plant("設定は configs/ に置く。資料も同じ。", ["configs", "設定", "資料"], "設定は configs/ に置く", "所在")
         assist = "確認: configs/ の話で、別の話題 を扱います"
         r = self._propose(assist, ["configs/", "別の話題"], action="reinforce", target_id=sid2,
-                          injected_by_turn={0: {sid2}})
-        self.assertEqual(r["echo_match"], sid2)
+                          injected_by_turn={0: {sid2}}, content="設定は configs/ に置く")
+        assert_echo_group(self, self.store, r, sid2, 1)
         self.assertIn("縁共有 1 語", r["reason"])
 
     def test_no_partial_match_config_vs_configs(self):
@@ -162,7 +161,8 @@ class TestTargetIdEcho(_Base):
         assist = "確認: 設定ファイルは config に置くのではなく別の場所の話です"
         r = self._propose(assist, ["設定ファイル", "config"], action="reinforce", target_id=self.sid,
                           injected_by_turn={0: {self.sid}})
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 1)
+        self.assertIn("(縁共有)", r["reason"])
         self.assertNotIn("縁共有 1 語", r["reason"])
 
 
@@ -202,8 +202,8 @@ class TestTargetIdEchoGuards(_Base):
         # target (sid, 小さい id) は 1 語共有、other は 2 語共有 → other が hit、従来の注記
         self.store.state["seeds"][1]["conditions"] = ["設定ファイル", "別の場所", "資料"]
         r = self._propose(self.ASSIST, self.CONDS, action="reinforce", target_id=self.sid,
-                          injected_by_turn={0: {self.sid, self.other}})
-        self.assertEqual(r["echo_match"], self.other)
+                          injected_by_turn={0: {self.sid, self.other}}, content="別件は docs/ にまとめる")
+        assert_echo_group(self, self.store, r, self.other, 1)
         self.assertNotIn("縁共有 1 語", r["reason"])
         self.assertNotIn("target_id #", r["reason"])
 

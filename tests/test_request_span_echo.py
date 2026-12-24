@@ -14,6 +14,7 @@ os.environ["RAIYA_CONFIG"] = ""
 
 from raiya import alaya, sansho  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
+from tests._same_as import assert_no_record_rule, assert_echo_group, assert_grouped, assert_planted_apart  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 
 P = "/proj"
@@ -98,56 +99,58 @@ class _Base(unittest.TestCase):
 
 
 class TestRequestEchoReinforce(_Base):
-    def test_request_echo_reinforce_is_record_only(self):  # 例 1
+    def test_request_echo_reinforce_is_not_counted(self):  # 例 1
         r = self._run(REQ1, ECHO1, self._prop(REQ1, ECHO1, ["検査用のログ", "30日"], sid=self.sid))
-        self.assertEqual(r["echo_match"], self.sid)
-        self.assertIsNone(r["seed"])
-        self.assertIsNone(r["is_new"])
+        assert_echo_group(self, self.store, r, self.sid, 2)
         self.assertIn("R':", r["reason"])
         self.assertIn("30日", r["reason"])
         self.assertEqual(self.strength(), 2)
-        self.assertEqual(len(self.store.list_seeds()), 1)
+        self.assertEqual(len(alaya.current_seeds(self.store.state["seeds"])), 1)
         self.assertTrue(alaya.approval_only(self.store.get_by_ids([self.sid])[0]))
-        self.assertEqual(self.store.list_imprint_log()[-1]["seed_id"], self.sid)
+        self.assertEqual(self.store.list_imprint_log()[-1]["seed_id"], self.store.state["seeds"][-1]["id"])
 
-    def test_request_echo_one_shared_condition_is_record_only(self):  # 例 2
-        store, sid = self._plant(EX2)
-        p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content="夜間バッチは実行時刻を3時にする決定を採用。", sid=sid)
-        r = self._run(REQ2, ECHO2, p, store=store, sid=sid)
-        self.assertEqual(r["echo_match"], sid)
-        self.assertIn("3 時", r["reason"])
-        self.assertIn("user の span は値を言っていない", r["reason"])
-        self.assertEqual(len(store.list_seeds()), 1)
-        self.assertEqual(self.strength(store, sid), 2)
+    def test_request_echo_one_shared_condition_is_not_counted(self):  # 例 2
+        for content, like in ((EX2["content"], True), ("夜間バッチは実行時刻を3時にする決定を採用。", False)):
+            with self.subTest(content=content):
+                store, sid = self._plant(EX2)
+                p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content=content, sid=sid)
+                r = self._run(REQ2, ECHO2, p, store=store, sid=sid)
+                if like:
+                    assert_echo_group(self, store, r, sid, 2)
+                    self.assertIn("3 時", r["reason"])
+                    self.assertIn("user の span は値を言っていない", r["reason"])
+                else:   # 本文が似ない提案は捨てずに別の種子にする。S は強まらない
+                    assert_planted_apart(self, r)
+                    self.assertIn("似ていないので記録のみにしない (#{})".format(sid), r["reason"])
+                self.assertEqual(self.strength(store, sid), 2)
 
-    def test_value_in_question_only_is_record_only(self):
+    def test_value_in_question_only_is_not_counted(self):
         user = "検査用のログの保存期間 について。30日だっけ？"
         asst = "はい、検査用のログの保存期間は30日です。"
         r = self._run(user, asst, self._prop(user, asst, ["検査用のログ", "30日"], sid=self.sid))
         self.assertEqual(r["kind"], "決定")
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 2)
         self.assertIn("R':", r["reason"])
 
-    def test_reconfirm_without_value_is_record_only(self):  # §3.6 の受け入れる取りこぼし
+    def test_reconfirm_without_value_is_not_counted(self):  # §3.6 の受け入れる取りこぼし
         user = "検査用のログは前のとおりで進めて。"
         asst = "検査用のログの保存期間は30日のままで進めます。"
         r = self._run(user, asst, self._prop(user, asst, ["検査用のログ", "30日"], sid=self.sid))
-        self.assertEqual(r["echo_match"], self.sid)
+        assert_echo_group(self, self.store, r, self.sid, 2)
         self.assertEqual(self.strength(), 2)
 
-    def test_merge_path_is_record_only(self):
+    def test_merge_path_is_not_counted(self):
         r = self._run(REQ1, ECHO1, self._prop(REQ1, ECHO1, ["検査用のログ", "30日"], content=EX1["content"], action="new"))
-        self.assertEqual(r["echo_match"], self.sid)
-        self.assertEqual(len(self.store.list_seeds()), 1)
+        assert_echo_group(self, self.store, r, self.sid, 2)
+        self.assertEqual(len(alaya.current_seeds(self.store.state["seeds"])), 1)
         self.assertEqual(self.strength(), 2)
 
     def test_user_restates_value_reinforces(self):
         user = "検査用のログの保存期間は30日で行く。"
         asst = "検査用のログは30日で進めます。"
         r = self._run(user, asst, self._prop(user, asst, ["検査用のログ", "30日"], sid=self.sid))
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(self.strength(), 3)
-        self.assertNotIn("echo_match", r)
+        assert_grouped(self, self.store, r, self.sid, 3)
+        self.assertNotIn("記録のみ", r["reason"])
 
     def test_partial_coverage_reinforces(self):  # e2、本番 648 型
         ex = dict(before="公開の手順を決めたい", rec="**推奨: 案2（履歴整理・公開・動作確認）**",
@@ -156,33 +159,32 @@ class TestRequestEchoReinforce(_Base):
         user, asst = "リポジトリを公開にして", "履歴を消してから公開しました"
         p = self._prop(user, asst, ["履歴", "公開"], content="履歴を消して公開する。", sid=sid)
         r = self._run(user, asst, p, store=store, sid=sid)
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_planted_apart(self, r)   # 本文が似ないので組にもならない
+        self.assertNotIn("記録のみ", r["reason"])
 
     def test_user_brings_new_condition_reinforces(self):  # e4、本番 536 型
         user = "検査用のログの保存期間は延長しない。監査用は別にする。"
         asst = "検査用ログの保存期間は30日のままです。"
         p = self._prop(user, asst, ["検査用のログ", "30日", "監査用"], sid=self.sid)
         r = self._run(user, asst, p)
-        self.assertNotIn("echo_match", r, r["reason"])
+        assert_no_record_rule(self, r)
 
     def test_not_injected_reinforces(self):
         for injected in (None, {}, {0: {999}, 1: {999}}):
             with self.subTest(injected=injected):
                 self.setUp()
                 r = self._run(REQ1, ECHO1, self._prop(REQ1, ECHO1, ["検査用のログ", "30日"], sid=self.sid), injected=injected)
-                self.assertTrue(r.get("reinforced"), r["reason"])
-                self.assertEqual(self.strength(), 3)
+                assert_grouped(self, self.store, r, self.sid, 3)
 
     def test_injected_only_at_user_turn_reinforces(self):
         w = [_turn(REQ1, "了解", 4), _turn("続き", ECHO1, 5)]
         r = self._run(REQ1, ECHO1, self._prop(REQ1, ECHO1, ["検査用のログ", "30日"], sid=self.sid),
                       injected={0: {self.sid}}, window=w)
-        self.assertNotIn("echo_match", r, r["reason"])
+        assert_no_record_rule(self, r)
 
     def test_replacement_for_is_excluded(self):
         r = self._run(REQ1, ECHO1, self._prop(REQ1, ECHO1, ["検査用のログ", "30日"], sid=self.sid), replacement_for=99)
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_approval_pair_proposal_keeps_r_note(self):
         store, sid = self._plant(EX2)
@@ -190,7 +192,7 @@ class TestRequestEchoReinforce(_Base):
              "action": "reinforce", "target_id": sid,
              "evidence": [{"source": "assistant", "span": ECHO2}, {"source": "user", "span": "GO"}]}
         r = self._run(REQ2, ECHO2, p, store=store, sid=sid)
-        self.assertEqual(r["echo_match"], sid)
+        assert_echo_group(self, store, r, sid, 2)
         self.assertIn("R:", r["reason"])
         self.assertNotIn("R':", r["reason"])
 
@@ -240,15 +242,15 @@ class TestRequestEchoReinforce(_Base):
         asst = ECHO1 + "リトライは 3 回にします。"
         p = self._prop(user, asst, ["検査用のログ", "30日", "リトライ"], sid=self.sid)
         r = self._run(user, asst, p)
-        self.assertTrue(r["reinforced"], r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_grouped(self, self.store, r, self.sid, 3)
+        self.assertNotIn("記録のみ", r["reason"])
 
-    def test_added_jp_value_echoed_by_answer_is_record_only(self):  # §3.7 (d) の残り
+    def test_added_jp_value_echoed_by_answer_is_not_counted(self):  # §3.7 (d) の残り
         user = REQ1 + "あとリトライは毎回通知に。"
         asst = ECHO1 + "リトライは毎回通知にします。"
         p = self._prop(user, asst, ["検査用のログ", "30日", "通知"], sid=self.sid)
         r = self._run(user, asst, p)
-        self.assertEqual(r["echo_match"], self.sid, r["reason"])
+        assert_echo_group(self, self.store, r, self.sid, 2)
 
     # --- 検収の重い 1: 値の交代は止めない (§8) ---
     def test_value_change_reinforce_misaction(self):
@@ -260,7 +262,7 @@ class TestRequestEchoReinforce(_Base):
             with self.subTest(conds=conds):
                 store, sid = self._plant(ex)
                 r = self._run(user, asst, self._prop(user, asst, conds, content=content, sid=sid), store=store, sid=sid)
-                self.assertNotIn("echo_match", r, r["reason"])
+                assert_no_record_rule(self, r)
                 self.assertIs(r["is_new"], True, r["reason"])
                 self.assertEqual(len(store.list_seeds()), 2)
 
@@ -295,22 +297,24 @@ class TestRequestEchoReinforce(_Base):
         asst = "検査用のログの集計は日次とする、というのが決定です。"
         p = self._prop(user, asst, ["検査用のログ", "日次"], content="検査用のログの集計は日次を採用。", sid=sid)
         r = self._run(user, asst, p, store=store, sid=sid)
-        self.assertTrue(r["reinforced"], r["reason"])
+        assert_grouped(self, store, r, sid, 3)
         self.assertNotIn("R':", r["reason"])
 
-    def test_ascii_to_jp_value_change_old_in_content_is_record_only(self):  # L2 の固定 (受け入れる取りこぼし)
+    def test_ascii_to_jp_value_change_old_in_content_is_planted_apart(self):  # L2。本文が似ないので捨てない (§3 の 3)
         store, sid = self._plant(EX2)
         user, asst = "検査用の夜間バッチの実行時刻は夕方にして。", "夜間バッチは 3 時から夕方に変えます。"
         p = self._prop(user, asst, ["夜間バッチ", "夕方"], content="夜間バッチの実行時刻を 3 時から夕方に変更。", action="new")
         r = self._run(user, asst, p, store=store, sid=sid)
-        self.assertEqual(r["echo_match"], sid, r["reason"])
+        assert_planted_apart(self, r)
+        self.assertIn("似ていないので記録のみにしない (#{})".format(sid), r["reason"])
+        self.assertEqual(self.strength(store, sid), 2)
 
     def test_ascii_to_jp_value_change_reinforce_planted(self):  # e5 だけで外れる形 (e6 は共有する連が無く立たない)
         store, sid = self._plant(EX2)
         user, asst = "検査用の夜間バッチの実行時刻は夕方にして。", "夜間バッチは 3 時から夕方に変えます。"
         p = self._prop(user, asst, ["夜間バッチ", "夕方"], content="夜間バッチは夕方を採用。", sid=sid)
         r = self._run(user, asst, p, store=store, sid=sid)
-        self.assertNotIn("echo_match", r, r["reason"])
+        assert_no_record_rule(self, r)
         self.assertIs(r["is_new"], True, r["reason"])
 
     # --- 再検収 中-1 / §8.10: e6 の S の側は縁の連だけ ---
@@ -328,7 +332,7 @@ class TestRequestEchoReinforce(_Base):
                 store, sid = self._plant(ex)
                 r = self._run(user, asst, self._prop(user, asst, conds, content=content, action="new"), store=store, sid=sid)
                 self.assertIs(r["is_new"], True, r["reason"])
-                self.assertNotIn("echo_match", r)
+                assert_no_record_rule(self, r)
                 self.assertEqual(len(store.list_seeds()), 2)
 
     def test_request_names_content_only_token_not_caught(self):  # L6 の固定 (受け入れる取りこぼし)
@@ -338,7 +342,7 @@ class TestRequestEchoReinforce(_Base):
         asst = "検査用のログの保存期間は案2 の30日です。"
         r = self._run(user, asst, self._prop(user, asst, ["検査用のログ", "30日"], action="new"), store=store, sid=sid)
         self.assertNotIn("R':", r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def _value_change_ex2(self, user):
         store, sid = self._plant(EX2)
@@ -386,7 +390,7 @@ class TestRequestEchoReinforce(_Base):
             with self.subTest(name):
                 r, store, _ = self._case(ex, user, asst, conds, content, reinforce)
                 self.assertIs(r["is_new"], True, r["reason"])
-                self.assertNotIn("echo_match", r)
+                assert_no_record_rule(self, r)
                 self.assertEqual(len(store.list_seeds()), 2)
 
     def test_value_change_unit_only_planted(self):  # C1 (30日 -> 30分)
@@ -413,18 +417,18 @@ class TestRequestEchoReinforce(_Base):
                 self.assertIs(r["is_new"], True, r["reason"])
                 self.assertEqual(len(store.list_seeds()), 2)
 
-    def test_request_number_outside_conditions_is_record_only(self):  # X1 (assistant 側も塗る)
+    def test_request_number_outside_conditions_is_not_counted(self):  # X1 (assistant 側も塗る)
         user = "検査用のログの保存期間 について、いまの決定を 30 字以内で復唱して。"
-        r, _, sid = self._case(EX1, user, ECHO1, ["検査用のログ", "30日"], None, reinforce=True)
-        self.assertEqual(r["echo_match"], sid)
+        r, store, sid = self._case(EX1, user, ECHO1, ["検査用のログ", "30日"], None, reinforce=True)
+        assert_echo_group(self, store, r, sid, 2)
         self.assertIn("R':", r["reason"])
 
     def test_request_and_answer_share_number_outside_conditions_not_caught(self):  # L3' の固定 (C16・受け入れる取りこぼし)
         user = "検査用のログの保存期間 について、いまの決定を 30 字以内で復唱して。"
         asst = "30 字以内で言うと、検査用ログの保存期間は30日です。"
-        r, _, _ = self._case(EX1, user, asst, ["検査用のログ", "30日"], None, reinforce=True)
-        self.assertTrue(r["reinforced"], r["reason"])
-        self.assertNotIn("echo_match", r)
+        r, store, sid = self._case(EX1, user, asst, ["検査用のログ", "30日"], None, reinforce=True)
+        assert_grouped(self, store, r, sid, 3)
+        self.assertNotIn("記録のみ", r["reason"])
 
     def test_e6_casefold_assistant_side(self):  # C9' (軽い 3)
         r, store, _ = self._case(API, "api は v3 にして。", "API を V2 から V3 に上げます。", ["api", "v3"], "api を v2 から v3 に変更。")
@@ -460,18 +464,18 @@ class TestRequestEchoReinforce(_Base):
                 self.assertIs(r["is_new"], True, r["reason"])
                 self.assertEqual(len(store.list_seeds()), 2)
 
-    def test_digit_only_condition_request_echo_is_record_only(self):  # 数字だけの縁の種子への普通の復唱の請は止める
+    def test_digit_only_condition_request_echo_is_not_counted(self):  # 数字だけの縁の種子への普通の復唱の請は止める
         user = "リトライの回数 について、いまの決定を復唱して。"
         asst = "リトライは 3 回です。"
-        r, _, sid = self._case(RETRY, user, asst, ["リトライ", "3"], "リトライは 3 回を採用。", reinforce=True)
-        self.assertEqual(r["echo_match"], sid, r["reason"])
+        r, store, sid = self._case(RETRY, user, asst, ["リトライ", "3"], "リトライは 3 回を採用。", reinforce=True)
+        assert_echo_group(self, store, r, sid, 2)
 
     def test_digit_only_condition_said_by_both_not_caught(self):  # L11 の固定 (受け入れる取りこぼし)
         user = "リトライ について、いまの決定を 3 行で復唱して。"
         asst = "3 行で言うと、リトライは 3 回です。"
         r, _, _ = self._case(RETRY, user, asst, ["リトライ", "3"], "リトライは 3 回を採用。", reinforce=True)
         self.assertTrue(r["reinforced"], r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_digit_only_condition_named_by_user_with_other_value_reinforces(self):  # e8 は数字だけの縁も見る (軽い 3)
         user = "リトライは 3 回のままで。間隔 はどうなってる？"
@@ -483,9 +487,9 @@ class TestRequestEchoReinforce(_Base):
     def test_e6_masks_user_side(self):  # user 側の塗り (軽い 4): 利用者が縁を問いの文で言い、答えが数字を縁の外でも言う
         user = "検査用のログの保存期間 の件。30日だっけ？"
         asst = "30 字以内で言うと、検査用のログの保存期間は30日です。"
-        r, _, sid = self._case(EX1, user, asst, ["検査用のログ", "30日"], None, reinforce=True)
+        r, store, sid = self._case(EX1, user, asst, ["検査用のログ", "30日"], None, reinforce=True)
         self.assertEqual(r["kind"], "決定")
-        self.assertEqual(r["echo_match"], sid, r["reason"])
+        assert_echo_group(self, store, r, sid, 2)
 
     # --- §8.12 e8: 数字を含む S の縁が利用者の言に出ていれば止めない ---
     def test_two_valued_seed_value_named_by_user_reinforces(self):  # L8a・L8b (HEAD と同じ = S への reinforce)
@@ -494,36 +498,36 @@ class TestRequestEchoReinforce(_Base):
         for name, reinforce in (("L8a new", False), ("L8b reinforce", True)):
             with self.subTest(name):
                 r, store, _ = self._case(TWO, user, asst, ["検査用のログ", "60日"], "検査用のログの保存期間を30日から60日に変更。", reinforce)
-                self.assertTrue(r["reinforced"], r["reason"])
-                self.assertNotIn("R':", r["reason"])
-                self.assertEqual(len(store.list_seeds()), 1)
+                assert_planted_apart(self, r)   # 本文が似ないので組にもならない
+                self.assertNotIn("記録のみ", r["reason"])
+                self.assertEqual(len(store.list_seeds()), 2)
 
-    def test_english_topic_request_echo_is_record_only(self):  # PYQ・PYQ2 (数字を含まない題 python は e8 の対象外)
+    def test_english_topic_request_echo_is_not_counted(self):  # PYQ・PYQ2 (数字を含まない題 python は e8 の対象外)
         asst = "python は 3.11 を採用、というのがいまの決定です。"
         for name, user, reinforce in (("PYQ", "python は何だっけ、復唱して。", True),
                                       ("PYQ2", "python の版 について、いまの決定を復唱して。", False)):
             with self.subTest(name):
-                r, _, sid = self._case(PY, user, asst, ["python", "3.11"], "python は 3.11 を採用。", reinforce)
-                self.assertEqual(r["echo_match"], sid, r["reason"])
+                r, store, sid = self._case(PY, user, asst, ["python", "3.11"], "python は 3.11 を採用。", reinforce)
+                assert_echo_group(self, store, r, sid, 2)
 
-    def test_two_valued_seed_request_echo_is_record_only(self):  # TWOQ
+    def test_two_valued_seed_request_echo_is_not_counted(self):  # TWOQ
         user = "検査用のログの保存期間 について、いまの決定を復唱して。"
         asst = "検査用ログの保存期間は30日、延長の上限は60日です。"
-        r, _, sid = self._case(TWO, user, asst, ["検査用のログ", "30日"], "検査用ログの保存期間は30日、延長の上限は60日を採用。", reinforce=True)
-        self.assertEqual(r["echo_match"], sid, r["reason"])
+        r, store, sid = self._case(TWO, user, asst, ["検査用のログ", "30日"], "検査用ログの保存期間は30日、延長の上限は60日を採用。", reinforce=True)
+        assert_echo_group(self, store, r, sid, 2)
 
     def test_digit_topic_request_not_caught(self):  # S3Q (L10 の固定・受け入れる取りこぼし)
         user = "s3 のログの保存期間 について、いまの決定を復唱して。"
         asst = "s3 のログの保存期間は30日です。"
         r, _, _ = self._case(S3K, user, asst, ["s3", "30日"], "s3 のログの保存期間は30日を採用。", reinforce=True)
         self.assertTrue(r["reinforced"], r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
     def test_answer_repeats_request_number_not_caught(self):  # L3
         asst = "1 文で言うと、検査用ログの保存期間は30日です。"
         r = self._run(REQ1, asst, self._prop(REQ1, asst, ["検査用のログ", "30日"], sid=self.sid))
         self.assertTrue(r["reinforced"], r["reason"])
-        self.assertNotIn("echo_match", r)
+        assert_no_record_rule(self, r)
 
 
 class TestRequestEchoNew(_Base):
@@ -534,19 +538,19 @@ class TestRequestEchoNew(_Base):
     def _r2(self, proposal, **kw):
         return self._run(REQ2, ECHO2, proposal, store=self.store2, sid=self.sid2, **kw)
 
-    def test_new_action_request_echo_not_planted(self):
-        p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content="夜間バッチは実行時刻を3時にする決定を採用。", action="new")
+    def test_new_action_request_echo_is_not_counted(self):
+        p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content=EX2["content"], action="new")
         r = self._r2(p)
-        self.assertEqual(r["echo_match"], self.sid2)
+        assert_echo_group(self, self.store2, r, self.sid2, 2)
         self.assertIn("R':", r["reason"])
-        self.assertEqual(len(self.store2.list_seeds()), 1)
+        self.assertEqual(len(alaya.current_seeds(self.store2.state["seeds"])), 1)
 
-    def test_supersede_fallback_not_planted(self):
-        p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content="夜間バッチは実行時刻を3時にする決定を採用。",
+    def test_supersede_fallback_is_not_counted(self):
+        p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content=EX2["content"],
                        action="supersede", target_id=999)
         r = self._r2(p)
-        self.assertEqual(r["echo_match"], self.sid2)
-        self.assertEqual(len(self.store2.list_seeds()), 1)
+        assert_echo_group(self, self.store2, r, self.sid2, 2)
+        self.assertEqual(len(alaya.current_seeds(self.store2.state["seeds"])), 1)
 
     def test_value_change_planted(self):  # e5
         user, asst = "検査用の夜間バッチの実行時刻は 4 時にして。", "夜間バッチは 3 時から 4 時に変えます。"
@@ -570,7 +574,7 @@ class TestRequestEchoNew(_Base):
         store.begin_new_life()
         p = self._prop(REQ2, ECHO2, ["夜間バッチ", "実行時刻"], content="夜間バッチは実行時刻を3時にする決定を採用。", action="new")
         r = self._run(REQ2, ECHO2, p, store=store, sid=sid)
-        self.assertNotIn("echo_match", r, r["reason"])
+        assert_no_record_rule(self, r)
         self.assertIs(r["is_new"], True)
 
     def _new2(self):

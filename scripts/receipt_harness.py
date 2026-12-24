@@ -342,7 +342,8 @@ def run_deterministic_harness(alaya_path=None, imprint_log_path=None):
     r_recall_b = store.imprint(_RECALL_ITEMS[1].turn, _RECALL_ITEMS[1].proposal)
     store.imprint(_RECALL_ITEMS[2].turn, _RECALL_ITEMS[2].proposal)
 
-    expected_ids = {r_a["seed"]["id"], r_recall_b["seed"]["id"]}
+    # 類似の併合はしない (一つの言から一つの種) ので、犬と音楽の往復はそれぞれ自分の種子になる
+    expected_ids = {r_a["seed"]["id"], r_b["seed"]["id"], r_recall_a["seed"]["id"], r_recall_b["seed"]["id"]}
     fired = store.germinate(_RECALL_QUERY)
     store.commit()  # standalone のストア: 動詞途中の暗黙の書込みは無いので、明示的に DB へ書く
     fired_ids = {s["id"] for s in fired}
@@ -847,20 +848,26 @@ def run_twin_match_harness():
         return got
 
     _case("merge_into_shadowed_twin_is_matched", shadowed, lambda d: _norm(_run(d, _pair())))
-    _case("no_e_means_ordinary_reinforce", reinforced, lambda d: _norm(_run(d, _pair(with_e=False))))
+    # 名指しの強化は相手を書き換えず組の種子を足す (一つの言から一つの種 §3)。双子として隠されない H はこの道に進む
+    named = {"action": "reinforce", "target_id": 2}
+    grouped = dict(reinforced, is_new=True, seed_id=3, seeds=2, h_strength=2, h_evidences=0)
+
+    _case("no_e_means_ordinary_reinforce", grouped, lambda d: _norm(_run(d, _pair(with_e=False), named)))
     _case("explicit_reinforce_target_twin_is_matched", shadowed,
           lambda d: _norm(_run(d, _pair(), {"action": "reinforce", "target_id": 2})))
     _case("supersede_target_twin_goes_through",
           dict(reinforced, decision="依他起", seed="present", seeds=2, h_strength=2, superseded=True),
           lambda d: _norm(_run(d, _pair(), {"action": "supersede", "target_id": 2})))
-    _case("withdrawn_e_no_longer_shadows", dict(reinforced, seeds=2),
-          lambda d: _norm(_run(d, _pair(), withdraw_e=True)))
+    _case("withdrawn_e_no_longer_shadows", dict(grouped, seeds=3),
+          lambda d: _norm(_run(d, _pair(), named, withdraw_e=True)))
     matched = sum(1 for it in items if it["expected"] == it["got"])
     return {"件数": len(items), "一致": matched, "詳細": items}
 
 
 LAYERED_ABSENT_ROOT = "/nonexistent-raiya-xyz"   # 在り得ない root (休眠の「無い」側を決定論にする)
 LAYERED_PRESENT_PATH = "/usr/bin"                # どの Linux にも在る (休眠しない側)
+# 群は本文が似る員だけを畳むので、path だけが違う所在の種子には長い共通の前置きを付ける
+LAYERED_PLACE_PREFIX = "このプロジェクトの設計資料の置き場を書き留めている記録で、探すときは当面ここを最初に見る。"
 
 
 def _ly_groups(seeds):
@@ -927,7 +934,9 @@ def run_layered_harness():
     def _item(label, expected, got):
         items.append({"label": label, "expected": expected, "got": got})
 
-    s = _wd_seed
+    def s(seed_id, conditions, content=None, **kw):
+        # 群は本文が似る員だけを畳む (一つの言から一つの種 §4) ので、群の足場の種子は似た本文にする
+        return _wd_seed(seed_id, conditions, content=content or "記録の種子{}".format(seed_id), **kw)
 
     # 1. 連鎖: A-B 2 語 / B-C 2 語 / A-C 1 語 → 3 件で 1 群
     _item("chain_links_into_one_group", [[1, 2, 3]],
@@ -1013,9 +1022,10 @@ def run_layered_harness():
     absent_a = LAYERED_ABSENT_ROOT + "/a/two.md"
     absent_b = LAYERED_ABSENT_ROOT + "/b/one.md"
     paths = {"two": absent_a, "three_present": LAYERED_PRESENT_PATH, "one": absent_b}
-    seeds11 = [s(1, ["資料", "場所"], kind="所在", strength=1, content="資料は {} にある。".format(absent_b)),
-               s(2, ["資料", "場所"], kind="所在", strength=3, content="資料は {} にある。".format(absent_a)),
-               s(3, ["資料", "場所"], kind="所在", strength=2, content="資料は {} にある。".format(LAYERED_PRESENT_PATH))]
+    place = LAYERED_PLACE_PREFIX + "資料は {} にある。"
+    seeds11 = [s(1, ["資料", "場所"], kind="所在", strength=1, content=place.format(absent_b)),
+               s(2, ["資料", "場所"], kind="所在", strength=3, content=place.format(absent_a)),
+               s(3, ["資料", "場所"], kind="所在", strength=2, content=place.format(LAYERED_PRESENT_PATH))]
     stat_counts = {k: 0 for k in paths}
     real_stat = os.stat
 
@@ -1041,11 +1051,11 @@ def run_layered_harness():
     # E は休眠 (在り得ない root)・H は在る path で、H が配列の先 (強度も高い)。H が代表になれば index_ids に H が出る。
     e_path = LAYERED_ABSENT_ROOT + "/twin/e.md"
     twins = [s(2, ["甲", "乙"], kind="所在", sansho_class="依他起", strength=2,
-               content="資料は {} にある。".format(LAYERED_PRESENT_PATH)),
+               content=place.format(LAYERED_PRESENT_PATH)),
              s(1, ["甲", "乙"], kind="所在", sansho_class="圓成實", strength=1,
-               content="資料は {} にある。".format(e_path))]
+               content=place.format(e_path))]
     r12 = _ly_recall(twins, "無関係")
-    twins_live = [dict(twins[0]), dict(twins[1], content="資料は {} にある。".format(LAYERED_PRESENT_PATH))]
+    twins_live = [dict(twins[0]), dict(twins[1], content=place.format(LAYERED_PRESENT_PATH))]
     r12live = _ly_recall(twins_live, "無関係")
     r12a = _ly_recall([twins_live[1], dict(twins_live[0])], "甲 乙")
     _item("twin_hidden_never_becomes_representative_even_when_e_is_dormant",

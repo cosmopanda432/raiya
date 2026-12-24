@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from raiya import alaya as alaya_mod  # noqa: E402
 from raiya import sansho  # noqa: E402
 from tests.test_withdrawal import _TmpCase, _record, _seed  # noqa: E402
+from tests._same_as import assert_no_record_rule, assert_planted_apart  # noqa: E402
 
 CONDS = ["猫", "犬"]
 
@@ -65,20 +66,18 @@ class TestTwinMatch(_TmpCase):
         turn, proposal = _etaki()
         self._assert_matched(store, store.imprint(turn, proposal), before_h)
 
-    def test_without_e_ordinary_reinforce(self):
+    def test_without_e_is_not_twin_matched(self):
         store = self.store(_pair()[1:])
         turn, proposal = _etaki()
         r = store.imprint(turn, proposal)
         self.assertEqual(r["decision"], "依他起")
-        self.assertIs(r["is_new"], False)
-        self.assertTrue(r["reinforced"])
-        self.assertNotIn("twin_match", r)
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
 
     def test_explicit_reinforce_target_twin_is_matched(self):
         store = self.store(_pair())
         before_h = copy.deepcopy(store.get_by_ids([2])[0])
-        turn, proposal = _etaki(content="全く別の言い回し", conditions=["猫"], action="reinforce", target_id=2)
+        turn, proposal = _etaki(content="猫が好き", conditions=["猫"], action="reinforce", target_id=2)
         r = store.imprint(turn, proposal)
         self.assertEqual(r["decision"], "双子照合")
         self.assertEqual(r["twin_match"], 2)
@@ -99,8 +98,8 @@ class TestTwinMatch(_TmpCase):
         store.withdraw(1, _record())
         turn, proposal = _etaki()
         r = store.imprint(turn, proposal)
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
 
     def test_gate_class_is_used_not_the_proposal_field(self):
         store = self.store(_pair())
@@ -120,14 +119,14 @@ class TestTwinShadowsConsultation(_TmpCase):
         store = self.store(_pair())
         n, r = self._count_calls(store, *_user())
         self.assertEqual(n, 0)
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(store.get_by_ids([1])[0]["strength"], 2)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([1])[0]["strength"], 1)
 
     def test_replacement_for_does_not_consult(self):
         store = self.store(_pair())
         n, r = self._count_calls(store, *_etaki(), replacement_for=9)
         self.assertEqual(n, 0)
-        self.assertTrue(r["reinforced"])
+        assert_planted_apart(self, r)
 
     def test_resume_point_does_not_consult(self):
         store = self.store([_seed(1, ["再"], kind="再開点", content="前", project=None)])
@@ -149,7 +148,7 @@ class TestTwinMatchEdges(_TmpCase):
         r = store.imprint(*_etaki(content="猫は犬より静か", conditions=["猫", "犬", "静"]))
         self.assertEqual(r["decision"], "依他起")
         self.assertIs(r["is_new"], True)
-        self.assertNotIn("twin_match", r)
+        assert_no_record_rule(self, r)
         self.assertEqual(len(store.list_seeds()), 2)
 
     def test_global_h_not_shadowed_by_project_e(self):
@@ -157,18 +156,16 @@ class TestTwinMatchEdges(_TmpCase):
         h = _seed(2, CONDS, content="猫が好き", project=None, sansho_class="依他起", strength=2)
         store = self.store([e, h])
         r = store.imprint(*_etaki())
-        self.assertNotIn("twin_match", r)
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
 
     def test_superseded_e_does_not_shadow(self):
         pair = _pair()
         pair[0]["superseded_by"] = 99
         store = self.store(pair)
         r = store.imprint(*_etaki())
-        self.assertNotIn("twin_match", r)
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
 
     def test_reinforce_target_h_when_e_withdrawn(self):
         store = self.store(_pair())
@@ -176,11 +173,10 @@ class TestTwinMatchEdges(_TmpCase):
         turn, proposal = _etaki(action="reinforce", target_id=2)
         r = store.imprint(turn, proposal)
         self.assertNotEqual(r["decision"], "双子照合")
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(store.get_by_ids([2])[0]["strength"], 3)
+        self.assertEqual((r["is_new"], r["reinforced"], r["same_as"]), (True, True, 2), r["reason"])   # 名指しの強化は組
 
     def test_merge_tie_prefers_store_order_then_twin_match(self):
-        """同点 (content 同一 = 類似度 1.0) は store 順の先頭が勝つ。隠れた H が先なら 双子照合、隠れない H が先ならそれが reinforce。"""
+        """同点 (content 同一 = 類似度 1.0) は store 順の先頭が勝つ。隠れた H が先なら 双子照合、隠れない H (生きた種子) が先なら次の段へ (§9.2)。"""
         e = _seed(1, CONDS, content="猫が好き", project=None)
         h2 = _seed(2, CONDS, content="猫が好き", project=None, sansho_class="依他起", strength=2)  # E と縁 2 件共有 = 隠れる
         h3 = _seed(3, ["猫"], content="猫が好き", project=None, sansho_class="依他起", strength=2)  # 共有 1 件 = 隠れない。提案と 1 語共有 = 併合候補 (#104)
@@ -192,7 +188,7 @@ class TestTwinMatchEdges(_TmpCase):
         self.assertEqual(store.get_by_ids([2])[0]["strength"], 2)
         self.assertEqual(store.get_by_ids([3])[0], before_h3)
 
-    def test_merge_tie_unshadowed_first_is_reinforced(self):
+    def test_merge_tie_unshadowed_first_is_not_twin_matched(self):
         store = self.store([
             _seed(1, CONDS, content="猫が好き", project=None),
             # 縁 1 語 ["猫"]: 提案と 1 語共有すれば併合でき (min(2, 1)=1, #104)、E とは 1 件共有 = 隠れない。
@@ -201,13 +197,11 @@ class TestTwinMatchEdges(_TmpCase):
         ])
         before_h2 = copy.deepcopy(store.get_by_ids([2])[0])
         r = store.imprint(*_etaki())
-        self.assertNotIn("twin_match", r)
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(r["seed"]["id"], 3)
-        self.assertEqual(store.get_by_ids([3])[0]["strength"], 3)
+        assert_planted_apart(self, r)
+        self.assertEqual(store.get_by_ids([3])[0]["strength"], 2)
         self.assertEqual(store.get_by_ids([2])[0], before_h2)
 
-    def test_mixed_user_and_assistant_spans_hit_twin_match(self):
+    def test_mixed_user_and_assistant_spans_onto_twin_are_planted(self):
         store = self.store(_pair())
         before_h = copy.deepcopy(store.get_by_ids([2])[0])
         turn = sansho.Turn(user_text="猫が好き 犬", assistant_text="犬と猫")
@@ -215,7 +209,9 @@ class TestTwinMatchEdges(_TmpCase):
                     "evidence": [{"source": "user", "span": "猫が好き"}, {"source": "assistant", "span": "犬と猫"}]}
         r = store.imprint(turn, proposal)
         self.assertEqual(r["sansho"], "依他起")
-        self.assertEqual(r["decision"], "双子照合")
+        # 利用者の言が在る提案は双子照合で捨てない (spec 2026-12-23-one-saying-one-seed-impl §3 の 2・3)。双子とは組にしない
+        assert_planted_apart(self, r)
+        self.assertIn("記録のみにしない (#2)", r["reason"])
         self.assertEqual(store.get_by_ids([2])[0], before_h)
         rows = store.list_imprint_log()
         self.assertEqual(len(rows), 1)
@@ -236,13 +232,12 @@ class TestTwinMatchEdges(_TmpCase):
         self.assertEqual(store.get_by_ids([2])[0], before_h)
         self.assertEqual(store.list_imprint_log()[-1]["decision"], "双子照合")
 
-    def test_assistant_only_onto_h_with_user_span_without_e_is_user_span_match(self):
+    def test_assistant_only_unnamed_onto_h_with_user_span_without_e_leaves_h(self):
         store = self.store(_pair(**self._mixed_h())[1:])
         before_h = copy.deepcopy(store.get_by_ids([2])[0])
         turn, proposal = _etaki()
         r = store.imprint(turn, proposal)
-        self.assertEqual(r["user_span_match"], 2)
-        self.assertNotIn("twin_match", r)
+        assert_planted_apart(self, r)   # 名指しなしは併合しない (§9.2)。H は強まらない
         self.assertEqual(store.get_by_ids([2])[0]["strength"], before_h["strength"])
         self.assertEqual(store.get_by_ids([2])[0], before_h)
 

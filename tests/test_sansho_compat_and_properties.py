@@ -265,7 +265,7 @@ class TestGerminateUsesSameNAsGate(unittest.TestCase):
             "evidence": {"source": "user", "span": user_text},
         }
         first = store.imprint(turn, proposal)
-        second = store.imprint(turn, proposal)
+        second = store.imprint(turn, dict(proposal, action="reinforce", target_id=first["seed"]["id"]))   # 名指しの強化は組になり強さは和
         self.assertIsNotNone(second.get("seed"))
         self.assertGreaterEqual(second["seed"]["strength"], 2)
         self.assertEqual(first["seed"]["conditions"], [condition])
@@ -295,8 +295,8 @@ class TestGerminateUsesSameNAsGate(unittest.TestCase):
             "polarity": self.polarity,"kind": "所在",
             "evidence": {"source": "user", "span": full_user},
         }
-        engine.imprint(turn, [proposal])
-        engine.imprint(turn, [proposal])
+        sid = engine.imprint(turn, [proposal])[0]["seed"]["id"]
+        engine.imprint(turn, [dict(proposal, action="reinforce", target_id=sid)])
         recalled = engine.recall(self.half_cond)
         self.assertEqual(len(recalled["seeds"]), 1)
         self.assertEqual(recalled["seeds"][0]["conditions"], [self.full_cond])

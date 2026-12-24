@@ -143,7 +143,7 @@ class TestTrialKind(_EngineCase):
             [t2], _prop(spans=("pytest tests/test_parse.py -k parse", RES), action="reinforce", target_id=seed["id"]),
         )
         self.assertIs(r2["reinforced"], True, r2)
-        (seed,) = self.seeds()
+        (seed,) = alaya.current_seeds(self.seeds())   # 強化は組になり、強さは和
         self.assertEqual(seed["strength"], 2)
         rec = self.eng.recall("test_parse", project=PROJ)
         self.assertEqual([s["id"] for s in rec["seeds"]], [seed["id"]], rec)

@@ -36,10 +36,12 @@ class _Case(unittest.TestCase):
     def plant(self, content, conditions, kind, user_span, assistant_span, twice=True):
         """user の span + assistant の evidence = 依他起 の混在を real engine で植える (依他起は強度 2 で発芽)。"""
         seed = None
-        for _ in range(2 if twice else 1):
-            turn = LedgerTurn(user_text=user_span, assistant_text=assistant_span, id=0, project=PROJ)
+        for n in range(2 if twice else 1):
+            turn = LedgerTurn(user_text=user_span, assistant_text=assistant_span, id=n, project=PROJ)
             prop = {"content": content, "conditions": list(conditions), "polarity": "無記", "kind": kind,
                     "evidence": [{"source": "user", "span": user_span}, {"source": "assistant", "span": assistant_span}]}
+            if seed is not None:   # 2 回目は名指しの強化 (組になり強さは和)
+                prop.update(action="reinforce", target_id=seed["id"])
             seed = self.eng.imprint([turn], [prop])[0]["seed"]
             self.assertEqual(seed["sansho"], "依他起", seed)
         return seed
@@ -60,7 +62,7 @@ class TestMixedHeadingP(_Case):
         self.plant("DB は " + self.dbpath, ["DB", "SQLite"], "所在", Q2, self.dbpath)
         r = self.recall("DB SQLite の話")
         self.assertEqual([s["kind"] for s in r["seeds"]], ["所在"])
-        self.assertEqual(self.body(r), ["- 所在: {}(強度2・逐語: {}・一部推定)".format(self.dbpath, Q2)])
+        self.assertEqual(self.body(r), ["- 所在: {}(強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
         body = "\n".join(self.body(r))      # 前書きの「要約は…照合されていません」(#130 案 A) は本文でない
         self.assertNotIn("要約", body)
         self.assertNotIn("(推定)", body)
@@ -68,13 +70,13 @@ class TestMixedHeadingP(_Case):
     def test_2_mixed_place_without_path_or_url_uses_content(self):
         self.plant("DB の置き場は設定に書いてある", ["DB", "SQLite"], "所在", Q2, "設定に書いてある")
         r = self.recall("DB SQLite の話")
-        self.assertEqual(self.body(r), ["- 所在: DB の置き場は設定に書いてある(強度2・逐語: {}・一部推定)".format(Q2)])
+        self.assertEqual(self.body(r), ["- 所在: DB の置き場は設定に書いてある(強度2・逐語: {}・一部推定・往復 1)".format(Q2)])
 
     def test_2b_mixed_place_path_and_url_in_order(self):
         self.plant("見る先は {} と https://example.com/db".format(self.dbpath), ["DB", "SQLite"], "所在", Q2,
                    self.dbpath)
         r = self.recall("DB SQLite の話")
-        self.assertEqual(self.body(r), ["- 所在: {}・https://example.com/db(強度2・逐語: {}・一部推定)".format(self.dbpath, Q2)])
+        self.assertEqual(self.body(r), ["- 所在: {}・https://example.com/db(強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
 
     def test_3_mixed_disposition_heading_is_content(self):
         os.environ[INJECT_DISPOSITIONS_ENV] = "1"
@@ -82,13 +84,13 @@ class TestMixedHeadingP(_Case):
         q = "簡潔に日本語で答えてほしい？"
         self.plant("回答は簡潔な日本語で", ["簡潔", "日本語"], "性向", q, "回答は簡潔な日本語で")
         r = self.recall("簡潔 日本語")
-        self.assertEqual(self.body(r), ["- 性向: 回答は簡潔な日本語で(強度2・逐語: {}・一部推定)".format(q)])
+        self.assertEqual(self.body(r), ["- 性向: 回答は簡潔な日本語で(強度2・逐語: {}・一部推定・往復 1)".format(q)])
 
     def test_4_mixed_decision_keeps_user_verbatim_as_main(self):
         user = "B ではなく A を採用 採用"
         self.plant("B ではなく A を採用", ["採用", "A"], "決定", user, "了解しました、A でいきます")
         r = self.recall("A 採用 について")
-        self.assertEqual(self.body(r), ["- 決定: {}(強度2・要約: B ではなく A を採用・一部推定)".format(user)])
+        self.assertEqual(self.body(r), ["- 決定: {}(強度2・要約: B ではなく A を採用・一部推定・往復 1)".format(user)])
         self.assertNotIn("逐語:", r["narrative"])
 
     def test_7_index_line_has_the_same_form_as_germinated(self):
@@ -97,7 +99,7 @@ class TestMixedHeadingP(_Case):
         r = self.recall("別の話")
         self.assertEqual(r["seeds"], [])
         indexed = self.body(r)
-        self.assertEqual(indexed, ["- 所在: {} (強度2・逐語: {}・一部推定)".format(self.dbpath, Q2)])
+        self.assertEqual(indexed, ["- 所在: {} (強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
         # ① と ③ の違いは括弧の前の空白 1 つだけ
         self.assertEqual(germinated.replace("(強度", " (強度"), indexed[0])
 
@@ -115,9 +117,11 @@ class TestMixedHeadingP(_Case):
         again = self.eng.imprint(
             [LedgerTurn(user_text=Q2, assistant_text=self.dbpath, id=0, project=PROJ)],
             [{"content": "DB は " + self.dbpath, "conditions": ["DB", "SQLite"], "polarity": "無記", "kind": "所在",
+              "action": "reinforce", "target_id": seed["id"],
               "evidence": [{"source": "user", "span": Q2}, {"source": "assistant", "span": self.dbpath}]}])[0]["seed"]
-        self.assertEqual(again["id"], seed["id"])  # 描画に依らず同じ種子へ併合される
-        self.assertEqual(again["content"], seed["content"])
+        rows = {s["id"]: s for s in self.eng.alaya.list_seeds()}
+        self.assertEqual(rows[again["id"]]["same_as"], seed["id"])  # 描画に依らず同じ種子の組になる
+        self.assertEqual(rows[seed["id"]]["content"], seed["content"])
 
 
 class TestPureRender(unittest.TestCase):

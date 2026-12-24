@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ["RAIYA_CONFIG"] = ""
 
 from raiya import alaya, sansho  # noqa: E402
+from tests._same_as import group_of_seed  # noqa: E402
 from raiya.alaya import GERMINATION_REASON_STRENGTH  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests.test_twin_match import _etaki, _pair, _user  # noqa: E402
@@ -125,8 +126,8 @@ class TestSupersedeStrength(_TmpCase):
         self.assertEqual(self._verdict(store, "猫 犬"), (False, GERMINATION_REASON_STRENGTH))
         turn, proposal = _etaki(content="犬が好き", action="reinforce", target_id=1)
         store.imprint(turn, proposal)
-        self.assertEqual(self._seed1(store)["strength"], 2)
-        self.assertEqual(self._verdict(store, "猫 犬"), (True, None))
+        self.assertEqual(group_of_seed(store, 1)["strength"], 2)   # 強化は組になり、強さは和
+        self.assertEqual(self._verdict(store, "猫 犬", group_of_seed(store, 1)["id"]), (True, None))
 
     def test_resume_point_counts_only_this_imprint(self):
         store = self.store([_seed(1, CONDS, kind="再開点", sansho_class="依他起", strength=5, project=None,

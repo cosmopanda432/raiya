@@ -348,26 +348,26 @@ def _merge_fixture():
 
 
 class TestDistractorAccounting(_Base):
-    def test_evidence_merged_into_earlier_distractor_is_not_counted_as_evidence_injected(self):
+    def test_evidence_like_earlier_distractor_plants_its_own_seed(self):
         r = self.run_fixture(data=_merge_fixture(), extra=["--distractor-per-type", "1"])
         row = r["rows"][0]
         plain = row["arms"]["A-a"]
         self.assertEqual(plain["class"], "injected")                       # 邪魔なしなら根拠の種子が出る
         arm = row["arms"]["A-a+distract"]
         p = arm["proposals"][0]
-        self.assertFalse(p["is_new"])                                       # 先に植わった邪魔の種子へ併合された
-        self.assertEqual(p["seed_origin"], "distractor")
-        self.assertEqual(arm["seed_ids"], [])                               # 根拠が自分で植えた種子は無い
-        self.assertEqual(arm["merged_into_distractor_ids"], [p["seed_id"]])
-        self.assertEqual(arm["class"], "merged_into_distractor")
-        self.assertEqual(r["summary"]["by_arm"]["A-a+distract"]["classes"]["merged_into_distractor"], 1)
-        self.assertEqual(r["summary"]["by_arm"]["A-a+distract"]["evidence_merged_into_distractor_questions"], 1)
+        # 名指しなしの類似併合は無いので、邪魔の種子と同じ文でも自分の種子が植わる (spec 2026-12-23-one-saying-one-seed-impl §9.2)
+        self.assertTrue(p["is_new"])
+        self.assertEqual(p["seed_origin"], "evidence")
+        self.assertEqual(arm["seed_ids"], [p["seed_id"]])
+        self.assertEqual(arm["merged_into_distractor_ids"], [])
+        self.assertNotEqual(arm["class"], "merged_into_distractor")
+        self.assertEqual(r["summary"]["by_arm"]["A-a+distract"]["evidence_merged_into_distractor_questions"], 0)
         self.assertEqual(r["summary"]["by_arm"]["A-a"]["evidence_merged_into_distractor_questions"], 0)
 
-    def test_merged_with_evidence_text_is_counted(self):
+    def test_no_merge_means_no_merged_with_evidence_text(self):
         r = self.run_fixture(data=_merge_fixture(), extra=["--distractor-per-type", "1"])
         by = r["summary"]["by_arm"]
-        self.assertEqual(by["A-a+distract"]["merged_with_evidence_text_questions"], 1)
+        self.assertEqual(by["A-a+distract"]["merged_with_evidence_text_questions"], 0)
         self.assertEqual(by["A-a"]["merged_with_evidence_text_questions"], 0)
 
     def test_distractor_conditions_use_the_same_rule_as_evidence(self):

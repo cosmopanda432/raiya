@@ -377,9 +377,14 @@ class TestLegitimateWritesStillPass(_DirCase):
         ], project=P)
         self.assertTrue(out[0].get("reinforced"), out[0])
         self.assertTrue(out[1].get("superseded"), out[1])
-        row = self.stored()
-        self.assertEqual(row["history"][-1]["strength"], 4)  # 旧い強度 3 + reinforce の 1 往復
-        self.assertLess(row["strength"], 3)
+        # 強化は相手を書き換えず組の種子 #2 を足す。後ろの員 #1 を指す置き換えは代表 #2 を書き換え、境を残す
+        # (spec 2026-12-23-one-saying-one-seed-impl §3・§9.7)
+        self.assertEqual(self.stored()["strength"], 3)
+        self.assertEqual(self.stored()["history"], [])
+        row = self.stored(2)
+        self.assertEqual(row["same_as"], 1)
+        self.assertEqual(row["history"][-1]["seeds_before"], 3)
+        self.assertEqual(row["strength"], 1)
 
     def test_two_supersedes_in_one_section_pass(self):
         eng = self.engine([self.redis_seed()])

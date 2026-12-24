@@ -163,10 +163,11 @@ class TestNonStrSeedConditions(unittest.TestCase):
         self.assertEqual(explained["germinated"][0]["matched_conditions"], ["config.yaml"])
 
     def test_imprint_merge_candidate_does_not_crash(self):
-        results = self.engine.imprint([self.turn], [dict(self.PROPOSAL)])
+        results = self.engine.imprint([self.turn], [dict(self.PROPOSAL, action="reinforce", target_id=1)])
         self.assertEqual(results[0]["sansho"], "圓成實")
-        self.assertEqual(results[0]["seed"]["id"], 1)
-        self.assertFalse(results[0]["is_new"])
+        # 名指しの強化は相手を書き換えず、新しい種子を植える (spec 2026-12-23-one-saying-one-seed-impl §3)
+        self.assertTrue(results[0]["is_new"])
+        self.assertEqual(results[0]["seed"]["id"], 2)
         self.assertEqual(self._stored_conditions(), [42, ["x"], "config.yaml"])
 
     def test_cmd_seeds_shows_only_str_conditions(self):
@@ -265,7 +266,7 @@ class TestNonListSeedConditions(unittest.TestCase):
             with self.subTest(shape=shape):
                 tmpdir, engine, turn, path = self._make(shape)
                 results = engine.imprint([turn], [dict(self.PROPOSAL)])
-                self.assertEqual(results[0]["seed"]["id"], 1)
+                self.assertTrue(results[0]["is_new"])   # 名指しなしの類似併合は無い (spec 2026-12-23-one-saying-one-seed-impl §9.2)
                 self.assertEqual(self._stored(path), shape)
                 turn2 = Turn(user_text="設定は yaml に移した p/ yaml", assistant_text="")
                 results = engine.imprint([turn2], [{

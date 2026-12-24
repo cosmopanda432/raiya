@@ -32,7 +32,7 @@ Q = "/home/dev/q"
 
 def _seed(seed_id, conditions, kind="決定", sansho="圓成實", strength=1, project=P, superseded_by=None, withdrawn=None):
     return {
-        "id": seed_id, "content": "種子{}".format(seed_id), "strength": strength, "conditions": list(conditions),
+        "id": seed_id, "content": "記録の種子{}".format(seed_id), "strength": strength, "conditions": list(conditions),
         "polarity": "無記", "sansho": sansho, "kind": kind, "project": project, "superseded_by": superseded_by,
         "withdrawn": withdrawn, "evidences": [], "history": [], "planted_at": 1, "last_fired": None,
         "fire_count": 0, "miss_streak": 0,

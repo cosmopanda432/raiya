@@ -96,11 +96,11 @@ def _basis_line(record):
 
 
 def _replacement_label(rep):
-    if rep.get("reinforced"):
-        return "併合"
+    if rep.get("is_new"):   # 組 (`same_as`) は is_new と reinforced の両方が真になりうるので is_new を先に見る
+        return "新規"
     if rep.get("superseded"):
         return "再開点の置換"
-    return "新規" if rep.get("is_new") else "併合"
+    return "併合"
 
 
 def _print_result(command, result):

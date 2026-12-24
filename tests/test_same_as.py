@@ -105,7 +105,9 @@ class TestCurrentSeeds(unittest.TestCase):
         self.assertEqual(_ids(alaya.current_seeds(seeds)), [7])
 
     def test_evidences_order_is_by_id_with_representative_last(self):
-        seeds = [_seed(3, sansho="依他起", same_as=1), _seed(1), _seed(2, sansho="依他起", same_as=1)]
+        # 代表が 圓成實 なら員の assistant の根拠は写しに入らないので (§9.9)、員は利用者の根拠で並びを見る
+        seeds = [_seed(3, sansho="依他起", same_as=1, evidences=[_ev(3)]), _seed(1),
+                 _seed(2, sansho="依他起", same_as=1, evidences=[_ev(2)])]
         rep = _view(seeds)[1]
         self.assertEqual([e["ledger_id"] for e in rep["evidences"]], [2, 3, 1])
 
@@ -123,15 +125,15 @@ class TestCurrentSeeds(unittest.TestCase):
         ]
         self.assertEqual(_view(seeds)[2]["strength"], 2)
 
-    def test_echo_member_adds_nothing_but_keeps_evidence(self):
+    def test_echo_member_adds_neither_strength_nor_evidence(self):   # spec 2026-12-23-one-saying-one-seed-impl §9.15
         seeds = [_seed(1, strength=2), _seed(2, strength=5, same_as=1, same_as_echo=True), _seed(3, same_as=1)]
         rep = _view(seeds)[3]
         self.assertEqual(rep["strength"], 3)
-        self.assertEqual([e["ledger_id"] for e in rep["evidences"]], [1, 2, 3])
+        self.assertEqual([e["ledger_id"] for e in rep["evidences"]], [1, 3])
 
-    def test_echo_representative_keeps_only_the_others_share(self):
+    def test_newer_echo_member_is_not_the_representative(self):   # §9.15: 復唱でない員が在れば復唱の員は代表にしない
         seeds = [_seed(1, strength=2), _seed(2, strength=5, same_as=1, same_as_echo=True)]
-        self.assertEqual(_view(seeds)[2]["strength"], 2)
+        self.assertEqual([(i, s["strength"]) for i, s in _view(seeds).items()], [(1, 2)])
 
     def test_withdrawn_non_representative_is_not_counted(self):
         seeds = [_seed(1, strength=2, withdrawn={"by": "x"}), _seed(2, same_as=1)]
@@ -311,7 +313,7 @@ class TestImprintThroughCurrentSeeds(unittest.TestCase):
         self.assertTrue(r.get("superseded"), r["reason"])
         seeds = store.state["seeds"]
         self.assertEqual(seeds[0]["sansho"], "依他起")
-        seeds[0]["history"][-1]["seeds_before"] = 3   # 段 2 が書く境を、ここでは直に入れる
+        self.assertEqual(seeds[0]["history"][-1]["seeds_before"], 3)   # 置き換えの時点の next_id (§9.7)
         out = alaya.current_seeds(seeds)
         self.assertEqual([(x["id"], x["content"]) for x in out], [(1, "保存先は Redis に切り替える")])
         # 取り下げると組の全体が出ない
@@ -355,22 +357,22 @@ class TestImprintThroughCurrentSeeds(unittest.TestCase):
         self.assertNotIn("echo_match", r, r["reason"])
         self.assertTrue(r.get("is_new"), r["reason"])
 
-    def test_reinforce_of_back_member_goes_to_representative(self):
+    def test_reinforce_of_back_member_joins_the_representative(self):
         eng = self.engine(self.pair())
         r = self.propose(eng, action="reinforce", target_id=1)
-        self.assertEqual(r["seed"]["id"], 2)
+        self.assertEqual((r["seed"]["id"], r["same_as"]), (3, 2))   # 組の後ろの員を指しても代表に読み替える
         rows = self.rows()
-        self.assertEqual(rows[1]["strength"], 2)
-        self.assertEqual(rows[2]["strength"], 2)
+        self.assertEqual((rows[1]["strength"], rows[2]["strength"], rows[3]["same_as"]), (2, 1, 2))
         self.assertEqual(len(rows[1]["evidences"]), 1)
-        self.assertEqual(len(rows[2]["evidences"]), 2)
+        self.assertEqual(len(rows[2]["evidences"]), 1)
 
-    def test_similar_merge_goes_to_representative(self):
+    def test_unnamed_proposal_is_not_merged_into_the_group(self):
         eng = self.engine(self.pair())
         r = self.propose(eng)
-        self.assertEqual(r["seed"]["id"], 2)
+        self.assertEqual(r["seed"]["id"], 3)
         rows = self.rows()
-        self.assertEqual((rows[1]["strength"], rows[2]["strength"]), (2, 2))
+        self.assertEqual((rows[1]["strength"], rows[2]["strength"]), (2, 1))
+        self.assertNotIn("same_as", rows[3])
 
     def test_supersede_of_back_member_rewrites_stored_representative_only(self):
         eng = self.engine(self.pair())
@@ -482,8 +484,9 @@ class TestWithdrawalGateSeesBackMembers(unittest.TestCase):
         seeds = self.pair(member={"withdrawn": self.WITHDRAWN, "content": "キャッシュは Redis に保存する予定", "conditions": ["予定"]},
                           rep_content="キャッシュは Redis", rep_conds=self.CONDS)
         r, _, _ = self.imprint(seeds)
-        self.assertTrue(r.get("reinforced"), r["reason"])
-        self.assertEqual(r["seed"]["id"], 2)
+        # 最良が生きた代表なら門に当たらない。併合もしないので自分の種子になる (§9.2)
+        self.assertNotIn("withdrawn_match", r)
+        self.assertTrue(r.get("is_new"), r["reason"])
 
     def test_gate_is_off_for_a_human_replacement(self):
         r, after, _ = self.imprint(self.pair(member={"withdrawn": self.WITHDRAWN}), replacement_for=99)

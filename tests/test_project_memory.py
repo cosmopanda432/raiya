@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from raiya import alaya, sansho  # noqa: E402
+from tests._same_as import assert_grouped, assert_planted_apart  # noqa: E402
 from raiya.alaya import (  # noqa: E402
     DECISION_REJECT_MARKERS,
     DEFAULT_KIND,
@@ -87,7 +88,7 @@ class _StoreCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def plant(self, content, conditions, project=None, kind="所在", source="user", span=None, polarity="無記"):
+    def plant(self, content, conditions, project=None, kind="所在", source="user", span=None, polarity="無記", **kw):
         if span is None:
             span = content
             if source == "user" and kind in ("所在", "性向"):
@@ -97,7 +98,7 @@ class _StoreCase(unittest.TestCase):
                     span += " p/"  # #149: 所在 の形は 區切りの語 (`/` を含む語)
         text = "{} {}".format(span, " ".join(conditions))
         turn = _turn(text, "", project) if source == "user" else _turn("質問 " + " ".join(conditions), text, project)
-        return self.store.imprint([turn], _proposal(content, conditions, span, source=source, kind=kind, polarity=polarity))
+        return self.store.imprint([turn], dict(_proposal(content, conditions, span, source=source, kind=kind, polarity=polarity), **kw))
 
 
 class TestWorkaroundEntryAndPair(_StoreCase):
@@ -396,18 +397,17 @@ class TestKindFormCheck(_StoreCase):
         after = [s for s in self.store.list_seeds() if s["id"] == before["id"]][0]
         self.assertEqual(after["strength"], before["strength"])
 
-    def test_one_sided_decision_merges_into_two_sided_decision(self):
+    def test_one_sided_decision_joins_two_sided_decision(self):
         # #114 U: 片側の 決定 (縁を含む user span・却下側の印なし) は、同クラス ∧ 同 kind ∧ 同 project ∧ 類似 ∧ 縁 2 語共有
-        # (#104: min(2, 小さい側の縁の数)) なので既存の両側の 決定 に併合され reinforce になる (別種子は立たない)。
+        # (#104: min(2, 小さい側の縁の数)) の名指しの強化は、既存の両側の 決定 の組になる (spec 2026-12-23-one-saying-one-seed-impl §3)。
         first = self.plant("A を採用 (B は却下)", ["採用", "却下"], kind="決定", span="B は却下 採用")
         self.assertEqual(first["seed"]["kind"], "決定")
-        second = self.plant("A を採用 (B ではなく)", ["採用", "却下"], kind="決定", span="A を採用")
+        second = self.plant("A を採用 (B は却下する)", ["採用", "却下"], kind="決定", span="A を採用",
+                            action="reinforce", target_id=first["seed"]["id"])
         self.assertEqual(second["kind"], "決定")
         self.assertTrue(second.get("reinforced"))
-        self.assertFalse(second["is_new"])
-        self.assertEqual(second["seed"]["id"], first["seed"]["id"])
-        self.assertEqual(second["seed"]["strength"], first["seed"]["strength"] + 1)
-        self.assertEqual(len(self.store.list_seeds()), 1)
+        assert_grouped(self, self.store, second, first["seed"]["id"], first["seed"]["strength"] + 1)
+        self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), 1)
 
     def test_workaround_without_cause_marker_demotes(self):
         r = self.plant("正規表現を線形走査に替えた", ["正規表現"], kind="回避策")
@@ -1157,24 +1157,24 @@ class TestSeedProject(_StoreCase):
 class TestMergeWithoutPolarity(_StoreCase):
     """E3 / §5.1: 本番 fixture の polarity 揺れペア (#1/#8, #24/#47, #27/#29) が畳まれ、#4/#5 (クラス違い) は 2 件のまま。"""
 
-    def _plant_fixture(self, seed_id, project=None, polarity=None, source="user"):
+    def _plant_fixture(self, seed_id, project=None, polarity=None, source="user", **kw):
         seed = _fixture_seed(seed_id)
         return self.plant(seed["content"], seed["conditions"], project=project, kind="所在",
-                          polarity=polarity or seed["polarity"], source=source)
+                          polarity=polarity or seed["polarity"], source=source, **kw)
 
-    def test_e3_same_content_different_polarity_merges_when_conditions_overlap(self):
+    def test_e3_same_content_different_polarity_joins_when_conditions_overlap(self):
         # (24,47) / (27,29) は同文でも縁が 1 語も重ならない: #104 (c) 以後は併合しない (下のテストで pin)。
         for a, b in ((1, 8),):
             with self.subTest(pair=(a, b)):
                 store_dir = tempfile.mkdtemp()
                 self.store = alaya_store_at(os.path.join(store_dir, "alaya.json"), os.path.join(store_dir, "imprint_log.json"))
                 r1 = self._plant_fixture(a)
-                r2 = self._plant_fixture(b)
+                r2 = self._plant_fixture(b, action="reinforce", target_id=r1["seed"]["id"])
                 self.assertNotEqual(_fixture_seed(a)["polarity"], _fixture_seed(b)["polarity"])
-                self.assertFalse(r2["is_new"])
-                self.assertEqual(r2["seed"]["id"], r1["seed"]["id"])
-                self.assertEqual(r2["seed"]["polarity"], _fixture_seed(a)["polarity"])  # 既存の値を保つ
-                self.assertEqual(len(self.store.list_seeds()), 1)
+                self.assertEqual(r2["same_as"], r1["seed"]["id"], r2["reason"])
+                row = self.store.get_by_ids([r1["seed"]["id"]])[0]
+                self.assertEqual(row["polarity"], _fixture_seed(a)["polarity"])  # 既存の値を保つ
+                self.assertEqual(len(alaya.current_seeds(self.store.list_seeds())), 1)
                 shutil.rmtree(store_dir, ignore_errors=True)
 
     def test_e3_same_content_with_disjoint_conditions_no_longer_merges_after_104(self):
@@ -1314,16 +1314,16 @@ class TestHorizontalSupersede(_StoreCase):
         self.assertEqual((r["seed"]["kind"], r["seed"]["sansho"]), ("決定", "依他起"))
         self.assertIsNone(self.store.get_by_ids([id26])[0]["superseded_by"])
         # 依他起の target に対する supersede は成立するが、圓成實の #26 は隠せない
-        # (#78 P5: 上で植わった依他起 H は #26 に隠されるので、同じ依他起の再提案は双子照合になり積まれない。
-        #  その twin_match = H を supersede の target にする)
+        # (#78 P5: 上で植わった依他起 H は #26 に隠されるので、同じ依他起の再提案は双子照合に当たる。利用者の言が在るので
+        #  植えるが組にせず H は変わらない (spec 2026-12-23-one-saying-one-seed-impl §3)。H を supersede の target にする)
         self.assertTrue(r["is_new"])
         turn = _turn("沼矛は武器ではなく神器 沼矛 神器 武器", ASSISTANT_ACK, KOJIKI)
         prop = _proposal("沼矛は武器ではなく神器", ["沼矛", "神器", "武器"], "沼矛は武器ではなく神器", kind="決定")
         prop["evidence"].append({"source": "assistant", "span": ASSISTANT_ACK})
         again = self.store.imprint([turn], prop)
-        self.assertEqual(again["decision"], "双子照合")
-        id_e = again["twin_match"]
-        self.assertEqual(id_e, r["seed"]["id"])
+        id_e = r["seed"]["id"]
+        assert_planted_apart(self, again)
+        self.assertIn("記録のみにしない (#{})".format(id_e), again["reason"])
         r2 = self._supersede_20(id_e, source="mixed")
         self.assertTrue(r2.get("superseded"))
         self.assertNotIn(id26, r2["also_superseded"])
@@ -1906,12 +1906,12 @@ class TestRenderG(_StoreCase):
         super().setUp()
         self.manas = manas_store_at(os.path.join(self.tmpdir, "manas.json"))
 
-    def _mixed_decision(self):
+    def _mixed_decision(self, **kw):
         user = "B ではなく A を採用 採用"
         turn = _turn(user, ASSISTANT_ACK, RAIYA)
         prop = _proposal("B ではなく A を採用", ["採用"], "B ではなく A を採用", source="user", kind="決定")
         prop["evidence"].append({"source": "assistant", "span": ASSISTANT_ACK})
-        return self.store.imprint([turn], prop)
+        return self.store.imprint([turn], dict(prop, **kw))
 
     def test_spoofed_proposal_renders_suitei_without_partial_mark(self):
         turn = _turn("質問 採用", "B でなく A を採用", RAIYA)
@@ -1925,8 +1925,8 @@ class TestRenderG(_StoreCase):
         self.assertIn("(推定)", self.manas.build_index_text([seed]))
 
     def test_real_mixed_decision_germinates_with_partial_mark(self):
-        r = self._mixed_decision()
-        r = self._mixed_decision()  # 依他起は強度 2 で発芽 (遅延発火)
+        first = self._mixed_decision()
+        r = self._mixed_decision(action="reinforce", target_id=first["seed"]["id"])  # 依他起は強度 2 で発芽 (遅延発火)
         self.assertEqual(r["seed"]["kind"], "決定")
         self.assertEqual(r["seed"]["sansho"], "依他起")
         fired = self.store.germinate("採用について", project=RAIYA)

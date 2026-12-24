@@ -18,6 +18,7 @@ from collections import Counter, namedtuple
 from unittest import mock
 
 import raiya.engine as engine_module
+from raiya import alaya  # noqa: E402
 from raiya.engine import MemoryEngine
 from raiya.sansho import Turn
 from tests import _state_fixture as sf
@@ -28,7 +29,7 @@ PROPOSAL_JSON = (
 )
 # X 組の consolidate の偽の応答 (設計書 §11.4)。content・縁が種子 G と同じで、span は往復 1 の user 本文そのもの = G へ reinforce される。
 PROPOSAL_G_JSON = (
-    '[{"content":"紅茶が好き","conditions":["紅茶"],"kind":"所在","polarity":"善",'
+    '[{"content":"紅茶が好き","conditions":["紅茶"],"kind":"所在","polarity":"善","action":"reinforce","target_id":1,'
     '"evidence":[{"source":"user","span":"紅茶をよく飲みます p/"}]}]'
 )
 UNPARSEABLE = '[{"content": "x", "evidence": [{"span": "'
@@ -209,12 +210,12 @@ def _effects(state_dir):
             return json.loads(row[0]) if row else None
 
         seeds = []
-        g_evidences = []  # 「紅茶が好き」の種子ごとの evidences の (span, ledger_id, life) の列 (P7')
-        for (body,) in conn.execute("SELECT body FROM seeds ORDER BY pos"):
-            seed = json.loads(body)
-            if seed.get("content") == "紅茶が好き":
-                g_evidences.append([(e.get("span"), e.get("ledger_id"), e.get("life"))
-                                    for e in seed.get("evidences", []) if isinstance(e, dict)])
+        bodies = [json.loads(body) for (body,) in conn.execute("SELECT body FROM seeds ORDER BY pos")]
+        # 「紅茶が好き」の種子ごとの evidences の (span, ledger_id, life) の列 (P7')。名指しの強化は組になるので、組は 1 つに数える
+        g_evidences = [[(e.get("span"), e.get("ledger_id"), e.get("life"))
+                        for e in seed.get("evidences", []) if isinstance(e, dict)]
+                       for seed in alaya.current_seeds(bodies) if seed.get("content") == "紅茶が好き"]
+        for seed in bodies:
             seeds.append((seed.get("id"), seed.get("content"), seed.get("fire_count", 0),
                           seed.get("last_fired"), seed.get("miss_streak", 0)))
         manas_rows = conn.execute("SELECT COUNT(*) FROM manas_log").fetchone()[0]
@@ -256,7 +257,7 @@ class _Actor:
 
 
 _OTHER_PROPOSAL = {
-    "content": "紅茶が好き", "conditions": ["紅茶"], "polarity": "善", "kind": "所在",
+    "content": "紅茶が好き", "conditions": ["紅茶"], "polarity": "善", "kind": "所在", "action": "reinforce", "target_id": 1,
     "evidence": {"source": "user", "span": "紅茶を毎朝いれます p/"},
 }
 _OTHER_WRITERS = {
@@ -673,7 +674,7 @@ class TestFailedConsolidateWritesNothing(_EngineCase):
 
 class TestOtherWritersSurviveTheGap(_EngineCase):
     """X 組 (設計書 §11.4 の P_G): C1 (P_G)・R x 1・X x 1 の 12 並び x X 4 種、n0 = 1、L = 10。
-    初めの DB は、往復 1 =「紅茶をよく飲みます p/」と、種子 G (紅茶が好き)。C1 の 2 つめの区間は G へ reinforce する (G の本文を書く)。"""
+    初めの DB は、往復 1 =「紅茶をよく飲みます p/」と、種子 G (紅茶が好き)。C1 の 2 つめの区間は G へ名指しの強化をする (G の組の種子を書く。spec 2026-12-23-one-saying-one-seed-impl §3)。"""
 
     @classmethod
     def setUpClass(cls):
@@ -696,7 +697,7 @@ class TestOtherWritersSurviveTheGap(_EngineCase):
             raise
 
     def test_consolidate_reinforces_g_when_run_alone(self):
-        # 前提: X を呼ばずに C1 (P_G) を直列で 1 回走らせると、G に併合される (新しい種子にならない・reject されない・記録のみにならない)。
+        # 前提: X を呼ばずに C1 (P_G) を直列で 1 回走らせると、G の組になる (新しい種子にならない・reject されない・記録のみにならない)。
         engine = run_engine(self.base_db, self.base, 10, ("C1", "C1"), {"C1": "P"}, proposal_json=PROPOSAL_G_JSON)
         self.assertEqual(engine.errors, [])
         self.assertIsNone(engine.labels["C1"])
@@ -718,13 +719,13 @@ class TestOtherWritersSurviveTheGap(_EngineCase):
         return [fc for (_, content, fc, _, _) in effects["seeds"] if content == "紅茶が好き"]
 
     def test_effects_of_the_other_writer_survive(self):
-        # P7' (設計書 §11.4): C1 の 2 つめの区間が G の本文を書く。間に入った X の効果が、その古い読みで上書きされない。
+        # P7' (設計書 §11.4): C1 の 2 つめの区間が G の組の種子を書く。間に入った X の効果が、その古い読みで上書きされない。
         bad = []
         for (other, sched), _, engine in self.rows:
             before, after, final = engine.effects["before"], engine.effects["after"], engine.effects["final"]
             key = (other, sched)
             g = final["g_evidences"]
-            # (a) 「紅茶が好き」の種子はちょうど 1 つ (G に併合され、分かれていない)。
+            # (a) 「紅茶が好き」はちょうど 1 組 (G の組になり、分かれていない)。
             if len(g) != 1:
                 bad.append((key, "(a) 「紅茶が好き」の種子が %d 個" % len(g)))
                 continue
@@ -737,9 +738,13 @@ class TestOtherWritersSurviveTheGap(_EngineCase):
             if grounded[0][2] != engine.effects["c1_life"]:
                 bad.append((key, "(c) evidence の life %r / C1 の後の life %r" % (grounded[0][2], engine.effects["c1_life"])))
             # X の効果は、consolidate の 2 つめの区間・抜けきりの後も、X の直後のまま残る。
-            for k in ("life", "next_id", "manas_rows", "sessions"):
+            for k in ("life", "manas_rows", "sessions"):
                 if after[k] != final[k]:
                     bad.append((key, "%s が X の後で変わった: %r -> %r" % (k, after[k], final[k])))
+            # C1 の 2 つめの区間も組の種子を植えるので next_id は進みうる。戻らず、X の種子が残ること
+            lost = {row[0] for row in after["seeds"]} - {row[0] for row in final["seeds"]}
+            if final["next_id"] < after["next_id"] or lost:
+                bad.append((key, "next_id %r -> %r / 消えた種子 %r" % (after["next_id"], final["next_id"], sorted(lost))))
             if other == "imprint":
                 spans = [e[0] for e in g[0] if e[0] == "紅茶を毎朝いれます p/"]
                 if len(spans) != 1:
@@ -747,7 +752,7 @@ class TestOtherWritersSurviveTheGap(_EngineCase):
             elif other == "recall":
                 if final["manas_rows"] != before["manas_rows"] + 1:
                     bad.append((key, "manas_log の行数 %r -> %r" % (before["manas_rows"], final["manas_rows"])))
-                if self._fire_count(final) != [1] or self._fire_count(before) != [0]:
+                if sum(self._fire_count(final)) != 1 or sum(self._fire_count(before)) != 0:   # 観測欄は組の代表の 1 件に書かれる
                     bad.append((key, "G の fire_count %r -> %r" % (self._fire_count(before), self._fire_count(final))))
             elif other == "begin_new_life":
                 if final["life"] != before["life"] + 1:
@@ -759,8 +764,7 @@ class TestOtherWritersSurviveTheGap(_EngineCase):
         self.assertEqual(bad[:20], [])
 
     def test_seed_ids_are_unique_and_below_next_id(self):
-        # X の組は誰も新しい種子を植えないので、consolidate の交互で alaya の next_id が古くなる形 (設計書 F7 の alaya の側) は
-        # ここでは見ない (設計書 §6 の限定)。見るのは、終わりの DB で id が重ならず next_id がその上にあることだけ。
+        # X の組は C1 と imprint の書き手が組の種子を植える。終わりの DB で id が重ならず next_id がその上にあることを見る。
         bad = []
         for key, _, engine in self.rows:
             final = engine.effects["final"]

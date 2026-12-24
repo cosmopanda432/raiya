@@ -1,8 +1,9 @@
 """静的な固定 (AST): formal-verification-e1 §1 の 7a と 2c。raiya/ のコードは読むだけで、何も実行しない。
 
 - 7a: hooks と MCP サーバの `MemoryEngine(...)` の構築は、すべて `new_life=False` を明示する (engine の既定は True)。
-- 2c: `strength` を書く式は、(ファイル, 囲む関数, 式の形) の組で数えて完全一致を固定する。許可は 3 か所:
-  `AlayaStore._reinforce_seed` の `+=` (reinforce の加算)・`AlayaStore._supersede_target` の `=` (supersede の数え直し)・
+- 2c: `strength` を書く式は、(ファイル, 囲む関数, 式の形) の組で数えて完全一致を固定する。保存する種子に書く所は 2 か所
+  (在る種子への加算は無い: 強化は `same_as` の新しい種子を植える、spec 2026-12-23-one-saying-one-seed-impl §3):
+  `AlayaStore._supersede_target` の `=` (supersede の数え直し)・
   `AlayaStore._plant_seed` の dict リテラル (新規植え付け)。代入・`del`・`pop`・`setdefault`・`update`・`dict(strength=)`・`setattr` を見る。
 """
 import ast
@@ -98,8 +99,7 @@ class TestMemoryEngineConstructionDeclaresNewLifeFalse(unittest.TestCase):
 
 
 class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
-    # (ファイル, 囲む関数, 式の形) -> 件数。`seed["strength"] += reading.gained` (reinforce) は AlayaStore._reinforce_seed、
-    # `target["strength"] = reading.gained` (supersede の数え直し) は AlayaStore._supersede_target、新規種子の
+    # (ファイル, 囲む関数, 式の形) -> 件数。`target["strength"] = reading.gained` (supersede の数え直し) は AlayaStore._supersede_target、新規種子の
     # dict の `"strength": reading.gained` は AlayaStore._plant_seed (整理 2 段目で `imprint` から分けた)。関数の中の別の行・別の形 (`-=`・`del`・`pop` など) は組が変わって落ちる。
     # `_history_entry(..., strength=...)` (`_supersede_target` の history の項) は history の項を作る呼び出しで種子の strength ではないので数えない
     # (見るのは `dict(...)`・`.update(...)`・`.setdefault`・`.pop`・`setattr` だけ)。
@@ -107,7 +107,6 @@ class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
     # 保存する種子には書かない (保存行の strength が変わらないことは tests/test_same_as.py が見る)。
     EXPECTED = {
         ("alaya.py", "_group_copy", "Assign"): 1,
-        ("alaya.py", "AlayaStore._reinforce_seed", "AugAssign:Add"): 1,
         ("alaya.py", "AlayaStore._supersede_target", "Assign"): 1,
         ("alaya.py", "AlayaStore._plant_seed", "Dict"): 1,
     }
@@ -171,7 +170,7 @@ class TestStrengthIsWrittenOnlyAtAllowedSites(unittest.TestCase):
                 out.append((scope, form, node.lineno))
         return out
 
-    def test_strength_write_sites_are_exactly_the_three(self):
+    def test_strength_write_sites_are_exactly_these(self):
         from collections import Counter
         found, lines = Counter(), {}
         for rel in _py_files():
@@ -417,10 +416,10 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
     EXPECTED = {
         ("alaya.py", "_ImprintRecord.regate", "Assign", "decision['sansho']"): 1,
         ("alaya.py", "AlayaStore._supersede_target", "Assign", "reading.sansho_class"): 1,
-        ("alaya.py", "AlayaStore._merge_similar", "Assign", "reading.sansho_class"): 1,
         ("alaya.py", "AlayaStore._quarantine_proposal", "Dict", "'遍計所執'"): 1,
         ("alaya.py", "AlayaStore._plant_seed", "Dict", "reading.sansho_class"): 1,
         ("alaya.py", "_ImprintRecord.twin_match", "Assign", "sansho_class"): 1,
+        ("alaya.py", "_ImprintRecord.withdrawn_match", "Assign", "sansho_class"): 1,   # 取り下げ照合の結果 (類似の門と名指しの腕が共有)
         ("alaya.py", "_history_entry", "Dict", "seed.get('sansho')"): 1,
         ("engine.py", "MemoryEngine.compact._op", "Dict", "seed.get('sansho')"): 1,
         ("engine.py", "MemoryEngine.replace_seed._op", "Dict",
@@ -447,6 +446,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         ('alaya.py', 'AlayaStore._match_echo', 'injected_ids.update(injected_by_turn[i])'): 1,
         ('alaya.py', '_group_copy', 'dict(entry, evidences_before=-1)'): 1,   # 読む写しの history の項 (same_as の組・壊れた値の読みを保つ)
         ('alaya.py', '_group_copy', 'dict(rep)'): 1,   # 組の代表の写し (rep は倉庫の種子。提案ではない)
+        ('alaya.py', '_lent_history', 'dict(history[last], evidences_before=len(previous))'): 1,   # 読む写しの history の項 (組に歴を貸す・§9.12)
         ('alaya.py', '_history_entry', 'entry.update(extra)'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.plain if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
         ('alaya.py', '_index_relevance', 'hit.update([r for r in index.sep if r not in hit and _ascii_run_at_word_start(r, piece)])'): 1,
@@ -488,12 +488,12 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
     # 分けた関数の名 (`_walk_scoped` の scope)。段を分けたら足す。
     IMPRINT_SPLIT_SCOPES = (
         "AlayaStore.imprint", "AlayaStore._quarantine_proposal", "AlayaStore._choose_target", "AlayaStore._supersede_target",
-        "AlayaStore._supersede_siblings", "AlayaStore._reinforce_seed", "AlayaStore._reinforce_target", "AlayaStore._best_similar",
-        "AlayaStore._merge_similar", "AlayaStore._match_settled", "AlayaStore._match_echo", "AlayaStore._match_request_echo",
+        "AlayaStore._supersede_siblings", "AlayaStore._reinforce_target", "AlayaStore._best_similar",
+        "AlayaStore._groupable", "AlayaStore._on_record_only", "AlayaStore._match_similar", "AlayaStore._match_settled", "AlayaStore._match_echo", "AlayaStore._match_request_echo",
         "AlayaStore._plant_seed",
         "_ImprintRecord", "_ImprintJudge", "_twin_applies", "_content_and_polarity",
         "_narrow_to_shared_seat", "_read_proposal", "_collect_evidence", "_form_rejection", "_is_observed_window",
-        "_kind_window_refusal", "_current_view", "_group_copy",
+        "_kind_window_refusal", "_current_view", "_group_copy", "_history_owner", "_lent_history", "_is_echo_member", "AlayaStore._withdrawn_by_content", "_withdrawn_gate_applies", "_user_span_holds_form", "_user_stated_content",
     )
     # 提案の写しや提案そのものを指す名 (その `sansho`・`source` の欄は読まない)。属性 `.proposal` (`reading.proposal`) も同じ (`_is_proposal_expr`)。
     PROPOSAL_NAMES = ("proposal", "narrowed")
@@ -625,7 +625,7 @@ class TestSanshoFieldComesOnlyFromTheGate(unittest.TestCase):
         self.assertEqual([c[0] for c in claims], ["_form_rejection", "_form_rejection"])
 
     # 分ける前から在った、`imprint` の周りの助け手 (段ではない)。一覧に入れない。
-    IMPRINT_PREEXISTING_HELPERS = ("AlayaStore._turn_record", "AlayaStore.append_imprint_log", "AlayaStore._append_quarantine", "AlayaStore._find_seed")
+    IMPRINT_PREEXISTING_HELPERS = ("AlayaStore._turn_record", "AlayaStore.append_imprint_log", "AlayaStore._append_quarantine", "AlayaStore._find_seed", "is_withdrawn")
 
     @classmethod
     def _imprint_scope_report(cls, tree):
@@ -4441,7 +4441,7 @@ class TestClassBodiesAndClassListAreFixed(unittest.TestCase):
     #   メタクラスの `__init_subclass__`・`setattr` は見ない (メソッドの中での `cls.<名前> = …`・`<クラス名>.<名前> = …`・`type(self).<名前> = …`・`self.__class__.<名前> = …` は TestClassAttributeWritesAreFixed が数える)。クラス本体の中の式の文 (`register(...)` など) は
     #   名前 `<文>` の行として数える。
     EXPECTED_CLASSES = [
-        ("alaya.py", "AlayaStore"), ("alaya.py", "KindSpec"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_ImprintJudge"), ("alaya.py", "_ImprintRecord"), ("alaya.py", "_Reading"), ("alaya.py", "_RunIndex"),
+        ("alaya.py", "AlayaStore"), ("alaya.py", "KindSpec"), ("alaya.py", "WithdrawalRefused"), ("alaya.py", "_ImprintJudge"), ("alaya.py", "_ImprintRecord"), ("alaya.py", "_LentView"), ("alaya.py", "_Reading"), ("alaya.py", "_RunIndex"),
         ("backend.py", "BackendError"), ("backend.py", "Settings"),
         ("cli.py", "Agent"),
         ("config.py", "Config"), ("config.py", "Issue"),

@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from raiya import alaya as alaya_mod  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
+from tests._same_as import assert_grouped, assert_no_record_rule, assert_planted_apart  # noqa: E402
 
 PROJ = "/home/dev/raiya"
 OTHER = "/home/dev/cosmicanalysis"
@@ -141,11 +142,16 @@ class TestNoUserSpanCannotTouchUserSeed(_Case):
         sid = self._mixed_etaki_seed()
         before = self.seed(sid)["strength"]
         w, p = self._assistant_only(action="reinforce", target_id=sid)
+        p["content"] = "DB は PostgreSQL 16 (推定)"
         r = self.store.imprint(w, p)
-        # 2026-10-30 裁定: 同クラスの D も記録のみ (旧: note して new に倒す)
+        # 2026-10-30 裁定: 同クラスの D も記録のみ。本文が似る提案はそのまま (spec 2026-12-23-one-saying-one-seed-impl §3 の 1)
         self.assertEqual(r["user_span_match"], sid)
         self.assertIsNone(r["seed"])
         self.assertEqual(len(self.store.list_seeds()), 1)
+        self.assertEqual(self.seed(sid)["strength"], before)
+        # 似ていない提案は別の種子になり、利用者の言を持つ種子は強まらない (§3 の 3)
+        w, p = self._assistant_only(action="reinforce", target_id=sid)
+        assert_planted_apart(self, self.store.imprint(w, p))
         self.assertEqual(self.seed(sid)["strength"], before)
 
     def test_assistant_only_can_supersede_assistant_only_seed(self):
@@ -159,11 +165,10 @@ class TestNoUserSpanCannotTouchUserSeed(_Case):
     def test_assistant_only_can_reinforce_assistant_only_seed(self):
         w1 = [_turn("質問 決定", "仮に SQLite とします 決定")]
         r1 = self.store.imprint(w1, _prop("DB は SQLite(推定)", ["決定"], [("assistant", "仮に SQLite とします")], "性向"))
-        w2 = [_turn("質問 決定", "やはり SQLite とします 決定")]
+        w2 = [_turn("質問 決定", "やはり SQLite とします 決定", ledger_id=1)]
         r2 = self.store.imprint(w2, _prop("DB は SQLite(推定)", ["決定"], [("assistant", "やはり SQLite とします")], "性向",
                                           action="reinforce", target_id=r1["seed"]["id"]))
-        self.assertTrue(r2.get("reinforced"))
-        self.assertEqual(self.seed(r1["seed"]["id"])["strength"], 2)
+        assert_grouped(self, self.store, r2, r1["seed"]["id"], 2)
 
     def test_mixed_proposal_can_still_supersede_seed_with_user_span(self):
         sid = self._mixed_etaki_seed()
@@ -200,7 +205,7 @@ class TestFormBearingUserSpanMayCrossClass(_Case):
         return r["seed"]["id"]
 
     def _mixed_decision(self, **kw):
-        w = [_turn("ISO 8601 ではなく RFC 3339 に統一 時刻", "RFC 3339 で統一します 時刻")]
+        w = [_turn("ISO 8601 ではなく RFC 3339 に統一 時刻", "RFC 3339 で統一します 時刻", ledger_id=1)]
         p = _prop("ISO 8601 ではなく RFC 3339", ["時刻"],
                   [("user", "ISO 8601 ではなく RFC 3339 に統一"), ("assistant", "RFC 3339 で統一します")], "決定", **kw)
         return w, p
@@ -224,14 +229,13 @@ class TestFormBearingUserSpanMayCrossClass(_Case):
     def test_mixed_decision_reinforce_keeps_class_and_bumps_strength(self):
         sid = self._decision_seed()
         w, p = self._mixed_decision(action="reinforce", target_id=sid)
+        p["content"] = "epoch 秒ではなく ISO 8601 を使う"
         r = self.store.imprint(w, p)
-        self.assertTrue(r.get("reinforced"))
-        self.assertFalse(r["is_new"])
-        seed = self.seed(sid)
-        self.assertEqual(seed["sansho"], "圓成實")
-        self.assertEqual(seed["strength"], 2)
-        self.assertEqual(seed["content"], "epoch 秒ではなく ISO 8601")
-        self.assertEqual(len(self.store.list_seeds()), 1)
+        assert_grouped(self, self.store, r, sid, 2)
+        self.assertNotIn("越境", r["reason"])
+        self.assertEqual(r["seed"]["sansho"], "圓成實")   # 組の代表は三性の強い方
+        self.assertEqual(r["seed"]["content"], "epoch 秒ではなく ISO 8601")
+        self.assertEqual(self.seed(sid)["strength"], 1)
 
     def test_decision_marker_only_in_assistant_span_keeps_old_rule(self):
         sid = self._decision_seed()
@@ -286,10 +290,11 @@ class TestFormBearingUserSpanMayCrossClass(_Case):
     def test_mixed_workaround_reinforce_keeps_class(self):
         sid = self._workaround_seed()
         w, p = self._mixed_workaround(action="reinforce", target_id=sid)
+        w = [LedgerTurn(user_text=t.user_text, assistant_text=t.assistant_text, id=i, project=PROJ) for i, t in enumerate(w, 1)]
         r = self.store.imprint(w, p)
-        self.assertTrue(r.get("reinforced"))
-        self.assertEqual(self.seed(sid)["sansho"], "圓成實")
-        self.assertEqual(self.seed(sid)["strength"], 3)  # 1 + 接地した往復 2
+        assert_grouped(self, self.store, r, sid, 3)   # 1 + 接地した往復 2
+        self.assertEqual(r["seed"]["sansho"], "圓成實")
+        self.assertEqual(self.seed(sid)["strength"], 1)
 
     def test_workaround_without_user_correction_falls_to_disposition_and_old_rule(self):
         sid = self._workaround_seed()
@@ -355,6 +360,7 @@ class TestSelfReportDoesNotLiftRights(_Case):
         sid = self._mixed_etaki_seed()
         before = self.seed(sid)["strength"]
         w, p = self._liar(action="reinforce", target_id=sid)
+        p["content"] = "DB は PostgreSQL 16 (推定)"
         r = self.store.imprint(w, p)
         self.assertEqual(r["user_span_match"], sid)  # 2026-10-30 裁定: 同クラスの D も記録のみ
         self.assertIsNone(r["seed"])
@@ -370,16 +376,20 @@ class TestSelfReportDoesNotLiftRights(_Case):
             p = _prop("DB は PostgreSQL 16", ["決定"], [("user", "PostgreSQL 16 で進めます")], "性向", **kw)
             p["sansho"] = "圓成實"
             r = self.store.imprint(w, p)
+            self.assertEqual(self.seed(sid)["strength"], before, action)
+            row = self.store.list_imprint_log()[-1]
+            self.assertEqual(row["decision"], "依他起")
+            if action != "reinforce":
+                # D は名指しの強化で当たる。名指しなし (supersede が new に倒れた形を含む) は併合しないので通らない (§9.2)
+                assert_planted_apart(self, r)
+                continue
             self.assertIsNone(r["seed"], action)
             self.assertIsNone(r["is_new"], action)
             self.assertEqual(r["user_span_match"], sid, action)
             self.assertNotIn("reinforced", r)
             self.assertIn("記録のみ、強度は変えない", r["reason"])
-            self.assertEqual(self.seed(sid)["strength"], before)
             self.assertEqual(len(self.store.list_seeds()), 1)
-            row = self.store.list_imprint_log()[-1]
             self.assertEqual(row["seed_id"], sid)
-            self.assertEqual(row["decision"], "依他起")
             self.assertIn("記録のみ、強度は変えない", row["reason"])
 
 
@@ -414,7 +424,7 @@ class TestSelfReportDoesNotEnableCross(_Case):
 
 
 class TestHumanReplacementExemptFromUserSpanMatch(_Case):
-    """merge 経路の D 記録のみは replacement_for (人間の置き換え) を免除する。"""
+    """D 記録のみは replacement_for (人間の置き換え) を免除する。人の置き換えは必ず自分の種子になる (spec 2026-12-23-one-saying-one-seed-impl §9.5)。"""
 
     def test_replacement_for_skips_user_span_match(self):
         w = [_turn("ログは logs/app にあります logs/app", "ログは logs/app に置きます logs/app", ledger_id=1)]
@@ -426,11 +436,10 @@ class TestHumanReplacementExemptFromUserSpanMatch(_Case):
         w2 = [_turn("どこ? logs/app", "ログは logs/app に置きます logs/app", ledger_id=2)]
         p2 = _prop("ログは logs/app にある", ["logs/app"], [("assistant", "ログは logs/app に置きます")], "所在")
         r = self.store.imprint(w2, p2, replacement_for=99)
-        self.assertNotIn("user_span_match", r)
-        self.assertIs(r["reinforced"], True)
-        self.assertEqual(self.seed(sid)["strength"], 2)
+        assert_planted_apart(self, r)
+        self.assertEqual(self.seed(sid)["strength"], 1)
 
-    def test_human_replacement_merging_into_user_span_seed_is_reinforced(self):
+    def test_human_replacement_beside_user_span_seed_is_planted_apart(self):
         from raiya.engine import MemoryEngine
 
         tmp = tempfile.mkdtemp()
@@ -457,11 +466,12 @@ class TestHumanReplacementExemptFromUserSpanMatch(_Case):
             window_ledger_ids=[3],
         )
         rep = out["replacement"]
-        self.assertEqual(rep["seed_id"], 1)
-        self.assertIs(rep["reinforced"], True)
-        self.assertIs(rep["is_new"], False)
-        after = MemoryEngine(state_dir=tmp, new_life=False).alaya.get_by_ids([1])[0]["strength"]
-        self.assertEqual(after, before + 1)
+        self.assertEqual(rep["seed_id"], 3)
+        self.assertIs(rep["reinforced"], False)
+        self.assertIs(rep["is_new"], True)
+        reread = MemoryEngine(state_dir=tmp, new_life=False).alaya.get_by_ids([1, 3])
+        self.assertEqual(reread[0]["strength"], before)
+        self.assertNotIn("same_as", reread[1])
 
 
 class TestReplaceResumePointRefusedByB(unittest.TestCase):
@@ -510,7 +520,7 @@ class TestAssistantOnlyReinforceCrossClassIsRecordedOnly(_Case):
 
     def _echo(self, sid, project=PROJ):
         w = [_turn("続けて", "📣 を採用し、🔔 は却下 通知アイコン 📣", project=project)]
-        p = _prop("通知アイコンは 📣 を採用 (🔔 は却下)", ["通知アイコン", "📣"],
+        p = _prop("通知アイコンは 📣 (🔔 ではなく) を採用", ["通知アイコン", "📣"],
                   [("assistant", "📣 を採用し、🔔 は却下")], "決定", action="reinforce", target_id=sid)
         return w, p
 
@@ -533,13 +543,15 @@ class TestAssistantOnlyReinforceCrossClassIsRecordedOnly(_Case):
         sid = self._user_decision()
         self.store.withdraw(sid, {"by": "t", "at": "x", "reason": "r"})
         r = self.store.imprint(*self._echo(sid))
-        self.assertNotEqual(r.get("user_span_match"), sid)
-        self.assertIn("越境", r["reason"])
+        self.assertNotEqual(r.get("user_span_match"), sid)   # 取り下げ中の target は D の記録のみにしない
+        # 答えだけの提案は、三性・種類が違っても同じ project の取り下げ中の本文で照らす = 植えない (spec 2026-12-23-one-saying-one-seed-impl §9.16)
+        self.assertEqual((r["decision"], r.get("withdrawn_match"), r["seed"]), ("取り下げ照合", sid, None), r["reason"])
+        self.assertEqual(len(self.store.list_seeds()), 1)
 
     def test_other_project_target_is_not_matched(self):
         sid = self._user_decision(project=OTHER)
         r = self.store.imprint(*self._echo(sid))
-        self.assertNotIn("user_span_match", r)
+        assert_no_record_rule(self, r)
         self.assertIn("越境", r["reason"])
         self.assertTrue(r["is_new"])
 
@@ -549,11 +561,11 @@ class TestAssistantOnlyReinforceCrossClassIsRecordedOnly(_Case):
                                          [("assistant", "確定していない、と扱うのが妥当です")], "性向"))
         sid = r1["seed"]["id"]
         self.assertEqual(r1["seed"]["sansho"], "依他起")
-        r = self.store.imprint(w, _prop("DB は未確定", ["確定"],
-                                        [("assistant", "確定していない、と扱うのが妥当です")], "性向",
-                                        action="reinforce", target_id=sid))
-        self.assertTrue(r["reinforced"])
-        self.assertEqual(self.seed(sid)["strength"], 2)
+        w2 = [_turn("質問 確定", "確定していない、と扱うのが妥当です 確定", ledger_id=1)]
+        r = self.store.imprint(w2, _prop("DB は未確定", ["確定"],
+                                         [("assistant", "確定していない、と扱うのが妥当です")], "性向",
+                                         action="reinforce", target_id=sid))
+        assert_grouped(self, self.store, r, sid, 2)
 
 
 if __name__ == "__main__":

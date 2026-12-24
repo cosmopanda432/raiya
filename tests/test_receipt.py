@@ -71,7 +71,7 @@ class TestDeterministicReceiptHarness(unittest.TestCase):
         self.assertLessEqual(m["recall"], 1.0)
         # この fixture では期待id=実発芽idが一致するよう構成してある (下記で明示 pin)。
         self.assertEqual(m["期待id"], m["実発芽id"])
-        self.assertEqual(len(m["期待id"]), 2)  # 想起対象が「何かある」ことの陽性対照
+        self.assertEqual(len(m["期待id"]), 4)  # 想起対象が「何かある」ことの陽性対照
 
 
 class TestRecallReceiptHarness(unittest.TestCase):

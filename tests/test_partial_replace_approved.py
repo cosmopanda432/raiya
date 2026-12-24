@@ -16,6 +16,7 @@ os.environ["RAIYA_CONFIG"] = ""
 
 from raiya import alaya, sansho  # noqa: E402
 from raiya.engine import MemoryEngine  # noqa: E402
+from tests._same_as import assert_grouped, assert_planted_apart, group_of_seed  # noqa: E402
 from raiya.ledger import LedgerTurn  # noqa: E402
 from tests._state_fixture import alaya_store_at  # noqa: E402
 from tests.test_withdrawal import _seed, _write_state  # noqa: E402
@@ -271,13 +272,12 @@ class TestPartialReplaceApproved(unittest.TestCase):
         user, asst = "検査用のログの保存期間を決めて。", "検査用のログの保存期間は30日です。"
         r1 = self.store.imprint(
             [_turn(user, asst, 3)],
-            {"content": "検査用のログの保存期間は30日。", "conditions": ["検査用のログ", "30日", "保存期間"], "polarity": "無記",
-             "kind": "決定", "action": "new",
+            {"content": TWO["content"], "conditions": ["検査用のログ", "30日", "保存期間"], "polarity": "無記",
+             "kind": "決定", "action": "reinforce", "target_id": self.sid,
              "evidence": [{"source": "user", "span": user}, {"source": "assistant", "span": asst}]},
             injected_by_turn={}, session_by_turn=["s2"])
-        self.assertFalse(r1["is_new"], r1["reason"])
-        self.assertEqual(r1["seed"]["id"], self.sid)
-        self.assertFalse(alaya.approval_only(self._s()))
+        self.assertEqual(r1["same_as"], self.sid, r1["reason"])   # 強化は組になり、組の根拠に利用者の題の言が入る
+        self.assertFalse(alaya.approval_only(r1["seed"]))
         r = _sup(self.store, self.sid, "検査用のログの保存期間を30日から45日にして。", "保存期間を30日から45日に変えます。",
                  ["検査用のログ", "30日", "45日"], K45, i=5)
         self.assertTrue(r["is_new"], r["reason"])
@@ -360,15 +360,18 @@ class TestTwinShadowRatified(unittest.TestCase):
 
     def test_imprint_twin_match_after_t2(self):
         """T2 で影から外れた S への 依他起 の再提案 (測定: HEAD は user の span ありだと twin_match で記録のみ・S 不変、
-        今は通常の併合 = S が reinforce され強度 3 / evidences 4。assistant だけの提案は HEAD も今も別の種子 #3 を植える)。"""
+        今は名指しの強化なら S と組 (和 3)、名指しなしは併合せず別の種子 (spec 2026-12-23-one-saying-one-seed-impl §9.2)。assistant だけの提案は HEAD も今も別の種子 #3 を植える)。"""
         for action in ("new", "reinforce"):
             with self.subTest(action, user_span=True):
                 r, store, sid = self._propose_after_c8(action, True)
                 self.assertIsNone(r.get("twin_match"), r["reason"])
-                self.assertIs(r["is_new"], False, r["reason"])
-                self.assertEqual(r["seed"]["id"], sid)
+                if action == "reinforce":
+                    assert_grouped(self, store, r, sid, 3)
+                    self.assertEqual(len(group_of_seed(store, sid)["evidences"]), 4)
+                else:
+                    assert_planted_apart(self, r)
                 s = store.get_by_ids([sid])[0]
-                self.assertEqual((s["strength"], len(s["evidences"])), (3, 4))
+                self.assertEqual((s["strength"], len(s["evidences"])), (2, 2))
             with self.subTest(action, user_span=False):
                 r, store, sid = self._propose_after_c8(action, False)
                 self.assertTrue(r["is_new"], r["reason"])

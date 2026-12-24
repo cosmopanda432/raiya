@@ -78,8 +78,8 @@ class TestMemoryEngineDeterministicFacade(unittest.TestCase):
             "polarity": "善","kind": "所在",
             "evidence": {"source": "user", "span": "私は猫が好きです p/"},
         }
-        self.engine.imprint(turn, [proposal])
-        self.engine.imprint(turn, [proposal])  # strength=2 (発芽閾値)
+        sid = self.engine.imprint(turn, [proposal])[0]["seed"]["id"]
+        self.engine.imprint(turn, [dict(proposal, action="reinforce", target_id=sid)])  # 組になり強さの和 2 (発芽閾値)
 
         recalled = self.engine.recall("猫について教えて")
         self.assertEqual(len(recalled["seeds"]), 1)

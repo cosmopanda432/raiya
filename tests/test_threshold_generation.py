@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ["RAIYA_CONFIG"] = ""
 
 from raiya import alaya, sansho  # noqa: E402
+from tests._same_as import group_of_seed  # noqa: E402
 from raiya.alaya import GERMINATION_REASON_STRENGTH  # noqa: E402
 from tests.test_twin_match import _etaki, _user  # noqa: E402
 from tests.test_withdrawal import _TmpCase, _seed  # noqa: E402
@@ -142,10 +143,10 @@ class TestThresholdGeneration(_TmpCase):
                          [("user", "MySQL ではなく Postgres にした 猫"), ("assistant", "了解しました")],
                          "reinforce", 1)
         store.imprint([turn], proposal)
-        seed = self._seed1(store)
+        seed = group_of_seed(store, 1)   # 強化は組になり、強さは和
         self.assertEqual(seed["strength"], 2)
         self.assertEqual(store._threshold(seed), 1)
-        self.assertEqual(self._verdict(store, "猫"), (True, None))
+        self.assertEqual(self._verdict(store, "猫", seed["id"]), (True, None))
 
     def test_same_claim_keeps_generation(self):
         store = self.store([])

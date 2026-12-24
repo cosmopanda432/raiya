@@ -346,7 +346,7 @@ class TestKindTable(unittest.TestCase):
         self.assertEqual(kind, "性向")
         self.assertIn("の文末が好みの形のため 性向 として受理", note)
 
-    def test_similarity_merge_false_row_is_not_merged_but_still_guarded(self):
+    def test_similarity_merge_false_row_leaves_live_seeds_out_of_the_gate(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         dst = os.path.join(tmp, "raiya")
@@ -384,7 +384,7 @@ class TestKindTable(unittest.TestCase):
             "    turn = sansho.Turn(user_text='%s の件 %d 回目 /tmp/a' % (kind, n), assistant_text='')",
             "    r = eng.imprint([turn], [prop], project='/tmp/a')[0]",
             "    seed = r['seed'] or {}",
-            "    return {'decision': r['decision'], 'is_new': r['is_new'], 'withdrawn_match': r.get('withdrawn_match'),",
+            "    return {'decision': r['decision'], 'is_new': r['is_new'], 'withdrawn_match': r.get('withdrawn_match'), 'same_as': r.get('same_as'),",
             "            'id': seed.get('id'), 'strength': seed.get('strength')}",
             "out = {}",
             "out['a1'] = plant('仮種A', 1)",
@@ -392,7 +392,9 @@ class TestKindTable(unittest.TestCase):
             "out['b1'] = plant('仮種B', 1)",
             "out['b2'] = plant('仮種B', 2)",
             "out['seeds'] = [[s['id'], s['kind'], s['strength']] for s in eng.inspect_seeds()]",
-            "eng.withdraw_seed(out['b1']['id'], '太郎', '誤り', spans=['仮種B の件'])",
+            "eng.withdraw_seed(out['a2']['id'], '太郎', '誤り', spans=['仮種A の件'])",
+            "out['a3'] = plant('仮種A', 3)",
+            "eng.withdraw_seed(out['b2']['id'], '太郎', '誤り', spans=['仮種B の件'])",
             "out['b3'] = plant('仮種B', 3)",
             "out['seeds_after'] = [[s['id'], s['kind']] for s in eng.inspect_seeds()]",
             "print(json.dumps(out, ensure_ascii=False))",
@@ -400,22 +402,24 @@ class TestKindTable(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout.strip().splitlines()[-1])
-        # similarity_merge が真の行: 同趣旨の 2 回目は併合され、種子は 1 つで強度が上がる。
+        # どちらの行も併合しない (spec 2026-12-23-one-saying-one-seed-impl §3)。2 回目も新しい種子になり、組にもならない。
         self.assertTrue(out["a1"]["is_new"])
-        self.assertFalse(out["a2"]["is_new"])
-        self.assertEqual(out["a2"]["id"], out["a1"]["id"])
-        self.assertEqual(out["a2"]["strength"], 2)
-        # 偽の行: 併合されず、2 回目も新しい種子になる。
+        self.assertTrue(out["a2"]["is_new"])
+        self.assertIsNone(out["a2"]["same_as"])
+        self.assertEqual(out["a2"]["strength"], 1)
+        # similarity_merge が真の行: 生きた種子も門の候補に入るので、同点の生きた #1 が取り下げた #2 より先に当たり、門に当たらない。
+        self.assertIsNone(out["a3"]["withdrawn_match"])
+        self.assertTrue(out["a3"]["is_new"])
         self.assertTrue(out["b1"]["is_new"])
         self.assertTrue(out["b2"]["is_new"])
         self.assertNotEqual(out["b2"]["id"], out["b1"]["id"])
         self.assertEqual(out["b2"]["strength"], 1)
-        self.assertEqual(sorted(s[1] for s in out["seeds"]), ["仮種A", "仮種B", "仮種B"])
+        self.assertEqual(sorted(s[1] for s in out["seeds"]), ["仮種A", "仮種A", "仮種B", "仮種B"])
         # 偽の行でも、取り下げ照合の門番は効く: 取り下げた種子と同趣旨の提案は植わらない。
         self.assertEqual(out["b3"]["decision"], "取り下げ照合")
-        self.assertEqual(out["b3"]["withdrawn_match"], out["b1"]["id"])
+        self.assertEqual(out["b3"]["withdrawn_match"], out["b2"]["id"])   # 生きた b1 は候補に入らない
         self.assertIsNone(out["b3"]["id"])
-        self.assertEqual(sorted(s[1] for s in out["seeds_after"]), ["仮種A", "仮種B"])
+        self.assertEqual(sorted(s[1] for s in out["seeds_after"]), ["仮種A", "仮種A", "仮種B"])   # 取り下げた #2・#4 は出ない
 
 
 class TestKindWindows(unittest.TestCase):
@@ -670,7 +674,7 @@ _KIND_LITERAL_SITE_ROWS = (
     ("alaya.py", "_supersede_target", "再開点", 3, "§5.5 再開点: §3.2 (ii) の否定 (supersede の守り 3)"),
     ("alaya.py", "_supersede_siblings", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (横断の部分交代)"),
     ("alaya.py", "_reinforce_target", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (D)"),
-    ("alaya.py", "_merge_similar", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (取り下げ照合)"),
+    ("alaya.py", "_withdrawn_gate_applies", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (取り下げ照合)"),
     ("alaya.py", "echoes_injection", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R)"),
     ("alaya.py", "request_echo", "再開点", 1, "§5.5 再開点: §3.2 (ii) の否定 (R')"),
     ("manas.py", "_recency_tag", "再開点", 1, "§5.5 再開点: 時の札 (manas)"),
@@ -820,7 +824,8 @@ class TestUnknownKindIsInert(unittest.TestCase):
 
     @staticmethod
     def _pair(kind):
-        return [_unknown_kind_seed(kind=kind), _unknown_kind_seed(id=2, kind=kind, content="猫は外へ出す")]
+        # 群は本文が似る員だけを畳むので、2 件の本文は似せる
+        return [_unknown_kind_seed(kind=kind), _unknown_kind_seed(id=2, kind=kind, content="猫は外に出すよ")]
 
     def _seed(self, eng, seed_id=1):
         return [s for s in eng.inspect_seeds() if s["id"] == seed_id][0]
@@ -968,7 +973,7 @@ class TestUnknownKindIsInert(unittest.TestCase):
         for kinds, grouped in (((UNKNOWN_KIND, "性向"), False), (("性向", "性向"), True)):
             with self.subTest(kinds=kinds):
                 seeds = [_unknown_kind_seed(kind=kinds[0], sansho="圓成實"),
-                         _unknown_kind_seed(id=2, kind=kinds[1], content="猫は外へ出す", sansho="圓成實")]
+                         _unknown_kind_seed(id=2, kind=kinds[1], content="猫は外に出すよ", sansho="圓成實")]
                 eng = self._fresh_engine(seeds)
                 groups, by_seed = alaya._seed_groups_by_seed(eng.alaya.list_seeds())
                 self.assertEqual([sorted(g["member_ids"]) for g in groups], [[1, 2]] if grouped else [])
@@ -1009,6 +1014,7 @@ class TestUnknownKindIsInert(unittest.TestCase):
         self.assertEqual(prompt.count("#7 [性向] [圓成實] x"), 2)
 
 
+from tests._same_as import assert_echo_group, assert_no_record_rule  # noqa: E402
 from tests import test_request_span_echo as _rse  # noqa: E402
 
 
@@ -1022,17 +1028,16 @@ class TestRequestEchoNewNeverUsesUnknownKind(_rse._Base):
             seed = [s for s in store.state["seeds"] if s["id"] == sid][0]
             seed["kind"] = kind
         p = self._prop(_rse.REQ2, _rse.ECHO2, ["夜間バッチ", "実行時刻"],
-                       content="夜間バッチは実行時刻を3時にする決定を採用。", action="new")
+                       content=_rse.EX2["content"], action="new")
         return self._run(_rse.REQ2, _rse.ECHO2, p, store=store, sid=sid), store, sid
 
     def test_known_kind_is_the_echo_target(self):
         r, store, sid = self._run_new("決定")
-        self.assertEqual(r["echo_match"], sid)
-        self.assertEqual(len(store.list_seeds()), 1)
+        assert_echo_group(self, store, r, sid, 2)
 
     def test_unknown_kind_is_not_the_echo_target(self):
         r, store, sid = self._run_new(UNKNOWN_KIND)
-        self.assertIsNone(r.get("echo_match"))
+        assert_no_record_rule(self, r)
         self.assertTrue(r["is_new"])
         self.assertEqual(len(store.list_seeds()), 2)
 
@@ -1062,8 +1067,8 @@ class TestUnknownKindOnTheAlayaLayer(unittest.TestCase):
     def test_ec2_echo_with_unknown_kind_injected(self):
         # EC2' (注入済みの種子を assistant だけが言い直した提案は植えず記録のみ) は、相手の kind を見ない。
         # 未知の kind でも 決定 (提案の kind と違う) でも EC2' を通り、echo_match == 1・植わらない・種子は不変。
-        # 性向 (提案と同じ kind) は併合の経路の R を通って同じ結果になる (EC2' の対照ではなく、結果の同じさの対照)。
-        for kind, note in ((UNKNOWN_KIND, alaya._EC2_NOTE), ("決定", alaya._EC2_NOTE), ("性向", alaya._R_NOTE)):
+        # 性向 (提案と同じ kind) も同じ: 名指しなしは併合しないので併合の経路の R は通らない (spec 2026-12-23-one-saying-one-seed-impl §9.2)。
+        for kind, note in ((UNKNOWN_KIND, alaya._EC2_NOTE), ("決定", alaya._EC2_NOTE), ("性向", alaya._EC2_NOTE)):
             with self.subTest(kind=kind):
                 seed = _wd_seed(1, ["配置", "場所"], kind=kind, content=self.SPAN, project=None,
                                 sansho_class="依他起", strength=2,

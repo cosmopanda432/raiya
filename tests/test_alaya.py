@@ -8,11 +8,12 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from raiya.alaya import AlayaStore, QUARANTINE_MAX  # noqa: E402
-from raiya import sansho  # noqa: E402
+from raiya import alaya, sansho  # noqa: E402
+from tests._same_as import assert_grouped, assert_planted_apart  # noqa: E402
 from tests._state_fixture import alaya_store_at, edit_seeds, table_bodies  # noqa: E402
 
 
-def _imprint(store, content, conditions, polarity="無記", span=None, kind="所在"):
+def _imprint(store, content, conditions, polarity="無記", span=None, kind="所在", target_id=None):
     """`store.imprint(content, conditions, polarity)` 形の置き換えヘルパー。span は
     既定で content 自身とし、conditions も往復本文に連結して全て接地させる -- 常に
     圓成實として熏習が成功する Turn/proposal を組み立てる。
@@ -36,6 +37,8 @@ def _imprint(store, content, conditions, polarity="無記", span=None, kind="所
         "kind": kind,
         "evidence": {"source": "user", "span": span},
     }
+    if target_id is not None:
+        proposal.update(action="reinforce", target_id=target_id)
     result = store.imprint(turn, proposal)
     store.commit()  # 動詞途中の暗黙 save は無い: 永続化が要るテストのため、旧来どおり熏習ごとに書く
     return result
@@ -72,23 +75,21 @@ class TestAlaya(unittest.TestCase):
         self.assertTrue(result["is_new"])
         self.assertEqual(result["seed"]["strength"], 1)
 
-    def test_reimprint_same_condition_reinforces_existing_seed(self):
+    def test_named_reinforce_of_similar_content_joins_the_seed(self):
         store = self._new_store()
         store.begin_new_life()
-        _imprint(store, "猫が好き", ["猫"], "善")
-        result = _imprint(store, "やはり猫が好き", ["猫"], "善")
-        self.assertFalse(result["is_new"])
-        self.assertEqual(result["seed"]["strength"], 2)
-        self.assertEqual(len(store.list_seeds()), 1)
+        sid = _imprint(store, "猫が好き", ["猫"], "善")["seed"]["id"]
+        result = _imprint(store, "やはり猫が好き", ["猫"], "善", target_id=sid)
+        assert_grouped(self, store, result, sid, 2)
+        self.assertEqual(len(alaya.current_seeds(store.list_seeds())), 1)
 
-    def test_imprint_different_polarity_still_merges_by_similarity(self):
-        # 改修5 §5.1 (E3): polarity は併合条件ではない。縁 Jaccard 1.0 で併合され、polarity は既存を保つ。
+    def test_different_polarity_still_joins_by_name(self):
+        # 改修5 §5.1 (E3): polarity は「同じ」の条件ではない。組になり、既に在る行の polarity は変わらない。
         store = self._new_store()
         store.begin_new_life()
-        _imprint(store, "猫が好き", ["猫"], "善")
-        result = _imprint(store, "猫が嫌い", ["猫"], "不善")
-        self.assertFalse(result["is_new"])
-        self.assertEqual(len(store.list_seeds()), 1)
+        sid = _imprint(store, "うちの猫が好き", ["猫"], "善")["seed"]["id"]
+        result = _imprint(store, "うちの猫が嫌い", ["猫"], "不善", target_id=sid)
+        assert_grouped(self, store, result, sid, 2)
         self.assertEqual(store.list_seeds()[0]["polarity"], "善")
 
     # --- 発芽 (遅延発火) ---
@@ -112,8 +113,8 @@ class TestAlaya(unittest.TestCase):
     def test_germination_after_reinforcement(self):
         store = self._new_store()
         store.begin_new_life()
-        _imprint(store, "猫が好き", ["猫"], "善")
-        _imprint(store, "やはり猫が好き", ["猫"], "善")  # strength=2
+        sid = _imprint(store, "猫が好き", ["猫"], "善")["seed"]["id"]
+        _imprint(store, "やはり猫が好き", ["猫"], "善", target_id=sid)  # strength=2
         fired = store.germinate("猫について教えて")
         self.assertEqual(len(fired), 1)
         self.assertEqual(fired[0]["conditions"], ["猫"])
@@ -121,8 +122,8 @@ class TestAlaya(unittest.TestCase):
     def test_germination_condition_must_match_input(self):
         store = self._new_store()
         store.begin_new_life()
-        _imprint(store, "猫が好き", ["猫"], "善")
-        _imprint(store, "やはり猫が好き", ["猫"], "善")
+        sid = _imprint(store, "猫が好き", ["猫"], "善")["seed"]["id"]
+        _imprint(store, "やはり猫が好き", ["猫"], "善", target_id=sid)
         fired = store.germinate("犬について教えて")
         self.assertEqual(fired, [])
 
@@ -131,8 +132,8 @@ class TestAlaya(unittest.TestCase):
         store.begin_new_life()
         for i in range(7):
             cond = "話題{}".format(i)
-            _imprint(store, "内容{}".format(i), [cond], "無記")
-            _imprint(store, "内容{}再び".format(i), [cond], "無記")  # strength=2
+            sid = _imprint(store, "内容{}".format(i), [cond], "無記")["seed"]["id"]
+            _imprint(store, "内容{}再び".format(i), [cond], "無記", target_id=sid)  # strength=2
         text = "話題0 話題1 話題2 話題3 話題4 話題5 話題6"
         fired = store.germinate(text)
         self.assertLessEqual(len(fired), 5)
@@ -140,11 +141,11 @@ class TestAlaya(unittest.TestCase):
     def test_germination_sorted_by_strength_desc(self):
         store = self._new_store()
         store.begin_new_life()
-        _imprint(store, "弱い種", ["トピックA"], "無記")
-        _imprint(store, "弱い種2", ["トピックA"], "無記")  # strength=2
-        _imprint(store, "強い種", ["トピックB"], "無記")
-        _imprint(store, "強い種2", ["トピックB"], "無記")
-        _imprint(store, "強い種3", ["トピックB"], "無記")  # strength=3
+        a = _imprint(store, "弱い種", ["トピックA"], "無記")["seed"]["id"]
+        _imprint(store, "弱い種2", ["トピックA"], "無記", target_id=a)  # strength=2
+        b = _imprint(store, "強い種", ["トピックB"], "無記")["seed"]["id"]
+        _imprint(store, "強い種2", ["トピックB"], "無記", target_id=b)
+        _imprint(store, "強い種3", ["トピックB"], "無記", target_id=b)  # strength=3
         fired = store.germinate("トピックAとトピックBについて")
         self.assertEqual(len(fired), 2)
         self.assertEqual(fired[0]["conditions"], ["トピックB"])
@@ -200,7 +201,7 @@ class TestAlaya(unittest.TestCase):
         r1 = store.imprint(turn, proposal)
         self.assertEqual(r1["decision"], "依他起")
         self.assertEqual(store.germinate("推定の話"), [])  # strength 1 < 2 は眠る (遅延発火)
-        store.imprint(turn, proposal)  # 併合で strength 2
+        store.imprint(turn, dict(proposal, action="reinforce", target_id=r1["seed"]["id"]))  # 組の strength 2
         self.assertEqual([s["content"] for s in store.germinate("推定の話")], ["アシスタントの推定"])
 
     # --- 文脈窓 (改修4 §5): 縁は入力と各文脈テキストをそれぞれ照合 ---
@@ -229,8 +230,8 @@ class TestAlaya(unittest.TestCase):
         # Jaccard が 0.6 (>= MERGE_SIMILARITY_THRESHOLD=0.5) で誤併合し3種子に
         # ならないため、"強力圓成實" (同 0.333) に変更した。既存の
         # test_multi_writer.py TOPICS と同じ「意図的に語彙を大きく違える」規律に合わせる。
-        _imprint(store, "強力圓成實", ["b"], "無記")
-        _imprint(store, "強力圓成實", ["b"], "無記")  # strength 2
+        sid = _imprint(store, "強力圓成實", ["b"], "無記")["seed"]["id"]
+        _imprint(store, "強力圓成實", ["b"], "無記", target_id=sid)  # strength 2
         turn = sansho.Turn(user_text="x 推定", assistant_text="推定の一文 推定")
         store.imprint(turn, {"content": "推定の一文", "conditions": ["推定"], "polarity": "無記","kind": "所在",
                              "evidence": {"source": "assistant", "span": "推定の一文"}})
@@ -246,8 +247,8 @@ class TestAlaya(unittest.TestCase):
         # どのクラスにも当たらず載らない。consolidate は全クラス・全 kind (性向も) を limit まで。
         store = self._new_store()
         _imprint(store, "弱い圓成實", ["a"], "無記")
-        _imprint(store, "強力圓成實", ["b"], "無記")
-        _imprint(store, "強力圓成實", ["b"], "無記")  # strength 2
+        sid = _imprint(store, "強力圓成實", ["b"], "無記")["seed"]["id"]
+        _imprint(store, "強力圓成實", ["b"], "無記", target_id=sid)  # strength 2
         turn = sansho.Turn(user_text="x 推定", assistant_text="推定の一文 推定")
         store.imprint(turn, {"content": "推定の一文", "conditions": ["推定"], "polarity": "無記", "kind": "所在",
                              "evidence": {"source": "assistant", "span": "推定の一文"}})
@@ -394,14 +395,14 @@ class TestSanshoGateInAlaya(unittest.TestCase):
             "polarity": "無記","kind": "所在",
             "evidence": {"source": "user", "span": "共通語について話した 猫が好きです p/"},
         }
-        store.imprint(good_turn, good_proposal)
-        store.imprint(good_turn, good_proposal)  # strength=2 まで強化 (併合)
+        sid = store.imprint(good_turn, good_proposal)["seed"]["id"]
+        store.imprint(good_turn, dict(good_proposal, action="reinforce", target_id=sid))  # strength=2 まで強化 (組)
         fired = store.germinate("共通語について")
         self.assertEqual([s["content"] for s in fired], ["猫が好き"])
 
     # --- T3: 併合は sansho ∧ polarity 一致 ∧ 類似度 ≥ 閾値のみ。
     #         content 不変・evidences 追記・strength+1 ---
-    def test_t3a_merge_keeps_content_unchanged_and_appends_evidence(self):
+    def test_t3a_group_keeps_the_existing_row_and_appends_evidence(self):
         store = self._new_store()
         turn1 = sansho.Turn(user_text="猫が好き p/ 猫", assistant_text="")
         r1 = store.imprint(
@@ -420,16 +421,17 @@ class TestSanshoGateInAlaya(unittest.TestCase):
         r2 = store.imprint(
             turn2,
             {
-                "content": "やっぱり猫が大好きです",
+                "content": "猫が好きです",
+                "action": "reinforce",
+                "target_id": seed_id,
                 "conditions": ["猫"],
                 "polarity": "善","kind": "所在",
                 "evidence": {"source": "user", "span": "やっぱり猫が大好きです p/"},
             },
         )
-        self.assertFalse(r2["is_new"])
-        self.assertEqual(r2["seed"]["id"], seed_id)
-        self.assertEqual(r2["seed"]["content"], "猫が好き")  # content 不変 (書き換わらない)
-        self.assertEqual(r2["seed"]["strength"], 2)
+        assert_grouped(self, store, r2, seed_id, 2)
+        self.assertEqual(store.get_by_ids([seed_id])[0]["content"], "猫が好き")  # 既に在る行は書き換わらない
+        self.assertEqual(len(store.get_by_ids([seed_id])[0]["evidences"]), 1)
         self.assertEqual(len(r2["seed"]["evidences"]), 2)
         self.assertEqual(r2["seed"]["evidences"][0]["span"], "猫が好き p/")
         self.assertEqual(r2["seed"]["evidences"][1]["span"], "やっぱり猫が大好きです p/")
@@ -464,9 +466,9 @@ class TestSanshoGateInAlaya(unittest.TestCase):
         original = store.get_by_ids([r1["seed"]["id"]])[0]
         self.assertEqual(original["strength"], 1)  # 併合されず元の種は強化されない
 
-    def test_t3c_polarity_mismatch_no_longer_blocks_merge_at_full_similarity(self):
+    def test_t3c_polarity_mismatch_does_not_block_the_group(self):
         # 改修5 §5.1 (E3): 旧 T3c (polarity 違いは併合しない) の反転。同クラス∧同 kind∧同 project で
-        # 完全一致なら polarity が違っても reinforce される (本番の #1/#8 等 3 組の揺れを畳む)。
+        # 名指しの強化で完全一致なら polarity が違っても組になる (本番の #1/#8 等 3 組の揺れを畳む)。
         store = self._new_store()
         turn = sansho.Turn(user_text="猫が好き p/ 猫", assistant_text="")
         r1 = store.imprint(
@@ -484,14 +486,13 @@ class TestSanshoGateInAlaya(unittest.TestCase):
                 "content": "猫が好き",
                 "conditions": ["猫"],
                 "polarity": "不善","kind": "所在",
+                "action": "reinforce",
+                "target_id": r1["seed"]["id"],
                 "evidence": {"source": "user", "span": "猫が好き p/"},
             },
         )
-        self.assertFalse(r2["is_new"])
-        self.assertEqual(len(store.list_seeds()), 1)
-        original = store.get_by_ids([r1["seed"]["id"]])[0]
-        self.assertEqual(original["strength"], 2)
-        self.assertEqual(original["polarity"], "善")  # 併合時は既存の値を保つ
+        assert_grouped(self, store, r2, r1["seed"]["id"], 2)
+        self.assertEqual(store.get_by_ids([r1["seed"]["id"]])[0]["polarity"], "善")  # 既に在る行は変わらない
 
     def test_t3d_low_similarity_blocks_merge_same_class_and_polarity(self):
         store = self._new_store()
@@ -518,12 +519,12 @@ class TestSanshoGateInAlaya(unittest.TestCase):
         self.assertTrue(r2["is_new"])
         self.assertEqual(len(store.list_seeds()), 2)
 
-    def test_t3e_similarity_exactly_at_threshold_merges(self):
+    def test_t3e_similarity_exactly_at_threshold_is_gated(self):
         # 境界ぴったり: 縁 jaccard = |{猫}∩{猫,犬}| / |{猫}∪{猫,犬}| = 1/2 = 0.5。
         # content 側は文字重複ゼロになるよう構成し、縁の軸だけで境界を作る。
         store = self._new_store()
         turn1 = sansho.Turn(user_text="あいうえお 猫 犬 p/", assistant_text="")
-        store.imprint(
+        r1 = store.imprint(
             turn1,
             {
                 "content": "あいうえお",
@@ -532,6 +533,7 @@ class TestSanshoGateInAlaya(unittest.TestCase):
                 "evidence": {"source": "user", "span": "あいうえお 猫 犬 p/"},
             },
         )
+        store.withdraw(r1["seed"]["id"], {"by": "検査", "at": "x", "reason": "r"})
         turn2 = sansho.Turn(user_text="かきくけこ 猫 p/", assistant_text="")
         r2 = store.imprint(
             turn2,
@@ -542,17 +544,16 @@ class TestSanshoGateInAlaya(unittest.TestCase):
                 "evidence": {"source": "user", "span": "かきくけこ 猫 p/"},
             },
         )
-        self.assertFalse(r2["is_new"])
-        self.assertEqual(r2["seed"]["strength"], 2)
-        self.assertEqual(r2["seed"]["content"], "あいうえお")
+        self.assertEqual(r2["decision"], "取り下げ照合", r2["reason"])
+        self.assertIsNone(r2["seed"])
 
-    def test_t3f_similarity_just_below_threshold_does_not_merge(self):
+    def test_t3f_similarity_just_below_threshold_is_not_gated(self):
         # 境界のすぐ下: 縁 jaccard = |{猫,犬,鳥}∩{猫,犬,魚,馬}| / |{猫,犬,鳥}∪{猫,犬,魚,馬}|
         # = 2/5 = 0.4。境界(0.5)により近い側に置く (閾値を 0.5->0.34 まで動かす mutant等
         # を境界の遠い fixture では見逃す)。
         store = self._new_store()
         turn1 = sansho.Turn(user_text="あいうえお 猫 犬 鳥 p/", assistant_text="")
-        store.imprint(
+        r1 = store.imprint(
             turn1,
             {
                 "content": "あいうえお",
@@ -561,6 +562,7 @@ class TestSanshoGateInAlaya(unittest.TestCase):
                 "evidence": {"source": "user", "span": "あいうえお 猫 犬 鳥 p/"},
             },
         )
+        store.withdraw(r1["seed"]["id"], {"by": "検査", "at": "x", "reason": "r"})
         turn2 = sansho.Turn(user_text="かきくけこ 猫 犬 魚 馬 p/", assistant_text="")
         r2 = store.imprint(
             turn2,
@@ -738,7 +740,7 @@ class TestSanshoGateInAlaya(unittest.TestCase):
     # --- T6: 発芽順=クラス→強度 (クラスが強度に優先する。ラベル描画は test_manas.py 側) ---
     def test_t6_germination_order_class_beats_strength(self):
         store = self._new_store()
-        # 依他起 (assistant 接地) を strength=5 まで育てる (新規1 + 併合4)
+        # 依他起 (assistant 接地) を strength=5 まで育てる (新規1 + 組の4)
         assistant_turn = sansho.Turn(user_text="共通語について", assistant_text="推測です 共通語")
         etaki_proposal = {
             "content": "アシスタント由来の推測",
@@ -746,13 +748,14 @@ class TestSanshoGateInAlaya(unittest.TestCase):
             "polarity": "無記","kind": "所在",
             "evidence": {"source": "assistant", "span": "推測です"},
         }
-        r = None
-        for _ in range(5):
-            r = store.imprint(assistant_turn, etaki_proposal)
+        r = store.imprint(assistant_turn, etaki_proposal)
+        named = dict(etaki_proposal, action="reinforce", target_id=r["seed"]["id"])
+        for _ in range(4):
+            r = store.imprint(assistant_turn, named)
         self.assertEqual(r["sansho"], "依他起")
         self.assertEqual(r["seed"]["strength"], 5)
 
-        # 圓成實 (user 接地) は strength=2 のまま (新規1 + 併合1)
+        # 圓成實 (user 接地) は strength=2 のまま (新規1 + 組の1)
         user_turn = sansho.Turn(user_text="共通語について 事実です p/", assistant_text="")
         enjoujitsu_proposal = {
             "content": "ユーザー由来の事実",
@@ -760,9 +763,8 @@ class TestSanshoGateInAlaya(unittest.TestCase):
             "polarity": "無記","kind": "所在",
             "evidence": {"source": "user", "span": "共通語について 事実です p/"},
         }
-        r2 = None
-        for _ in range(2):
-            r2 = store.imprint(user_turn, enjoujitsu_proposal)
+        r2 = store.imprint(user_turn, enjoujitsu_proposal)
+        r2 = store.imprint(user_turn, dict(enjoujitsu_proposal, action="reinforce", target_id=r2["seed"]["id"]))
         self.assertEqual(r2["sansho"], "圓成實")
         self.assertEqual(r2["seed"]["strength"], 2)
 
@@ -1110,18 +1112,23 @@ class TestImprintWindowAndActions(unittest.TestCase):
         r1 = self.store.imprint(turn1, {"content": "猫が好き", "conditions": ["猫"], "polarity": "善","kind": "所在",
                                         "evidence": {"source": "user", "span": "猫が好き p/"}})
         turn2 = sansho.Turn(user_text="猫は最高 p/ 猫", assistant_text="")
-        r2 = self.store.imprint(turn2, {"action": "reinforce", "target_id": r1["seed"]["id"], "content": "全然違う文",
+        r2 = self.store.imprint(turn2, {"action": "reinforce", "target_id": r1["seed"]["id"], "content": "猫が好きです",
                                         "conditions": ["猫"], "polarity": "善","kind": "所在",
                                         "evidence": {"source": "user", "span": "猫は最高 p/"}})
-        self.assertFalse(r2["is_new"])
-        self.assertTrue(r2.get("reinforced"))
+        assert_grouped(self, self.store, r2, r1["seed"]["id"], 2)
         seed = self.store.get_by_ids([r1["seed"]["id"]])[0]
         self.assertEqual(seed["content"], "猫が好き")  # content 不変
-        self.assertEqual(seed["strength"], 2)
+        self.assertEqual(seed["strength"], 1)   # 既に在る行は書き換えない
         self.assertEqual(seed["history"], [])
+        # 似ていない名指しは組にせず、別の種子 (#31)
+        r3 = self.store.imprint(sansho.Turn(user_text="猫は最高 p/ 猫", assistant_text=""),
+                                {"action": "reinforce", "target_id": r1["seed"]["id"], "content": "全然違う文",
+                                 "conditions": ["猫"], "polarity": "善", "kind": "所在",
+                                 "evidence": {"source": "user", "span": "猫は最高 p/"}})
+        assert_planted_apart(self, r3)
 
-    def test_assistant_only_reinforce_onto_user_span_target_is_recorded_only_even_if_dissimilar(self):
-        # #105 D: 越境 (依他起 → 圓成實) でも、内容が似ていなくても、user の逐語を持つ種子には記録のみ。
+    def test_assistant_only_reinforce_onto_user_span_target_dissimilar_is_planted_apart(self):
+        # #105 D は本文が似る (か答えの引用が相手の本文の半分以上を含む) ときだけ記録のみ (§3)。似ていなければ別の種子で、相手は強まらない。
         turn1 = sansho.Turn(user_text="猫が好き p/ 猫", assistant_text="")
         r1 = self.store.imprint(turn1, {"content": "猫が好き", "conditions": ["猫"], "polarity": "善","kind": "所在",
                                         "evidence": {"source": "user", "span": "猫が好き p/"}})
@@ -1129,12 +1136,9 @@ class TestImprintWindowAndActions(unittest.TestCase):
         r2 = self.store.imprint(turn2, {"action": "reinforce", "target_id": r1["seed"]["id"], "content": "犬は静か(推定)",
                                         "conditions": ["犬"], "polarity": "善","kind": "所在",
                                         "evidence": {"source": "assistant", "span": "犬は静かなのでしょう"}})
-        self.assertIsNone(r2["is_new"])
-        self.assertIsNone(r2["seed"])
-        self.assertEqual(r2["user_span_match"], r1["seed"]["id"])
-        self.assertIn("記録のみ", r2["reason"])
+        assert_planted_apart(self, r2)
+        self.assertIn("似ていないので記録のみにしない (#{})".format(r1["seed"]["id"]), r2["reason"])
         self.assertEqual(self.store.get_by_ids([r1["seed"]["id"]])[0]["strength"], 1)
-        self.assertEqual(len(self.store.list_seeds()), 1)
 
     def test_reinforce_with_class_mismatch_on_target_without_user_span_falls_back_to_new(self):
         turn1 = sansho.Turn(user_text="x 猫", assistant_text="猫が好きなのでしょう 猫")
@@ -1350,7 +1354,7 @@ class TestImprintWindowAndActions(unittest.TestCase):
         two_turns = one_turn + [
             LedgerTurn(user_text="そうなの 散歩", assistant_text="はい、散歩が必要です 散歩", id=22, life=1)
         ]
-        self.store.imprint(two_turns, {"content": "犬には散歩が要る", "conditions": ["散歩"], "polarity": "無記","kind": "所在",
+        self.store.imprint(two_turns, {"action": "reinforce", "target_id": r1["seed"]["id"], "content": "犬には散歩が要る", "conditions": ["散歩"], "polarity": "無記","kind": "所在",
                                        "evidence": [{"source": "assistant", "span": "はい、散歩が必要です"}]})
         self.assertEqual([s["strength"] for s in self.store.germinate("散歩の話")], [2])
 

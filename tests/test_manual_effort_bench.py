@@ -225,7 +225,7 @@ class TestDryRun(_Case):
                 return {"source": "user", "span": users.get(n + 1, "TOK{:02d} {} ユーザーの発言 {}".format(n + 1, SECRET, n + 1))}
             return {"source": "assistant", "span": assistants.get(n + 1, "アシスタントの返答 {} {}".format(SECRET, n + 1))}
 
-        contents = ["植えた種子: フック再入の回避", "別件の記録 xyz 設定の置き場"]
+        contents = ["植えた種子: フック再入の回避 (一)", "植えた種子: フック再入の回避 (二)"]   # 群は本文が似る員だけ (spec 2026-12-23-one-saying-one-seed-impl §4)
         planted = json.dumps([{
             "action": "new", "target_id": None, "content": contents[n], "conditions": conditions,
             "polarity": "無記",
