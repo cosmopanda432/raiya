@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from raiya.engine import MemoryEngine  # noqa: E402
 from raiya.inspect_cli import _seed_head_lines  # noqa: E402
-from raiya.manas import _places, _render_index_line, _render_seed_line, _seed_line_forms  # noqa: E402
+from raiya.manas import _is_free_neighbour, _places, _render_index_line, _render_seed_line, _seed_line_forms  # noqa: E402
 from raiya.snapshot import write_state  # noqa: E402
 
 
@@ -256,7 +256,7 @@ _WIDE = set("、。，．｡､「」『』｢｣（）［］｛｝【】〔〕�
 def _naive_bounded(raw, i, place):
     """§10 の 7 を実装と別に素朴に書いたもの。"""
     def free(ch):
-        return ch == "" or ch.isspace() or ch in _WIDE or bool(re.match("[ぁ-ゟ゠-ヿ㐀-䶿一-鿿豈-﫿々ｦ-ﾟ]", ch))
+        return ch == "" or ch.isspace() or ch in _WIDE or bool(re.match("[ぁ-ゟ゠-ヿ㐀-䶿一-鿿\uf900-\ufaff々ｦ-ﾟ]", ch))
 
     def char(k):
         return raw[k] if 0 <= k < len(raw) else ""
@@ -309,6 +309,40 @@ class TestRule6Join(_PlaceCase):
             self.assertIn("docs/specs/x.md", line)
             self.assertNotIn("未 commit", line)
             self.assertNotIn("push", line)
+
+
+class TestAfterKanji(_PlaceCase):
+    """Issue #32 (spec 2026-12-24-path-after-kanji-design §3・§7 の 1・2)。"""
+
+    def test_japanese_relative_path_is_drawn_as_written(self):
+        tmp = tempfile.mkdtemp(prefix="raiya_place_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)   # 自作の tmp だけ
+        os.makedirs(os.path.join(tmp, "docs", "設計書", "証拠", "x1", "y1"))
+        self.assertPlace("docs/設計書/証拠/x1/y1/ にある", "docs/設計書/証拠/x1/y1/")
+        self.assertPlace("倶舎論/T1558/a.txt を読んだ", "倶舎論/T1558/a.txt")
+
+    def test_real_path_position_is_the_later_occurrence(self):
+        self.assertEqual(_places("証拠/x1/y1 と /x1/y1"), ["証拠/x1/y1", "/x1/y1"])
+        self.assertEqual(_places("証拠/x1/y1 と docs/a.md と /x1/y1"), ["証拠/x1/y1", "docs/a.md", "/x1/y1"])
+
+    def test_position_skips_occurrences_extraction_does_not_take(self):
+        # 拒む字の後ろ・`…` (抽出は `...` に替えて読む) の後ろの出現は、絶対 path の位置にしない
+        self.assertEqual(_places("$/x/y と docs/a.md と /x/y"), ["docs/a.md", "/x/y"])
+        self.assertEqual(_places("\u2026/x/y と docs/a.md と /x/y"), ["\u2026/x/y", "docs/a.md", "/x/y"])
+
+
+class TestJapaneseNeighbourRange(_PlaceCase):
+    """§10 切り出し 7: 互換漢字の範囲は U+F900〜U+FAFF (ハングルなどは日本語の字でない)。"""
+
+    def test_range_ends(self):
+        for ch in ("\ud55c", "\ua000", "\uf8ff"):
+            self.assertFalse(_is_free_neighbour(ch), hex(ord(ch)))
+        for ch in ("\uf900", "\ufaff", "\u9fff"):
+            self.assertTrue(_is_free_neighbour(ch), hex(ord(ch)))
+
+    def test_hangul_after_relative_path_is_not_a_boundary(self):
+        self.assertContent("docs/a.md\ud55c を見た")
+        self.assertContent("src/x/mod\ud55c を見た")
 
 
 class TestConditionTag(unittest.TestCase):

@@ -8,6 +8,7 @@ import copy
 import errno
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -16,11 +17,13 @@ from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from raiya import alaya  # noqa: E402
 from raiya.alaya import (  # noqa: E402
     GERMINATION_REASON_DORMANT,
     INDEX_REASON_DORMANT,
     _absent_local_paths,
     extract_local_paths,
+    form_in_user_spans_for_kind,
 )
 from raiya.engine import INJECT_DISPOSITIONS_ENV, MemoryEngine  # noqa: E402
 from tests.test_inspect import P, _ids, _seed, _tree_digest, _write_state  # noqa: E402
@@ -126,6 +129,85 @@ class TestExtractLocalPaths(unittest.TestCase):
 
     def test_no_path(self):
         self.check("資料は共有の場所にある。", [])
+
+
+class TestSlashAfterKanjiOrKatakana(unittest.TestCase):
+    """Issue #32 (spec 2026-12-24-path-after-kanji-design §3): 漢字・カタカナの直後の `/` は絶対 path の始まりでない。"""
+
+    def check(self, text, expected):
+        self.assertEqual(extract_local_paths(text), tuple(expected), text)
+
+    def test_issue_32_relative_path_with_japanese_segments(self):
+        self.check("docs/設計書/証拠/x1/y1/ にある", [])
+
+    def test_no_slash_before_and_katakana_and_iteration_and_halfwidth(self):
+        for text in ("倶舎論/T1558/a.txt", "メモ/x1/y1", "フォルダー/x1/y1", "様々/x1/y1", "ﾒﾓ/x1/y1"):
+            self.check(text, [])
+
+    def test_every_listed_range_end(self):
+        for ch in "ァヺーヿ々㐀䶿一鿿\uf900\ufaffｦﾟ":
+            self.check(ch + "/x1/y1", [])
+
+    def test_hiragana_and_delimiters_still_start_a_path(self):
+        self.check("設定は/srv/app/a.toml", ["/srv/app/a.toml"])
+        self.check("docs/のリンクを/home/x/y", ["/home/x/y"])
+        for ch in "ぁゟ・･゠、。（「 한":
+            self.check(ch + "/x1/y1", ["/x1/y1"])
+        self.check("設定(/e/f)", ["/e/f"])
+
+    def test_tilde_after_kanji_is_still_a_path(self):
+        self.check("設定~/.config/a.toml", ["~/.config/a.toml"])
+        self.check("メモ~/a/b", ["~/a/b"])
+
+    def test_same_path_first_behind_kanji_then_real(self):
+        self.check("証拠/x1/y1 と /x1/y1", ["/x1/y1"])
+
+    def test_limits(self):
+        self.check("その後/data/home/x", [])   # 漢字の直後に貼り付いた本物の絶対 path は拾わない
+        self.check("まとめ/a/b", ["/a/b"])     # ひらがなの後ろは絶対 path と読む
+
+
+    def test_form_of_location_with_numeric_segments_after_kanji(self):
+        # spec §5 4 つ目: 漢字の区画も数字なら形にならず、数字でない区画を持てば區切りの語で形になる
+        for quote in ("2026年/12/24", "3月/12/4", "第3章/1/2"):
+            self.assertFalse(form_in_user_spans_for_kind("所在", [quote], []), quote)
+        self.assertTrue(form_in_user_spans_for_kind("所在", ["資料/2026/12"], []))
+
+
+class TestSlashRuleProperties(unittest.TestCase):
+    """§7 の 3 の全称の性質。旧 = 足した条件 (漢字・カタカナの正規表現) だけを外した実装。"""
+
+    ATOMS = ["/", "/", "/", "~", "~/", ".", "..", "\u2026", " ", ":", "$", "*", "<", ">", "\ufffc", "-", "#",
+             "a", "x1", "漢", "カ", "ー", "々", "ｱ", "は", "・", "、", "゠", "(", "docs",
+             "漢/a/b", "カ/x1/y", "は/a/b", " /a/b"]
+    FOLLOWED = re.compile("[ァ-ヺー-ヿ々㐀-䶿一-鿿\uf900-\ufaffｦ-ﾟ]/")
+
+    def texts(self):
+        rng = random.Random(32)
+        for _ in range(20000):
+            yield "".join(rng.choice(self.ATOMS) for _ in range(rng.randint(1, 10)))
+
+    def old(self, text):
+        with mock.patch.object(alaya, "_WORD_BEFORE_SLASH_RE", re.compile("(?!)")):
+            return extract_local_paths(text)
+
+    def test_properties(self):
+        same_checked = dropped = returned = 0
+        for text in self.texts():
+            old, new = self.old(text), extract_local_paths(text)
+            if not self.FOLLOWED.search(text):   # (a)
+                self.assertEqual(new, old, text)
+                same_checked += bool(old)
+            self.assertLessEqual(set(new), set(old), text)   # (b)
+            dropped += set(new) != set(old)
+            replaced = text.replace("\u2026", "...")
+            for path in new:   # (c)
+                returned += 1
+                starts = [m.start() for m in re.finditer("(?=" + re.escape(path) + ")", replaced)]
+                self.assertTrue(any(alaya._can_start_path(replaced, i) for i in starts), (text, path))
+                self.assertTrue(any(not (path[0] == "/" and self.FOLLOWED.match(replaced[max(i - 1, 0):i + 1]))
+                                    for i in starts), (text, path))
+        self.assertGreater(min(same_checked, dropped, returned), 50)
 
 
 class _TmpCase(unittest.TestCase):
@@ -293,6 +375,13 @@ class TestDormancyInRecall(_TmpCase):
         self.assertEqual(_ids(x["seeds"]), _ids(r["seeds"]))
         self.assertEqual(_ids(x["index"]), _ids(r["index"]))
         self.assertEqual(x["narrative"], r["narrative"])
+
+    def test_japanese_relative_path_location_is_not_dormant(self):
+        seed = _seed(1, ["資料"], kind="所在", content="docs/設計書/証拠/x1/y1/ にある")
+        self.assertEqual(_absent_local_paths(seed), ())
+        eng = self.engine([seed])
+        self.assertEqual(_ids(eng.recall("資料", project=P)["seeds"]), [1])
+        self.assertEqual(_ids(eng.recall("無関係", project=P)["index"]), [1])
 
     def test_returns_when_path_comes_back(self):
         p = self.path("later.md")

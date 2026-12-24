@@ -15,8 +15,9 @@ import copy
 import re
 
 from . import sansho
-from .alaya import (_PATH_CHARS, URL_RE, _is_locator_token, approval_only, conjecture_only, doubt_judgement,
-                    extract_local_paths, has_user_span, seed_conditions, seed_kind, topic_outside_quotes)
+from .alaya import (_PATH_CHARS, URL_RE, _can_start_path, _is_locator_token, approval_only, conjecture_only,
+                    doubt_judgement, extract_local_paths, has_user_span, seed_conditions, seed_kind,
+                    topic_outside_quotes)
 
 INITIAL_EGO_WEIGHT = 1.0
 EGO_WEIGHT_FLOOR = 0.1
@@ -148,7 +149,7 @@ _EXTENSION_RE = re.compile(r"^(.*?\.[A-Za-z][A-Za-z0-9]{0,5})(?!" + _PATH_CHAR_C
 _PATH_HEAD_RE = re.compile("^" + _PATH_CHAR_CLASS + "+")   # 拡張子が無ければ先頭の path の字の連まで
 # 境の規則 (spec §10 切り出し 7): 整えた場所の前後に接してよい字を挙げる。挙げていない字に接したら拾わない。
 _FREE_MARKS = frozenset("、。，．｡､「」『』｢｣（）［］｛｝【】〔〕《》〈〉“”‘’＜＞・･；：！？")   # どちら側でもよい全角の句読点・括弧・引用符
-_JAPANESE_RE = re.compile("[ぁ-ゟ゠-ヿ㐀-䶿一-鿿豈-\ufaff々ｦ-ﾟ]")   # どちら側でもよい日本語の字
+_JAPANESE_RE = re.compile("[ぁ-ゟ゠-ヿ㐀-䶿一-鿿\uf900-\ufaff々ｦ-ﾟ]")   # どちら側でもよい日本語の字
 _BEFORE_MARKS = frozenset("([\"'`<,;:|")   # 前だけ: その 1 つ前が path の字でないとき
 _AFTER_MARKS = frozenset(")]\"'`>,;:|?!.")   # 後ろだけ: その 1 つ後が path の字でないとき
 _AFTER_EXTENSION_MARKS = frozenset(",;:|(")   # 拡張子が在る場所の後ろ: 1 つ後を問わない
@@ -202,9 +203,9 @@ def _relative_place(word):
 
 def _find_path(raw, path, start):
     """`extract_local_paths` が返した `path` の原文での位置 (`start` 以後、無ければ -1)。相対 path や URL の途中の同じ字は飛ばす
-    (抽出の起点の条件と同じく、直前が path の字か `:` の出現は起点でない)。"""
+    (抽出の起点の条件 `alaya._can_start_path` を満たさない出現は起点でない)。"""
     pos = raw.find(path, start)
-    while pos > 0 and (raw[pos - 1] in _PATH_CHARS or raw[pos - 1] == ":"):
+    while pos >= 0 and not _can_start_path(raw, pos):
         pos = raw.find(path, pos + 1)
     return pos
 

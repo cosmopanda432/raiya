@@ -1053,13 +1053,31 @@ def seed_groups(seeds):
 _PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+@%~/")
 _PATH_REJECT_CHARS = frozenset("*?[]{}$\\<>\ufffc")
 _DOTS_ONLY = re.compile(r"\.+\Z")
+_WORD_BEFORE_SLASH_RE = re.compile("[ァ-ヺー-ヿ々㐀-䶿一-鿿\uf900-\ufaffｦ-ﾟ]")   # 漢字・カタカナ (直後の `/` は相対 path の途中)
+
+
+def _can_start_path(text, i):
+    """`text[i]` (`/` か `~`) を絶対 path の始まりとしてよい前の字か (spec 2026-12-24-path-after-kanji §7 の 1)。純関数。
+    直前が path の字・`:`・拒む字・`…` (抽出は `...` に替えて読む) なら不可。`/` は直前が漢字・カタカナでも不可
+    (`~/` にはこの条件を当てない)。`extract_local_paths` と `manas._find_path` が共有する。"""
+    if i == 0:
+        return True
+    prev = text[i - 1]
+    if prev in _PATH_CHARS or prev == ":" or prev == "\u2026" or prev in _PATH_REJECT_CHARS:
+        return False
+    return not (text[i] == "/" and _WORD_BEFORE_SLASH_RE.match(prev))
 
 
 def extract_local_paths(text):
     """所在の content からローカル絶対 path を抽出する (dormancy spec §4.1)。純粋関数・stat なし・`~` 未展開。
 
     書かれたとおりの文字列を、出現順・重複除去の tuple で返す。URL / `host:/path` / 相対 path /
-    glob・変数・`<elided …>` と接する path / 途中が省略された path は対象外 (照合不能 = 休眠させない)。"""
+    glob・変数・`<elided …>` と接する path / 途中が省略された path は対象外 (照合不能 = 休眠させない)。
+
+    漢字・カタカナの直後の `/` は相対 path の途中とみなして始点にしない (#32, spec 2026-12-24-path-after-kanji §3)。
+    限界 (§5): `その後/data/home/x` のように漢字の直後に貼り付いた本物の絶対 path は拾わない。
+    `まとめ/a/b` のようにひらがなで終わる区画の後ろは絶対 path と読む (望ましい動きではないが、
+    `設定は/srv/…` と字で分けられない)。"""
     if not isinstance(text, str):
         return ()
     text = text.replace("\u2026", "...")
@@ -1073,11 +1091,7 @@ def extract_local_paths(text):
             anchor = i + 1 < n and text[i + 1] in _PATH_CHARS and text[i + 1] != "/"
         elif ch == "~" and text.startswith("~/", i):
             anchor = i + 2 < n and text[i + 2] in _PATH_CHARS and text[i + 2] != "/"
-        if anchor and i > 0:
-            prev = text[i - 1]
-            if prev in _PATH_CHARS or prev == ":" or prev in _PATH_REJECT_CHARS:
-                anchor = False
-        if not anchor:
+        if not (anchor and _can_start_path(text, i)):
             i += 1
             continue
         j = i
