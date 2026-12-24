@@ -2828,8 +2828,9 @@ class _ImprintRecord:
             "proposal": copy.deepcopy(proposal),
             "decision": decision["decision"],
             "reason": decision["reason"],
-            # 決定が書き込んだ種子の id (inspect spec §2.2)。new = 新しい id、merge/reinforce/supersede =
-            # 書き込んだ先の id。reject と 遍計所執 は None のまま。古い行には欄が無い (書き換えない)。
+            # 決定が指す種子の id (inspect spec §2.2)。植えた (名指しの強化・復唱の組を含む) = 新しい id、supersede =
+            # 置き換えた種子の id (横断で隠した種子は入れない)、記録のみ・取り下げ照合・双子照合 = 当たった種子の id。
+            # reject と 遍計所執 は None のまま。古い行には欄が無い (書き換えない)。
             "seed_id": None,
         }
         self.result = dict(decision)
@@ -4207,7 +4208,7 @@ class AlayaStore:
         return self._plant_seed(reading, rec)   # 段 13
 
     def _quarantine_proposal(self, proposal, decision, life, rec):
-        """段 1: 遍計所執 (非接地) の提案を隔離に記帳して終わる (改修5 §4.3)。隔離を書く 2 つの段の 1 つ (種子は書かない)。
+        """段 1: 遍計所執 (非接地) の提案を隔離に記帳して終わる (改修5 §4.3)。隔離を書く段はここだけ (追記は `_append_quarantine`。種子は書かない)。
         戻り値は `imprint` の戻り値 (`rec.result`)。"""
         content, polarity = _content_and_polarity(proposal)
         # 隔離は形の検査より先 (改修5 §4.3「遍計所執は従来どおり先に quarantine」): 非接地の観測記録を

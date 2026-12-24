@@ -68,7 +68,7 @@ facade (`raiya.engine.MemoryEngine`) の中核の動詞は次の9つ (記憶機�
 | 動詞 | 入力 | 出力 | LLM |
 |---|---|---|---|
 | `recall(text, context=None, project=None, session_start=False, session_id=None)` | 文字列 + 文脈窓 (文字列リスト) + project (`None` は全域の種子だけ) + 最初の想起か | `{"seeds": [...], "narrative": str, "index": [...], "resume": ..., "circles": {...}, "alaya_warning": str\|None, "manas_warning": str\|None}` (`resume` = 再開点。`circles` = `siblings`/`groups`/`global` は各円の項目のリスト、`cut`/`chars`/`max_chars` は容量で落とした件数・字数・上限の数値、`shortened` は ① で縮めて描いた種子の id = `no_summary` (要約を外した) / `name_only` (名だけ)) | 不使用 |
-| `imprint(turns, proposals, project=None)` | `Turn` または `Turn` の列 (`ObservedTurn` の列も受ける。下記[「観測の窓」](#観測の窓-観測つきの往復)) + 提案リスト | 決定リスト (`decision` = 圓成實/依他起/遍計所執/reject/取り下げ照合/双子照合) | 不使用 |
+| `imprint(turns, proposals, project=None)` | `Turn` または `Turn` の列 (`ObservedTurn` の列も受ける。下記[「観測の窓」](#観測の窓-観測つきの往復)) + 提案リスト | 決定リスト (`decision` = 圓成實/依他起/遍計所執/reject/取り下げ照合/双子照合。欄は下記[「imprint の決定」](#imprint-の決定)) | 不使用 |
 | `record_turn(user_text, assistant_text, session_id=None, grounding_text=None, project=None, tool_refs=None, prior_assistant_text=None)` | 往復本文 | `{"ledger_id": int, "pending": int}` | 不使用 |
 | `consolidate(notes=None, debug=None)` | なし (台帳の未統合窓を読む) | `{"window": [台帳id], "window_sessions": int, "proposals": [...], "decisions": [...], "skipped": None/"empty"/"already_consolidated"/"partial_overlap"/"unparseable"}` | **使用** (CLI/hooks 専用) |
 | `propose(turn, notes=None)` | `Turn` | 提案リスト (evidence 付き) | **使用** (CLI モード専用) |
@@ -81,6 +81,25 @@ facade (`raiya.engine.MemoryEngine`) の中核の動詞は次の9つ (記憶機�
 (種子の取り下げ・置換・復帰。`raiya-correct` 経由で、MCP には出さない) と、読むだけの観測の動詞
 `inspect_seeds` / `injection_log` / `seed_provenance` / `explain_recall` (`raiya-inspect` 用。
 何も書かない) がある。
+
+#### imprint の決定
+
+`imprint` の戻り値 (と `consolidate` の `decisions`) の 1 件ごとに、植わったかは次の欄で読む。
+
+- **植わった** (`is_new: true`): 組でなければ (`same_as` が無ければ) `seed` は新しい種子。`action: "reinforce"` で
+  植わったときも相手の種子は書き換わらない (再開点 は下の「置き換え」)。
+- **組になった** (`is_new: true` と `reinforced: true` の両方・`same_as` = 相手の種子の id): 相手と `content` が似て
+  同じ kind・project だったので、同じ事として読む。`seed` は組の代表の写しで `strength` は組の和。代表は三性の強い方
+  (同じなら新しい方) なので、`seed["id"]` は今植えた種子の id とは限らない。
+- **復唱の組** (`is_new: true`・`reinforced: false`・`same_as`・`same_as_echo: true`): 植わるが強さは増えない。
+  `seed` は組の代表の写し。
+- **置き換え** (`is_new: false`・`superseded: true`): 名指しの `supersede` と 再開点 の置き換え (同じ project に生きた
+  再開点 が在れば `action` を問わない)。`seed` は置き換えた行の写しで、`strength` はその行だけの数 (組の和ではない)。
+- **植わらなかった** (`is_new: null`・`seed: null`): 記録のみ (`user_span_match` / `echo_match` / `settled_match`) と
+  `取り下げ照合` (`withdrawn_match`)・`双子照合` (`twin_match`)。欄の値は当たった種子の id。却下 (`reject`) と
+  `遍計所執` も `is_new: null`・`seed: null`。
+
+`reinforced` の欄があるのは組のときだけ。組と強さの和の読み方は [state](state.md) の「一つの言から一つの種」。
 
 #### 観測の窓 (観測つきの往復)
 
@@ -122,18 +141,25 @@ user の発話は無い。観測の本文は呼び手が組むもので、raiya 
 | 試行 | 植わらない | 植わる (対が要る) |
 
 - **試行 の見え方**: 索引に `(推定)` 付きで載る (上限 10 件。全体の上限 30 件に空きがあるときだけ)。発芽は強度 2 から。
-  類似の併合はしないので、同じ試行を強めるには `action: "reinforce"` と `target_id` で種子を名指しする。
+  名指しの無い提案は、同じ内容でも別の種子になる (取り下げ中の種子に似るときは植わらない)。同じ試行を強めるには `action: "reinforce"` と `target_id` で種子を
+  名指しする。通った名指し (縁を共有し、下の守りに当たらないもの) は相手を書き換えず新しい種子を植え、`content` が似ていれば組にして強さを足して読む
+  ([state](state.md) の「一つの言から一つの種」)。似ていなければ別の種子のまま。
   結果が変わったときも `target_id` を名指しした `supersede` で、同じ id の `content` が書き換わり、前の値は
-  `history` に残る (名指しの無い提案は、同じ内容でも別の種子になる)。人の窓の指示文・スキーマには 試行 は出ない
+  `history` に残る。人の窓の指示文・スキーマには 試行 は出ない
   (LLM に提案させる 5 種類のまま)。`audit()` の `kind_counts` には 試行 の鍵が出る (種子が 0 件でも `0` で在る)。
   `raiya-inspect show --kind 試行` で絞れる。`raiya-correct replace --new-kind` で選べるのは人の窓の 5 種類で、
   試行 は選べない。
 - **既存の種子を名指しするときの守り**: 観測の窓から `target_id` で既存の種子を名指ししても、人の窓と同じ守りが窓に関係なく
   効く。圓成實 の種子への `supersede` は越境として new に倒れ (`supersede 不可: 依他起は圓成實を置換できない(越境)`)、
-  user の逐語を持つ種子への `reinforce` は「記録のみ」になって強度は変わらない
-  (圓成實 の種子で記録のみになるのは、target が同じ project・同じ kind で、superseded でも取り下げ中でもないときだけ。
-  圓成實 の種子でそれ以外は `reinforce 不可: クラスが一致しない(越境)ため new として扱う` で、新しい種子が植わる)。観測の窓の提案は 依他起 なので、
-  user が言った種子 (圓成實) を観測で書き換えたり強めたりはできない。
+  user の逐語を持つ種子への `reinforce` は、target が同じ project・同じ kind で superseded でも取り下げ中でもなければ、
+  `content` が似るか、行いの側の引用 (観測の本文の span を含む assistant 側の span) が相手の `content` の字 (2-gram) の
+  半分以上を含むとき「記録のみ」になって何も植わらない。それ以外は新しい提案として扱い、先の判定に当たらなければ
+  別の種子が植わる (組にはならない)。
+  圓成實 の種子で target の project か kind が違うときなどは `reinforce 不可: クラスが一致しない(越境)ため new として扱う` で、
+  同じく新しい提案になる。
+  また、名指しの `reinforce` は、取り下げ中の種子と `content` が似る (閾値以上で、生きた種子のどれよりも近い) なら、
+  その種子の三性・kind を問わず (同じ project)、`取り下げ照合` になり植わらない。
+  観測の窓の提案は 依他起 なので、user が言った種子 (圓成實) を観測で書き換えたり強めたりはできない。
 - **今の入口**: 観測の窓を作れるのは、`MemoryEngine.imprint` を直に呼ぶライブラリの呼び手と、`raiya-hook observe`
   (bash の呼び出し 1 回 = 観測の往復 1 つにして `imprint` を 1 回呼ぶ。[API](api.md)) の 2 つ。Claude Code の hooks・
   `raiya-hook` のほかの動詞 (`recall` / `record` / `consolidate` / `session_end` / `compact`)・MCP の

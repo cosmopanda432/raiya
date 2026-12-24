@@ -33,7 +33,7 @@ exit 0 = 処理した (skip と内部失敗を含む)、exit 2 = 契約拒否 (`
 `proposals` (1〜8 件。各要素は `kind` = `試行` だけ・`content` (1〜2000 字)・`conditions` (1〜8 件・各 1〜256 字)・`evidence` (1〜8 件・各 `{"span"}` で `span` は 1〜2000 字) で、鍵はこの 4 つだけ。`action` / `target_id` / `source` / `polarity` / `sansho` は受けない = 新しい種子を植える提案だけ) を取る。
 観測 1 件が `ObservedTurn` 1 つ (行い = `command`、観測の本文 = `output`) になり、`<private>` を除いてから 8000 字に収めて (超えたら頭と末尾を残す) `engine.imprint` を 1 回呼ぶ。
 台帳は書かず、種子と `imprint_log` だけが増える。`project` は `record` と同じ決め方 (セッションの始まりの project) で、無ければ `skip:no_project` で何も植えない。
-ok のとき `project` / `results` (提案ごとの `decision` / `kind` / `seed_id` / `is_new`) / `planted` を返す。
+ok のとき `project` / `results` (提案ごとの `decision` / `kind` / `seed_id` / `is_new`) / `planted` (`is_new` が真の件数) を返す。
 **内部** (凍結しない): `withdraw_seed` / `replace_seed` / `restore_seed`、`inspect_seeds` / `injection_log` /
 `seed_provenance` (assistant の span の `body_field` は `assistant_text` か、span がその欄に無く行の `prior_assistant_text` に在るとき
 `prior_assistant_text`。観測の窓で観測の本文に接地した span (台帳に無い往復の写し) では `turn.observation_text`。値を足すのは非破壊) / `explain_recall`、`begin_new_life`、engine の属性、注入文
@@ -51,7 +51,14 @@ str で `strip()` が空でないときだけ行にキーを書き、`<private>`
 台帳に無い往復の写し (`evidences` の項の `turn` と `imprint_log` の `turn`) の任意キー `observation_text` と
 `observation_ref` (観測の往復だけ)。追加だけで、`Turn` だけの入力の結果と既存の行は変わらない。MCP は観測の窓を
 受けない。`raiya-hook` は動詞 `observe` だけが受ける (上の `observe` の段落)。
-種子は上の「種子スキーマ」の欄 + `withdrawn`。台帳のカーソル `next_id` / `consolidated_upto` (`meta` 表の `ledger.next_id` / `ledger.consolidated_upto`)。
+種子は[「種子スキーマ」](state.md)の欄 + `withdrawn`。台帳のカーソル `next_id` / `consolidated_upto` (`meta` 表の `ledger.next_id` / `ledger.consolidated_upto`)。
+
+**熏習の結果の欄** (`imprint` の戻り値・`consolidate` の `decisions`・MCP `memory_imprint`。欄の読み方は[使い方](usage.md)の「imprint の決定」):
+通った名指しの強化は相手を書き換えず新しい種子を植えるので (#31。再開点 は例外で、同じ project に生きた 再開点 が在れば置き換えになる)、`is_new` と `reinforced` は同時に真になりうる
+(`reinforced` が真でも `is_new` は偽とは限らない。植わったかは `is_new` を先に見る)。組にしたときは結果と種子に任意キー
+`same_as` (int)・`same_as_echo` (bool。復唱のときだけ) が足される。欄の削除・型の変更は無い。組にしたとき
+(`same_as` が在るとき) に返す `seed` の `strength` は組の和。`supersede` が返す `seed` と、DB の行 (`raiya-inspect show` が
+見せる種子) では、その種子だけの数。
 
 **互換規則** (コンテキスト設計書 S2 の継承):
 - raiya が**出す**もの (台帳の行・種子・戻り値・MCP 結果) は、欠けてよい任意キーを足すことと、意味を変えずに列挙値を

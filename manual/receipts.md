@@ -31,7 +31,7 @@ LLM 非依存・台本化した往復列+提案列を実体の `raiya.alaya.Alay
 結果はコード移植前 (cosmicanalysis 波2) と全指標一致 (捏造遮断率=1.0 (4/4)・圓成實誤付与=0
 件・書換件数=0件・越境併合=0件・想起精度=precision 1.0/recall 1.0)。P-M3 (新旧併合規則の
 比較。新規則側は`raiya.alaya`本体・旧規則側は`scripts/receipt_harness.py`内のテスト専用参照実装)
-は `hit: true` (旧規則誤併合2件 / 新規則誤併合0件)。
+は `hit: true` (旧規則誤併合2件 / 新規則誤併合0件)。類似の併合そのものをやめた (#31) ので、今の新規則側の 0 件は併合しないことの帰結でもある。
 
 ### 改修5 想起 fixture (`receipts/recall_before.json` / `receipts/recall.json`)
 
@@ -47,8 +47,8 @@ kind ごとの precision / recall・性向の混入・他 project の混入を�
 |---|---|---|
 | 性向の混入 (7 クエリ合計) | 176 | **0** |
 | 他 project の混入 | 77 | **0** |
-| 決定 precision / recall | 0.13 / 0.71 | 0.20 / 1.00 |
-| 索引の件数 (クエリごと) | 30 ずつ | 4〜11 (その project の決定系のみ) |
+| 決定 precision / recall | 0.13 / 0.71 | 0.18 / 1.00 |
+| 索引の件数 (クエリごと) | 30 ずつ | 2〜11 (その project の決定系のみ) |
 
 ### §5.2 実 LLM smoke (`receipts/smoke.json` / `receipts/judgment_smoke.json`)
 
