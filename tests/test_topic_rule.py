@@ -5,6 +5,7 @@ LLM は呼ばない。テストは自分で作った `tempfile.mkdtemp` だけ�
 新しい定数・関数は、テストの本体の中で `alaya.X` として引く (モジュールの先頭で import しない)。
 """
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -557,7 +558,8 @@ class TestPartialQuoteOfBarredTurn(_Base):
         rows = self.borrow_rows(user="案 B\nGO")
         gate = engine._gate_window(rows)
         d = sansho.evaluate_proposal(_proposal([("user", "案 B")]), gate)
-        self.assertEqual(alaya._topic_bodies(d["spans"], gate, None, user_side=True), [BODY])
+        # 同じ発言の本文も足す (2026-12-24-topic-in-same-utterance-design §8 の 4)
+        self.assertEqual(alaya._topic_bodies(d["spans"], gate, None, user_side=True), ["案 B\nGO", BODY])
 
 
 class TestOrderPairBeforeBorrowed(_Base):
@@ -650,10 +652,11 @@ class TestMoreBorrowScenes(_Base):
         self.assertEqual(ok["kind"], "決定", ok["reason"])
 
     def test_first_turn_without_prior_does_not_borrow(self):
-        rows = [_row("SQLite の件です。" + GO, "了解です", ledger_id=1)]
+        # 縁はこの往復の後の返答にだけ在る (同じ発言にも前の本文にも無い)
+        rows = [_row(GO, "SQLite を使います。", ledger_id=1)]
         r = self.imp(rows, [("user", GO)])
         self.assertEqual(r["kind"], "性向", r["reason"])
-        with_prior = [_row("SQLite の件です。" + GO, "了解です", prior=BODY, ledger_id=1)]
+        with_prior = [_row(GO, "SQLite を使います。", prior=BODY, ledger_id=1)]
         self.assertEqual(self.imp(with_prior, [("user", GO)], store=self._store())["kind"], "決定")
 
     def test_body_of_another_project_is_not_read(self):
@@ -674,7 +677,7 @@ class TestMoreBorrowScenes(_Base):
 
 
 class TestTopicTag(unittest.TestCase):
-    """札「話題は前の文から」(§7.5 の 5)。種子の欄だけから求め、描く所の全部で「一部推定」の並びに揃える。"""
+    """札「話題は引用の外から」(§7.5 の 5)。種子の欄だけから求め、描く所の全部で「一部推定」の並びに揃える。"""
 
     def _seed(self, spans, conds=("DB", "SQLite"), kind="決定", history=None, sansho_class="圓成實", strength=1):
         evidences = []
@@ -710,8 +713,8 @@ class TestTopicTag(unittest.TestCase):
 
     def test_tag_is_drawn_everywhere_the_partial_tag_is(self):
         seed = self._seed([("user", GO), ("assistant", "次へ進めます。")])
-        tag = manas.TOPIC_FROM_PRIOR_TAG
-        self.assertEqual(tag, "話題は前の文から")
+        tag = manas.TOPIC_OUTSIDE_QUOTES_TAG
+        self.assertEqual(tag, "話題は引用の外から")
         line1 = manas._render_seed_line(seed)
         line3 = manas._render_index_line(seed)
         base, nosum, name = manas._seed_line_forms(seed)
@@ -727,7 +730,7 @@ class TestTopicTag(unittest.TestCase):
 
     def test_tag_in_every_branch_that_can_carry_it(self):
         # 承認の対だけの種子 (見出しは content)・推量だけの種子 (「決定(推量)」)・既定の枝。縁が引用のどれにも無いとき、どれも札を持つ (名だけの形も)
-        tag = manas.TOPIC_FROM_PRIOR_TAG
+        tag = manas.TOPIC_OUTSIDE_QUOTES_TAG
         pair = self._seed([("assistant", "次は実装を進めます。"), ("user", "推奨でGO")], sansho_class="依他起")
         self.assertTrue(alaya.approval_only(pair))
         conjecture = self._seed([("user", "それがよいかもしれない")])
@@ -742,9 +745,9 @@ class TestTopicTag(unittest.TestCase):
 
     def test_tag_without_assistant_evidence(self):
         seed = self._seed([("user", GO)])
-        self.assertIn("・要約: DB は SQLite を使う・" + manas.TOPIC_FROM_PRIOR_TAG, manas._render_seed_line(seed))
-        self.assertIn(manas.TOPIC_FROM_PRIOR_TAG, manas._render_index_line(seed))
-        self.assertIn(manas.TOPIC_FROM_PRIOR_TAG, manas._seed_line_forms(seed)[2])
+        self.assertIn("・要約: DB は SQLite を使う・" + manas.TOPIC_OUTSIDE_QUOTES_TAG, manas._render_seed_line(seed))
+        self.assertIn(manas.TOPIC_OUTSIDE_QUOTES_TAG, manas._render_index_line(seed))
+        self.assertIn(manas.TOPIC_OUTSIDE_QUOTES_TAG, manas._seed_line_forms(seed)[2])
 
     def test_tag_counts_in_the_length_cap(self):
         # 字数の上限の計算に札の字数が入る: 縁だけが違う (札の有無だけが違う) 2 つの種子で、上限を札の字数のぶん切ると、札つきだけが縮む
@@ -759,7 +762,7 @@ class TestTopicTag(unittest.TestCase):
         self.assertFalse(alaya.topic_outside_quotes(plain))
         full_plain = store.compose_injection([plain])
         full_tagged = store.compose_injection([tagged])
-        self.assertEqual(len(full_tagged["text"]) - len(full_plain["text"]), len("・" + manas.TOPIC_FROM_PRIOR_TAG))
+        self.assertEqual(len(full_tagged["text"]) - len(full_plain["text"]), len("・" + manas.TOPIC_OUTSIDE_QUOTES_TAG))
         cap = len(full_plain["text"])
         self.assertEqual(store.compose_injection([plain], max_chars=cap)["shortened"], {"no_summary": [], "name_only": []})
         self.assertEqual(store.compose_injection([tagged], max_chars=cap)["shortened"], {"no_summary": [7], "name_only": []})
@@ -773,6 +776,392 @@ class TestTopicTag(unittest.TestCase):
         manas._seed_line_forms(seed)
         alaya.topic_outside_quotes(seed)
         self.assertEqual(seed, before)
+
+
+class TestTopicFromSameUtterance(_Base):
+    """題を同じ発言の引用の外からも取る (設計書 2026-12-24-topic-in-same-utterance-design §3・§8、Issue #30)。"""
+
+    SPAN = "保存するのは案 A だけ。結果は全文のまま残す。"
+    AFTER = "裁定:\n1. " + SPAN + "\n   - 1 回の export に入れる表は 1 つ。"
+    BEFORE = "export の件。\n" + SPAN
+
+    def one_turn(self, user, evidence, conds, **kw):
+        rows = [_row(user, "記帳しました。", ledger_id=1)]
+        return self.imp(rows, evidence, conds=conds, content="保存するのは案 A だけ", **kw)
+
+    def test_condition_on_a_later_or_earlier_line_of_the_same_utterance(self):
+        for name, user in (("after", self.AFTER), ("before", self.BEFORE)):
+            with self.subTest(line=name):
+                r = self.one_turn(user, [("user", self.SPAN)], ["export"], store=self._store())
+                self.assertEqual((r["kind"], r.get("sansho")), ("決定", "圓成實"), r["reason"])
+                self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+                self.assertEqual(r["seed"]["kind"], "決定")
+
+    def test_condition_match_is_case_folded(self):
+        # 縁の接地は返答の "export"、題の照合は同じ発言の "EXPORT"
+        rows = [_row(self.BEFORE.replace("export", "EXPORT"), "export を記帳しました。", ledger_id=1)]
+        r = self.imp(rows, [("user", self.SPAN)], conds=["export"], content="保存するのは案 A だけ")
+        self.assertEqual(r["kind"], "決定", r["reason"])
+
+    def test_condition_absent_from_utterance_and_previous_body_is_unchanged(self):
+        rows = [_row("export はどうしますか", UNRELATED, ledger_id=1), _row("裁定:\n" + self.SPAN, "記帳しました。", ledger_id=2)]
+        r = self.imp(rows, [("user", self.SPAN)], conds=["export"], content="保存するのは案 A だけ")
+        self.assertNotEqual(r["kind"], "決定", r["reason"])
+        self.assertNotIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+
+    def test_barred_quote_or_turn_does_not_borrow(self):
+        cases = (
+            ("SQLite の件。\nそれでGO", "それでGO"),
+            ("SQLite の件。\nok", "ok"),
+            ("SQLite の件。\n先に進めるのは保留", "先に進めるのは保留"),
+            ("SQLite は保留。\n先に進める", "先に進める"),
+            ("先に進める\nSQLite は保留", "先に進める"),
+            ("SQLite はまだGOしない。\n先に進める", "先に進める"),
+        )
+        for user, quote in cases:
+            with self.subTest(user=user):
+                r = self.one_turn(user, [("user", quote)], COND, store=self._store())
+                self.assertNotEqual(r["kind"], "決定", r["reason"])
+                self.assertNotIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+        r = self.one_turn("SQLite の件。\n先に進める", [("user", "先に進める")], COND, store=self._store())
+        self.assertEqual(r["kind"], "決定", r["reason"])
+
+    def test_question_only_or_preference_quote_is_not_a_decision(self):
+        for user, quote in (("SQLite の件。\nどれにしますか？", "どれにしますか？"), ("SQLite の件。\nそれを使ってほしい", "それを使ってほしい")):
+            with self.subTest(quote=quote):
+                r = self.one_turn(user, [("user", quote)], COND, store=self._store())
+                self.assertNotEqual(r["kind"], "決定", r["reason"])
+                self.assertNotIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+
+    def test_approval_pair_side_does_not_read_the_utterance(self):
+        quote = "次は実装を進めます。"
+        for name, rows in (
+            ("推奨の往復の user の言に縁", [_row("SQLite の件はどうしますか", quote, ledger_id=1), _row("推奨でGO", "了解です", ledger_id=2)]),
+            ("承認の往復の user の言に縁", [_row(DB_Q, quote, ledger_id=1), _row("SQLite の件。\n推奨でGO", "了解です", ledger_id=2)]),
+        ):
+            with self.subTest(shape=name):
+                gate = engine._gate_window(rows)
+                d = sansho.evaluate_proposal(_proposal([("assistant", quote), ("user", "推奨でGO")]), gate)
+                self.assertIsNone(alaya._approval_pair(d["spans"], d["grounded_conditions"], gate))
+                kind, note = self.resolve(rows, [("assistant", quote), ("user", "推奨でGO")])
+                self.assertNotEqual(kind, "決定", note)
+
+    def test_unusable_turn_index_or_window_adds_nothing(self):
+        rows = [_row("別件です", "了解です", ledger_id=1), _row("SQLite の件。\n先に進める", "了解です", ledger_id=2)]
+        gate = engine._gate_window(rows)
+        d = sansho.evaluate_proposal(_proposal([("user", "先に進める")]), gate)
+        sp = d["spans"][0]
+        self.assertEqual(alaya._decision_form_how([sp], COND, gate), "borrowed")
+        self.assertIsNone(alaya._decision_form_how([sp], COND, None))
+        for bad in (None, True, -1, 2, "1"):
+            with self.subTest(turn_index=bad):
+                self.assertIsNone(alaya._decision_form_how([dict(sp, turn_index=bad)], COND, gate))
+        missing = {k: v for k, v in sp.items() if k != "turn_index"}
+        self.assertIsNone(alaya._decision_form_how([missing], COND, gate))
+
+    def test_value_outside_the_quote_is_not_absorbed_by_the_old_value(self):
+        old = ["検査用のログ", "保存期間", "30日"]
+        new = ["検査用のログ", "保存期間", "60日"]
+        store = self._store()
+        rows = [_row("検査用のログの保存期間を決めたい", "了解です", ledger_id=1),
+                _row("検査用のログの保存期間は30日にした。", "了解です", ledger_id=2)]
+        first = self.imp(rows, [("user", "検査用のログの保存期間は30日にした。")], store=store, conds=old,
+                         content="検査用ログの保存期間は30日を採用。")
+        self.assertEqual(first["kind"], "決定", first["reason"])
+        rows = [_row("次の件", UNRELATED, ledger_id=11),
+                _row("検査用のログの保存期間は60日。\nそれで進める", "了解です", ledger_id=12)]
+        r = self.imp(rows, [("user", GO)], store=store, conds=new, content="検査用ログの保存期間は60日を採用。",
+                     action="reinforce", target_id=first["seed"]["id"])
+        self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+        self.assertIn("値の食い違い", r["reason"])
+        self.assertTrue(r["is_new"], r["reason"])
+        self.assertNotIn("same_as", r)
+        self.assertEqual(store.get_by_ids([first["seed"]["id"]])[0]["strength"], first["seed"]["strength"])
+
+    def test_mixed_barred_and_plain_quotes(self):
+        # §9 の 2: 借りられるかは引用ごとに決める。借りられない引用が混ざっても、借りられる引用は題を借りる
+        cases = (
+            ("同じ往復", [_row("SQLite の件。\n先に進める\nGO", "了解です", ledger_id=1)], ["GO", "先に進める"]),
+            ("別の往復の保留", [_row("それは保留", "了解です", ledger_id=1), _row("SQLite の件。\n先に進める", "了解です", ledger_id=2)],
+             ["それは保留", "先に進める"]),
+        )
+        for name, rows, quotes in cases:
+            with self.subTest(shape=name):
+                r = self.imp(rows, [("user", q) for q in quotes], store=self._store())
+                self.assertEqual(r["kind"], "決定", r["reason"])
+                self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+                # 借りられない方の引用だけなら 決定 にならない
+                alone = self.imp(rows, [("user", quotes[0])], store=self._store())
+                self.assertNotEqual(alone.get("kind"), "決定", alone["reason"])
+
+    def test_topic_only_in_preference_sentence(self):
+        # §9 の 1: 好みの文は同じ発言の題の出所にしない
+        ja = "SQLite を使ってほしい。\nそれで進める"
+        en = "I prefer SQLite.\nMove on now"
+        cases = (
+            ("2 文を別々に引く", ja, ["SQLite を使ってほしい。", "それで進める"]),
+            ("後の文だけ引く", ja, ["それで進める"]),
+            ("全体を 1 本で引く", ja, [ja]),
+            ("英語 別々", en, ["I prefer SQLite.", "Move on now"]),
+            ("英語 後の文だけ", en, ["Move on now"]),
+        )
+        for name, user, quotes in cases:
+            with self.subTest(shape=name):
+                rows = [_row(DB_Q, UNRELATED, ledger_id=1), _row(user, "了解です", ledger_id=2)]
+                r = self.imp(rows, [("user", q) for q in quotes], store=self._store())
+                self.assertNotEqual(r.get("kind"), "決定", r["reason"])
+                self.assertNotIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+        # 対照: 好みの文とは別の文にも縁が在れば 決定
+        for user, quote in (("SQLite を使ってほしい。\nSQLite の件。\nそれで進める", "それで進める"),
+                            ("I prefer SQLite.\nAbout SQLite.\nMove on now", "Move on now")):
+            with self.subTest(control=user):
+                rows = [_row(DB_Q, UNRELATED, ledger_id=1), _row(user, "了解です", ledger_id=2)]
+                r = self.imp(rows, [("user", quote)], store=self._store())
+                self.assertEqual(r["kind"], "決定", r["reason"])
+
+    def test_dropped_preference_sentence_does_not_glue_neighbors(self):
+        # 除いた文の前後がつながって、どの文にも無い字の並びが題にならない
+        user = "保存\nあれをしてほしい\n期間の話。\nそれで進める"
+        rows = [_row(DB_Q, "保存期間を決めます。", ledger_id=1), _row("別件", UNRELATED, ledger_id=2), _row(user, "了解です", ledger_id=3)]
+        r = self.imp(rows, [("user", "それで進める")], conds=["保存期間"])
+        self.assertNotEqual(r.get("kind"), "決定", r["reason"])
+
+    def test_replace_seed_borrows_from_same_utterance(self):
+        eng = engine.MemoryEngine(state_dir=os.path.join(self.tmpdir, "eng"), new_life=False)
+        eng.record_turn("猫が好き", "はい", session_id="s")
+        first = eng.imprint(sansho.Turn("猫が好き", "はい"), [_proposal([("user", "猫が好き")], conds=["猫"], kind="性向", content="猫が好き")],
+                            project=PROJ)[0]
+        span = "保存するのは案 A だけ。結果は全文のまま残す。"
+        eng.record_turn("裁定:\n" + span + "\nexport の表は 1 つ。", "記帳しました。", session_id="s")
+        lid = eng.ledger.tail(1)[0]["id"]
+        r = eng.replace_seed(first["seed"]["id"], "太郎", "言い直し", [], ["猫が好き"],
+                             {"content": "保存するのは案 A だけ", "conditions": ["export"], "kind": "決定", "spans": [span]},
+                             window_ledger_ids=[lid])
+        self.assertEqual(r["replacement"]["kind"], "決定", r["replacement"]["reason"])
+        self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["replacement"]["reason"])
+
+    def test_restated_value_keeps_group(self):
+        store = self._store()
+        old = ["検査用のログ", "保存期間", "30日"]
+        rows = [_row("検査用のログの保存期間を決めたい", "了解です", ledger_id=1),
+                _row("検査用のログの保存期間は30日にした。", "了解です", ledger_id=2)]
+        first = self.imp(rows, [("user", "検査用のログの保存期間は30日にした。")], store=store, conds=old,
+                         content="検査用ログの保存期間は30日を採用。")
+        rows = [_row("次の件", UNRELATED, ledger_id=11),
+                _row("検査用のログの保存期間は60日でなく案2の30日のまま。\nそれで進める", "了解です", ledger_id=12)]
+        r = self.imp(rows, [("user", GO)], store=store, conds=old + ["案2"], content="検査用ログの保存期間は30日を採用。",
+                     action="reinforce", target_id=first["seed"]["id"])
+        self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+        self.assertNotIn("値の食い違い", r["reason"])
+        self.assertEqual(r.get("same_as"), first["seed"]["id"], r["reason"])
+
+    def test_value_in_preference_sentence_is_seen_by_vd(self):
+        # §10 の 1: 好みの文は題の出所にしないが、値を言ったかは数える (VD は同じ発言の全文を読む)
+        old = ["検査用のログ", "保存期間", "30日"]
+        new = ["検査用のログ", "保存期間", "60日"]
+        for name, body in (("前の本文に題が無い", UNRELATED), ("前の本文に題が在る", "検査用のログの保存期間を決めます。")):
+            with self.subTest(shape=name):
+                store = self._store()
+                rows = [_row("検査用のログの保存期間を決めたい", "了解です", ledger_id=1),
+                        _row("検査用のログの保存期間は30日にした。", "了解です", ledger_id=2)]
+                first = self.imp(rows, [("user", "検査用のログの保存期間は30日にした。")], store=store, conds=old,
+                                 content="検査用ログの保存期間は30日を採用。")
+                rows = [_row("次の件", body, ledger_id=11),
+                        _row("検査用のログの保存期間の件。\n60日にしてほしい。\nそれで進める", "了解です", ledger_id=12)]
+                r = self.imp(rows, [("user", GO)], store=store, conds=new, content="検査用ログの保存期間は60日を採用。",
+                             action="reinforce", target_id=first["seed"]["id"])
+                self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+                self.assertIn("値の食い違い", r["reason"])
+                self.assertNotIn("same_as", r)
+                self.assertEqual(store.get_by_ids([first["seed"]["id"]])[0]["strength"], 1)
+
+    def test_preference_marker_in_another_piece(self):
+        """限界 (§10 の 2) の固定: 好みの文は文の単位で除くので、好みの印と縁が別の「文」に切れると (見出しと箇条・文の途中の改行・`e.g.`)、
+        縁の在る側が題の出所に残り 決定 になる。望ましい動きではない。直すときはこのテストを書き換える。"""
+        cases = (
+            ("次のようにしてほしい\n- SQLite\nそれで進める", "それで進める"),
+            ("SQLite を\n使ってほしい。\nそれで進める", "それで進める"),
+            ("I prefer small DBs, e.g. SQLite.\nMove on now", "Move on now"),
+        )
+        for user, quote in cases:
+            with self.subTest(user=user):
+                rows = [_row(DB_Q, UNRELATED, ledger_id=1), _row(user, "了解です", ledger_id=2)]
+                r = self.imp(rows, [("user", quote)], store=self._store())
+                self.assertEqual(r["kind"], "決定", r["reason"])
+                self.assertIn(alaya.TOPIC_BORROWED_NOTE, r["reason"])
+
+    def test_duplicate_quote_reads_first_turn(self):
+        # 同じ引用が 2 往復に在れば、読むのは最初に接地した往復の本文 (2026-12-16-topic-rule-design §7.6 の 4 の限界)
+        rows = [_row("先に進める", "SQLite を使います。", ledger_id=1), _row("SQLite の件。\n先に進める", "了解です", ledger_id=2)]
+        r = self.imp(rows, [("user", "先に進める")])
+        self.assertEqual(r["kind"], "性向", r["reason"])
+
+    def test_note_and_tag_wording(self):
+        self.assertNotIn("前の本文から", alaya.TOPIC_BORROWED_NOTE)
+        self.assertIn("同じ発言", alaya.TOPIC_BORROWED_NOTE)
+        r = self.one_turn(self.AFTER, [("user", self.SPAN)], ["export"])
+        self.assertIn("・話題は引用の外から", manas._render_seed_line(r["seed"]))
+
+
+class TestSameUtteranceUniversal(_Base):
+    """§8 の全称の性質 (3 つ目の字は §9 の 2: 圓成實 の引用がすべて借りられない語を含む提案)。旧 = 同じ発言の本文を空にした版。種は固定。"""
+
+    TOPICS = ("SQLite", "export", "保存期間")
+    BARRED = ("GO", "ok", "保留", "推奨でGO")
+    LINES = ("先に進める", "それを使う", "それを使ってほしい", "どれにしますか？", "それは却下", "案はこれにする", "別件です",
+             "まだGOしない", "設計は保留", "GO", "ok", "推奨でGO")
+    ASSIST = ("次は実装を進めます。", "DB には SQLite を使います。", "export の案があります。", "別件の答えです。", "保存期間を決めます。")
+
+    def _case(self, rnd, quote_filter=None, strip_topics=False):
+        def line():
+            text = rnd.choice(self.LINES)
+            if rnd.random() < 0.4:
+                text = rnd.choice(self.TOPICS) + " " + text
+            return text
+
+        rows = []
+        for n in range(rnd.randint(1, 3)):
+            user = "\n".join(line() for _ in range(rnd.randint(1, 4)))
+            if strip_topics:
+                for t in self.TOPICS:
+                    user = user.replace(t, "")
+            rows.append(_row(user, "".join(rnd.sample(self.ASSIST, rnd.randint(1, 2))), ledger_id=n + 1))
+        quotes = [(row, q) for row in rows for q in row.user_text.split("\n") if q.strip()]
+        if quote_filter:
+            quotes = [(row, q) for row, q in quotes if quote_filter(q)]
+        if not quotes:
+            return None
+        # user の引用は 1〜2 本 (2 本のとき、借りられない引用と借りられる引用が混ざりうる)
+        evidence = [("user", rnd.choice(quotes)[1]) for _ in range(rnd.randint(1, 2))]
+        if rnd.random() < 0.5:
+            evidence.append(("assistant", rnd.choice(self.ASSIST)))
+        return rows, evidence, [rnd.choice(self.TOPICS)]
+
+    def _run(self, seed, count, check, **kw):
+        rnd = random.Random(seed)
+        real = alaya._same_utterance_text
+        done = 0
+        while done < count:
+            case = self._case(rnd, **kw)
+            if case is None:
+                continue
+            done += 1
+            rows, evidence, conds = case
+            new = self.resolve(rows, evidence, conds=conds)
+            alaya._same_utterance_text = lambda sp, window: ""
+            try:
+                old = self.resolve(rows, evidence, conds=conds)
+            finally:
+                alaya._same_utterance_text = real
+            check(old, new, case)
+
+    def test_without_condition_in_user_text_nothing_changes(self):
+        def check(old, new, case):
+            self.assertEqual(old, new, case)
+
+        self._run(30, 600, check, strip_topics=True)
+
+    def test_old_decisions_stay_and_the_rule_is_exercised(self):
+        changed = []
+        kept = []
+
+        def check(old, new, case):
+            if old[0] == "決定":
+                kept.append(case)
+                self.assertEqual(old, new, case)
+            elif old != new:
+                changed.append(case)
+                self.assertEqual(new, ("決定", alaya.TOPIC_BORROWED_NOTE), case)
+
+        self._run(31, 1500, check)
+        self.assertGreater(len(changed), 20)   # 乱数が新しい道を通っていなければ、上の性質は何も言わない
+        self.assertGreater(len(kept), 20)
+
+    def test_barred_quotes_give_the_same_result(self):
+        two = []
+
+        def check(old, new, case):
+            two.append(len({s for source, s in case[1] if source == "user"}) == 2)
+            self.assertEqual(old, new, case)
+
+        self._run(32, 600, check, quote_filter=lambda q: any(w in q for w in self.BARRED))
+        self.assertGreater(sum(two), 100)
+
+    def test_mixed_quotes_can_change_the_result(self):
+        # 借りられない引用が混ざっていても、借りられる引用は新しい道を通る (3 つ目の性質が「すべて」である理由)
+        mixed = []
+
+        def check(old, new, case):
+            barred = {any(w in s for w in self.BARRED) for source, s in case[1] if source == "user"}
+            if barred == {True, False} and old != new:
+                mixed.append(case)
+
+        self._run(34, 4000, check)
+        self.assertGreater(len(mixed), 5)
+
+    def test_imprint_without_condition_in_user_text_is_unchanged(self):
+        real = alaya._same_utterance_text
+        rnd = random.Random(33)
+        done = 0
+        while done < 60:
+            case = self._case(rnd, strip_topics=True)
+            if case is None:
+                continue
+            done += 1
+            rows, evidence, conds = case
+            results = []
+            for body in (real, lambda sp, window: ""):
+                alaya._same_utterance_text = body
+                try:
+                    r = self.imp(rows, evidence, store=self._store(), conds=conds)
+                finally:
+                    alaya._same_utterance_text = real
+                results.append((r["kind"] if "kind" in r else None, r["reason"], r.get("sansho"), r.get("is_new")))
+            self.assertEqual(results[0], results[1], case)
+
+
+    def test_imprint_with_existing_seed_is_unchanged(self):
+        # 性質 1 を、30日 か 60日 の種子が在る倉庫への名指しの強化 (VD まで届く場面) で。提案の縁は user の本文から除く
+        ask = "検査用のログの保存期間を決めたい"
+        lines = ("それで進める", "30日はやめる", "60日の件", "45日にする", "別件です", "案はこれにする", "それは却下")
+        base = ["検査用のログ", "保存期間"]
+        real = alaya._same_utterance_text
+        rnd = random.Random(35)
+        fired = merged = done = 0
+        while done < 200:
+            old_value = rnd.choice(["30日", "60日"])
+            conds = base + rnd.choice([["30日"], ["60日"], ["案2"], ["30日", "案2"], ["60日", "案2"]])
+            user = "\n".join(rnd.choice(lines) for _ in range(rnd.randint(1, 3)))
+            for c in conds:
+                user = user.replace(c, "")
+            quotes = [q for q in user.split("\n") if q.strip()]
+            if not quotes:
+                continue
+            body = "検査用のログの保存期間を{}にする案があります{}。".format(
+                rnd.choice(["30日", "60日"]), rnd.choice(["", " (案2)"]))
+            evidence = [("user", rnd.choice(quotes))]
+            done += 1
+            results = []
+            for source in (real, lambda sp, window: ""):
+                store = self._store()
+                said = "検査用のログの保存期間は{}にした。".format(old_value)
+                first = self.imp([_row("どうしますか", "了解です", ledger_id=1), _row(said, "了解です", ledger_id=2)],
+                                 [("user", said)], store=store, conds=base + [old_value], content="検査用ログの保存期間は" + old_value)
+                self.assertEqual(first["kind"], "決定", first["reason"])
+                sid = first["seed"]["id"]
+                alaya._same_utterance_text = source
+                try:
+                    r = self.imp([_row(ask, body, ledger_id=11), _row(user, "了解です", ledger_id=12)], evidence, store=store,
+                                 conds=conds, content="検査用ログの保存期間は" + old_value, action="reinforce", target_id=sid)
+                finally:
+                    alaya._same_utterance_text = real
+                results.append((r.get("kind"), r["reason"], r.get("sansho"), r.get("is_new"), r.get("reinforced"), r.get("same_as"),
+                                store.get_by_ids([sid])[0]["strength"], len(store.list_seeds())))
+            self.assertEqual(results[0], results[1], (old_value, conds, user, body, evidence))
+            fired += "値の食い違い" in results[0][1]
+            merged += results[0][5] == sid and alaya.TOPIC_BORROWED_NOTE in results[0][1]
+        self.assertGreater(fired, 20)    # VD が立つ場面
+        self.assertGreater(merged, 20)   # 題を借りた 決定 が VD を通って組になる場面
 
 
 class TestPrecheckAgreesWithImprint(_Base):

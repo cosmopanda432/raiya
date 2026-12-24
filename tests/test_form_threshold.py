@@ -142,7 +142,8 @@ class TestOrder(_Case):
 class TestSharedPredicateWithE(_Case):
     """(8) 同じ span の組で、imprint 後の種子の閾値 1 と E の越境可否が一致する。"""
 
-    DECISION_TURN = sansho.Turn(user_text="通知アイコンは 🔔 ではなく 📣 を使う 猫", assistant_text="了解しました。猫は 📣 で進めます")
+    # 縁 (猫) は返答にだけ置く。user の発言に在ると、同じ発言から題を借りて 決定 の形になる (2026-12-24-topic-in-same-utterance-design §3)
+    DECISION_TURN = sansho.Turn(user_text="通知アイコンは 🔔 ではなく 📣 を使う", assistant_text="了解しました。猫は 📣 で進めます")
     WORKAROUND_TURN = sansho.Turn(user_text="デプロイを手で流した。それは違う、元に戻してください 猫", assistant_text="デプロイを手で流しました")
 
     def _plant_etaki(self, store, turn, kind, content, spans):

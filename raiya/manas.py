@@ -102,8 +102,8 @@ def _user_span_text(seed):
     return SPAN_JOIN.join(spans)
 
 
-# 札: 種類が 決定 で、今の世代の引用のどれにも縁が無い種子 (題を前の文から借りた決定。`alaya.topic_outside_quotes`)。「一部推定」の直後に並べる。
-TOPIC_FROM_PRIOR_TAG = "話題は前の文から"
+# 札: 種類が 決定 で、今の世代の引用のどれにも縁が無い種子 (題を引用の外から借りた決定。`alaya.topic_outside_quotes`)。「一部推定」の直後に並べる。
+TOPIC_OUTSIDE_QUOTES_TAG = "話題は引用の外から"
 
 
 def _has_assistant_evidence(seed):
@@ -301,12 +301,12 @@ def _g_branch_parts(seed):
     ① (`_seed_line_parts`) と ③ (`_render_index_line_base`) が同じ判定を共有する (混在の見出し・承認だけ・推量・一部問い・既定の枝)。
     行は ① が `- {見出しの語}: {本文}(強度{n}{続き})`、③ が `- {見出しの語}: {本文} (強度{n}{続き})` (③ は括弧の前に空白 1 つ)。
     札 `_doubt_tag` の判定は種子ごとに 1 回だけ呼ぶ。名だけの部品は `(label, 単位, 字数, 一部問いの札 か "", 一部推定・話題の札 か "")`。
-    「一部推定」の後ろに、縁が今の世代の引用のどれにも無い 決定 には「話題は前の文から」の札 (`TOPIC_FROM_PRIOR_TAG`・`alaya.topic_outside_quotes`) が続く。
+    「一部推定」の後ろに、縁が今の世代の引用のどれにも無い 決定 には「話題は引用の外から」の札 (`TOPIC_OUTSIDE_QUOTES_TAG`・`alaya.topic_outside_quotes`) が続く。
     ①・③・要約なし・名だけの形が同じ `partial` を使うので、字数の上限の計算 (最終の文字列の len) にも札が入る。"""
     label = _kind_label(seed)
     content = _one_line(seed.get("content", ""))
     span = _user_span_text(seed)
-    partial = ("・一部推定" if _has_assistant_evidence(seed) else "") + ("・" + TOPIC_FROM_PRIOR_TAG if topic_outside_quotes(seed) else "")
+    partial = ("・一部推定" if _has_assistant_evidence(seed) else "") + ("・" + TOPIC_OUTSIDE_QUOTES_TAG if topic_outside_quotes(seed) else "")
     heading = _mixed_heading(seed)
     if heading is not None:
         return label, heading, "・逐語: {}{}".format(span, partial), None, (label, "逐語", len(span), "", partial)

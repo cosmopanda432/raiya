@@ -100,6 +100,11 @@ class _StoreCase(unittest.TestCase):
         turn = _turn(text, "", project) if source == "user" else _turn("質問 " + " ".join(conditions), text, project)
         return self.store.imprint([turn], dict(_proposal(content, conditions, span, source=source, kind=kind, polarity=polarity), **kw))
 
+    def plant_condition_in_reply(self, content, conditions, span, kind="決定"):
+        """縁が user の発言に無く、返答にだけ在る往復 (`plant` は縁を同じ発言の引用の外に置く = 題を借りられる。
+        2026-12-24-topic-in-same-utterance-design §3)。"""
+        return self.store.imprint([_turn(span, " ".join(conditions))], _proposal(content, conditions, span, kind=kind))
+
 
 class TestWorkaroundEntryAndPair(_StoreCase):
     """spec 2026-10-29-workaround-entry-and-pair-design §1・§2・§6: 回避策 の入口 (ユーザーの訂正) と対 (X → Y)。"""
@@ -304,10 +309,13 @@ class TestKindFormCheck(_StoreCase):
         # #114 U: 縁を含む user の span があれば 決定 のまま (TestDecisionWithoutRejection)。
         # 縁も却下側の印も 圓成實 の span に無ければ従来どおり 性向 (span を縁なしに変更: 旧 span=content は縁を含む)。
         # (圓成實 の 性向 は L で縁/好みの印を要するため植わらない = seed None。kind の読み替えは r["kind"] で見る)
-        r = self.plant("claude-cli では --setting-sources を使う", ["setting-sources"], kind="決定", span="claude-cli では")
+        r = self.plant_condition_in_reply("claude-cli では --setting-sources を使う", ["setting-sources"], "claude-cli では")
         self.assertEqual(r["kind"], "性向")
         self.assertIn("却下側の印", r["reason"])
         self.assertIn(DECISION_FORM_MISSING, r["reason"])
+        # 縁が同じ発言の引用の外に在れば 決定 (2026-12-24-topic-in-same-utterance-design §3)
+        r = self.plant("claude-cli では --setting-sources を使う", ["setting-sources"], kind="決定", span="claude-cli では")
+        self.assertEqual(r["kind"], "決定", r["reason"])
 
     def test_decision_with_reject_marker_is_kept(self):
         content = "claude-cli の統合呼び出しは --bare でなく --setting-sources を採用 (--bare は OAuth を落とすため却下)"
@@ -319,9 +327,11 @@ class TestKindFormCheck(_StoreCase):
     def test_decision_marker_only_in_content_demotes(self):
         # #114 U: span に縁 (採用) があるなら content の印だけでも 決定 (旧: 性向)。縁の無い span は 性向 のまま。
         content = "B ではなく A を採用"
-        r = self.plant(content, ["採用"], kind="決定", span="A にする")
+        r = self.plant_condition_in_reply(content, ["採用"], "A にする")
         self.assertEqual(r["kind"], "性向")
         self.assertIn(DECISION_FORM_MISSING, r["reason"])
+        r = self.plant(content, ["採用"], kind="決定", span="A にする")   # 縁が同じ発言の引用の外に在る (同設計 §3)
+        self.assertEqual(r["kind"], "決定", r["reason"])
 
     def test_decision_without_reject_marker_with_condition_in_span_is_kept(self):
         # #114 U: 旧 test_decision_without_reject_marker_demotes_to_disposition の入力そのまま (span = content)。性向 → 決定 に反転。
@@ -431,9 +441,11 @@ class TestKindFormCheck(_StoreCase):
 
     def test_en_decision_marker_only_in_content_demotes(self):
         # span を縁 (TOML) の無い「Use it」に変更: 旧 span「Use TOML」は縁を含み #114 U で 決定 になる (下の _is_kept)。
-        r = self.plant("TOML instead of YAML", ["TOML"], kind="決定", span="Use it")
+        r = self.plant_condition_in_reply("TOML instead of YAML", ["TOML"], "Use it")
         self.assertEqual(r["kind"], "性向")
         self.assertIn(DECISION_FORM_MISSING, r["reason"])
+        r = self.plant("TOML instead of YAML", ["TOML"], kind="決定", span="Use it")   # 縁が同じ発言の引用の外に在る (2026-12-24 設計 §3)
+        self.assertEqual(r["kind"], "決定", r["reason"])
 
     def test_en_decision_marker_only_in_content_with_condition_in_span_is_kept(self):
         r = self.plant("TOML instead of YAML", ["TOML"], kind="決定", span="Use TOML")
@@ -452,8 +464,10 @@ class TestKindFormCheck(_StoreCase):
 
     def test_bare_not_does_not_promote_decision(self):
         # span を縁 (YAML) の無い「Do not use it」に変更: 素の not は印でない。縁を含む span は #114 U で別経路 (断定の形) で 決定。
-        r = self.plant("YAML rejected", ["YAML"], kind="決定", span="Do not use it")
+        r = self.plant_condition_in_reply("YAML rejected", ["YAML"], "Do not use it")
         self.assertEqual(r["kind"], "性向")
+        r = self.plant("YAML rejected", ["YAML"], kind="決定", span="Do not use it")   # 縁が同じ発言の引用の外に在る (2026-12-24 設計 §3)
+        self.assertEqual(r["kind"], "決定", r["reason"])
 
     def test_mixed_ja_span_en_content_is_kept(self):
         r = self.plant("TOML instead of YAML", ["YAML"], kind="決定", span="YAML ではなく")
@@ -534,14 +548,17 @@ class TestDecisionWithoutRejection(_StoreCase):
         self.assertEqual([(s["kind"], s["content"]) for s in index], [("決定", "DB は SQLite にした")])
 
     def test_2_no_condition_in_user_span_is_disposition(self):
-        # 縁 (SQLite) は往復本文にあるが、user の span (DB にした) には無い。
-        r = self.plant("DB は SQLite にした", ["SQLite"], kind="決定", span="DB にした")
+        # 縁 (SQLite) は往復本文 (返答) にあるが、user の発言 (DB にした) には無い。
+        r = self.plant_condition_in_reply("DB は SQLite にした", ["SQLite"], "DB にした")
         self.assertEqual(r["sansho"], "圓成實")
         self.assertEqual(r["kind"], "性向")
         self.assertIn(DECISION_FORM_MISSING, r["reason"])
         # 性向 に読み替わった 圓成實 は L (縁か好みの印を担う user の span) で植わらない (従来の挙動)。決定 としては載らない。
         self.assertIsNone(r["seed"])
         self.assertEqual(self.store.index(project=None), [])
+        # 縁が同じ発言の引用の外に在れば 決定 (2026-12-24-topic-in-same-utterance-design §3)
+        r = self.plant("DB は SQLite にした", ["SQLite"], kind="決定", span="DB にした")
+        self.assertEqual(r["kind"], "決定", r["reason"])
 
     def test_3_preference_marker_in_the_same_span_is_disposition(self):
         r = self.plant("DB は SQLite にした", ["SQLite"], kind="決定", span="SQLite を使ってほしい")
@@ -583,8 +600,10 @@ class TestDecisionWithoutRejection(_StoreCase):
         r = self.plant("MySQL はやめた", ["MySQL"], kind="決定")
         self.assertEqual(r["seed"]["kind"], "決定")
         # 縁を含まなければ 性向
-        r2 = self.plant("PostgreSQL はやめた", ["PostgreSQL"], kind="決定", span="それはやめた")
+        r2 = self.plant_condition_in_reply("PostgreSQL はやめた", ["PostgreSQL"], "それはやめた")
         self.assertEqual(r2["kind"], "性向")
+        r3 = self.plant("PostgreSQL はやめた", ["PostgreSQL"], kind="決定", span="それはやめた")   # 縁が同じ発言の引用の外に在る (2026-12-24 設計 §3)
+        self.assertEqual(r3["kind"], "決定", r3["reason"])
 
     def test_one_sided_decision_threshold_unchanged_for_enjojitsu(self):
         r = self.plant("DB は SQLite にした", ["SQLite"], kind="決定")
@@ -1644,7 +1663,7 @@ class TestInjectionFrame(unittest.TestCase):
         self._plant("統合は claude-cli で封じ込める", ["封じ込め"], "所在", project=RAIYA, source="assistant")
         r = self.eng.recall("decision 封じ込め", project=RAIYA)
         self.assertIn(GERMINATED_HEADER, r["narrative"])
-        self.assertIn("- 決定: A を採用し B は却下(強度1・要約: A を採用し B は却下・話題は前の文から)", r["narrative"])
+        self.assertIn("- 決定: A を採用し B は却下(強度1・要約: A を採用し B は却下・話題は引用の外から)", r["narrative"])
         self.assertIn("- 所在(推定): 統合は claude-cli で封じ込める (強度1)", r["narrative"])  # 索引側 (発芽は閾値 2)
 
 
