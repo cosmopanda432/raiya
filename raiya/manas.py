@@ -12,9 +12,11 @@
     我痴 (これらを疑わない)  -> ego_weight が 1.0 に近いほど無批判に注入される
 """
 import copy
+import re
 
 from . import sansho
-from .alaya import URL_RE, approval_only, conjecture_only, doubt_judgement, extract_local_paths, has_user_span, seed_kind, topic_outside_quotes
+from .alaya import (_PATH_CHARS, URL_RE, _is_locator_token, approval_only, conjecture_only, doubt_judgement,
+                    extract_local_paths, has_user_span, seed_conditions, seed_kind, topic_outside_quotes)
 
 INITIAL_EGO_WEIGHT = 1.0
 EGO_WEIGHT_FLOOR = 0.1
@@ -138,40 +140,143 @@ def _doubt_tag(seed, shown=None):
     return "一部問い: " + "・".join(_one_line(c) for c in found), keep
 
 
-def _place_text(content):
-    """content の 處: ローカル絶対 path と http(s) URL を出現順に「・」で連結、無ければ `_one_line(content)`。
-    `_place_only` と混在 所在 の見出し (spec 2026-10-30 mixed-seed-heading §7 P) の共通実装。読み時の純関数。"""
-    raw = content if isinstance(content, str) else str(content)
-    found = []
+# 所在 の行に描く相対 path の切り出し (spec 2026-12-24-place-line-only-place §10)。語の区切り = 空白・句読点・括弧・引用符と `・` `,` `;` `:` `|` `<` `>` `*` `?` `$`。
+_WORD_RE = re.compile(r"""[^\s、。，．｡､「」『』｢｣()（）［］\[\]{}｛｝【】〔〕《》〈〉`"'“”‘’<>＜＞|・･,;:：；！？*?$]+""")
+_PATH_CHAR_CLASS = "[" + re.escape("".join(sorted(_PATH_CHARS))) + "]"
+_HIRAGANA_HEAD_RE = re.compile("^.*[ぁ-ん](?=" + _PATH_CHAR_CLASS + ")")   # 先頭の区画: ひらがなの後ろの path の字から始める
+_EXTENSION_RE = re.compile(r"^(.*?\.[A-Za-z][A-Za-z0-9]{0,5})(?!" + _PATH_CHAR_CLASS + ")")   # 末尾の区画: 拡張子まで (すぐ後ろに path の字が続かないもの)
+_PATH_HEAD_RE = re.compile("^" + _PATH_CHAR_CLASS + "+")   # 拡張子が無ければ先頭の path の字の連まで
+# 境の規則 (spec §10 切り出し 7): 整えた場所の前後に接してよい字を挙げる。挙げていない字に接したら拾わない。
+_FREE_MARKS = frozenset("、。，．｡､「」『』｢｣（）［］｛｝【】〔〕《》〈〉“”‘’＜＞・･；：！？")   # どちら側でもよい全角の句読点・括弧・引用符
+_JAPANESE_RE = re.compile("[ぁ-ゟ゠-ヿ㐀-䶿一-鿿豈-\ufaff々ｦ-ﾟ]")   # どちら側でもよい日本語の字
+_BEFORE_MARKS = frozenset("([\"'`<,;:|")   # 前だけ: その 1 つ前が path の字でないとき
+_AFTER_MARKS = frozenset(")]\"'`>,;:|?!.")   # 後ろだけ: その 1 つ後が path の字でないとき
+_AFTER_EXTENSION_MARKS = frozenset(",;:|(")   # 拡張子が在る場所の後ろ: 1 つ後を問わない
+
+
+def _is_free_neighbour(ch):
+    """前後どちらに接してもよい字か (`ch` = "" は本文の端)。"""
+    return ch == "" or ch.isspace() or ch in _FREE_MARKS or _JAPANESE_RE.match(ch) is not None
+
+
+def _is_bounded(raw, start, end, has_extension):
+    """`raw[start:end]` に整えた場所が、字の欠けない境を持つか (spec §10 切り出し 7)。純関数。
+    `/` で終わる場所は在る場所の頭なので、後ろは見ない。"""
+    before = raw[start - 1:start]
+    if not _is_free_neighbour(before):
+        if before not in _BEFORE_MARKS or (start >= 2 and raw[start - 2] in _PATH_CHARS):
+            return False
+    if raw[start:end].endswith("/"):
+        return True
+    after = raw[end:end + 1]
+    if _is_free_neighbour(after) or (has_extension and after in _AFTER_EXTENSION_MARKS):
+        return True
+    return after in _AFTER_MARKS and not (end + 1 < len(raw) and raw[end + 1] in _PATH_CHARS)
+
+
+def _relative_place(word):
+    """1 語 (`_WORD_RE`) を相対 path として整えて `(語の中の開始位置, 場所, 拡張子が在るか)` を返す。
+    場所と読まないときは None (spec §10 切り出し 2〜5。前後の字の検査は `_is_bounded`)。字の欠けた path を描くくらいなら拾わない。純関数・stat なし。
+    `/` で始まる語と `~/` の語は絶対 path の側 (`extract_local_paths`) が読むので、ここでは拾わない。"""
+    if "/" not in word or not _is_locator_token(word):
+        return None
+    first, _, rest = word.partition("/")
+    head = len(first)
+    first = _HIRAGANA_HEAD_RE.sub("", first)
+    head -= len(first)   # 落とした先頭の字数
+    if first in ("", "~") or "ぁ" <= first[-1] <= "ん":   # ひらがなで終わる区画は、貼り付いた絶対 path の側かを字で分けられない
+        return None
+    middle, slash, tail = rest.rpartition("/")
+    if tail.rstrip("."):
+        tail = tail.rstrip(".")   # 文末の句点は末尾の区画に含めない (`..` だけの区画はそのまま)
+    extension = _EXTENSION_RE.match(tail)
+    path_head = _PATH_HEAD_RE.match(tail)
+    tail = extension.group(1) if extension else (path_head.group(0) if path_head else "")
+    place = first + "/" + middle + slash + tail
+    if not any(ch.isascii() and ch.isalpha() for ch in place):
+        return None
+    if place.endswith("/") or place.startswith(".") or extension or place.count("/") >= 2:
+        return head, place, extension is not None
+    return None
+
+
+def _find_path(raw, path, start):
+    """`extract_local_paths` が返した `path` の原文での位置 (`start` 以後、無ければ -1)。相対 path や URL の途中の同じ字は飛ばす
+    (抽出の起点の条件と同じく、直前が path の字か `:` の出現は起点でない)。"""
+    pos = raw.find(path, start)
+    while pos > 0 and (raw[pos - 1] in _PATH_CHARS or raw[pos - 1] == ":"):
+        pos = raw.find(path, pos + 1)
+    return pos
+
+
+def _places(raw):
+    """`raw` に書かれた場所 (ローカル絶対 path・http(s) URL・相対 path) を出現順・重複なしで返す (spec §10 切り出し 6)。
+    純関数・stat なし・入力の長さに線形。"""
+    found = []   # (開始, 場所の字)
+    spans = []   # 絶対 path と URL の範囲 (相対 path はこれと重なる語を見ない)
     cursor = 0  # extract_local_paths は出現順なので、カーソルを進めて接頭辞・重複での取り違えを避ける
     for path in extract_local_paths(raw):
-        pos = raw.find(path, cursor)
+        pos = _find_path(raw, path, cursor)
         if pos < 0:  # 抽出が `…`→`...` 正規化した path は原文に無い: 末尾扱い
             found.append((len(raw), path))
             continue
         found.append((pos, path))
         cursor = pos + len(path)
+        spans.append((pos, cursor))
     for m in URL_RE.finditer(raw):
         url = m.group(0).rstrip(".:;!?")
         if url:
             found.append((m.start(), url))
-    places = []
-    for _, item in sorted(found, key=lambda t: t[0]):
-        if item not in places:
-            places.append(item)
-    if places:
-        return "・".join(places)
-    return _one_line(raw)
+            spans.append((m.start(), m.end()))
+    spans.sort()
+    index = reach = 0   # reach = 語の終わりより前に始まる範囲の、終わりの最大
+    for m in _WORD_RE.finditer(raw):
+        while index < len(spans) and spans[index][0] < m.end():
+            reach = max(reach, spans[index][1])
+            index += 1
+        if reach > m.start():
+            continue
+        relative = _relative_place(m.group(0))
+        if relative is None:
+            continue
+        head, place, has_extension = relative
+        if _is_bounded(raw, m.start() + head, m.start() + head + len(place), has_extension):
+            found.append((m.start(), place))
+    return list(dict.fromkeys(item for _, item in sorted(found, key=lambda t: t[0])))
+
+
+def _condition_tag(seed, place):
+    """場所の字に含まれない縁の札 ` [a・b]` (縁の順。`sansho._n` + casefold の部分一致で含むかを見る)。無ければ ""。"""
+    drawn = sansho._n(place).casefold()
+    outside = {}   # 順を保つ集合 (縁の数に線形)
+    for condition in seed_conditions(seed):
+        shown = _one_line(condition)
+        if shown and sansho._n(shown).casefold() not in drawn:
+            outside[shown] = None
+    return " [{}]".format("・".join(outside)) if outside else ""
+
+
+def _place_text(seed):
+    """所在 の種子の 處: content の場所 (`_places`) を「・」で連結し、縁の札 (`_condition_tag`) を添える。
+    場所が 1 つも無ければ `_one_line(content)` (札なし)。`_place_only` と混在 所在 の見出し (spec 2026-10-30
+    mixed-seed-heading §7 P) の共通実装。読み時の純関数。"""
+    content = seed.get("content", "")
+    raw = content if isinstance(content, str) else str(content)
+    places = _places(raw)
+    if not places:
+        return _one_line(raw)
+    joined = "・".join(places)
+    return joined + _condition_tag(seed, joined)
 
 
 def _mixed_heading(seed):
     """混在 (G の枝かつ sansho == 依他起) の 所在・性向 の見出し (spec 2026-10-30 mixed-seed-heading §7 P)。
-    所在 = 處 (`_place_text`)、性向 = content。該当しない種子には None (呼び側は従来の G の形)。"""
+    所在 = 處と縁の札 (`_place_text`)、性向 = content。該当しない種子には None (呼び側は従来の G の形)。"""
     if seed.get("sansho") != "依他起" or not _g_branch_applies(seed):
         return None
     label = _kind_label(seed)
     if label == "所在":
-        return _place_text(seed.get("content", ""))
+        return _place_text(seed)
     if label == "性向":
         return _one_line(seed.get("content", ""))
     return None
@@ -179,7 +284,8 @@ def _mixed_heading(seed):
 
 def _place_only(seed):
     """user の span を持たない 所在(依他起) の 處 (spec 2026-10-30 place-and-nonfinding §7 H)。読み時の派生・純関数。
-    (1) content のローカル絶対 path と http(s) URL を出現順に「・」で連結、(2) 無ければ従来どおり content (處 の無い 所在 には外すべき所得も無い)。
+    (1) content のローカル絶対 path・http(s) URL・相対 path を出現順に「・」で連結し、場所の字に含まれない縁を添える
+    (spec 2026-12-24-place-line-only-place §10)、(2) 場所が無ければ content (處 の無い 所在 には外すべき所得も無い)。
     該当しない種子 (所在 以外・圓成實・G の枝・sansho 欄なし・再開点) には None を返す。"""
     if (
         seed.get("sansho") != "依他起"
@@ -187,7 +293,7 @@ def _place_only(seed):
         or _g_branch_applies(seed)
     ):
         return None
-    return _place_text(seed.get("content", ""))
+    return _place_text(seed)
 
 
 def _g_branch_parts(seed):

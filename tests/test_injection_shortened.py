@@ -77,7 +77,7 @@ class TestForms(unittest.TestCase):
         legacy = {"id": 3, "kind": "決定", "content": "c", "strength": 1, "evidences": []}
         for seed in (mixed, guess, legacy):
             self.assertIsNone(_seed_line_forms(seed)[1])
-        self.assertEqual(_seed_line_forms(guess)[2], "- 所在(推定): #2 (内容 12 字・容量で省略・強度2・往復 3)")
+        self.assertEqual(_seed_line_forms(guess)[2], "- 所在(推定): #2 (内容 20 字・容量で省略・強度2・往復 3)")
 
     def test_judges_doubt_once(self):
         with mock.patch.object(manas_mod, "doubt_judgement", wraps=manas_mod.doubt_judgement) as spy:

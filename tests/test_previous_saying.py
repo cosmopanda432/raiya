@@ -181,7 +181,7 @@ class TestPreviousSaying(unittest.TestCase):
         s = _seed([_ev("user", "/srv/a/b にある", 1, 1), _ev("user", "/srv/a/c にある", 2, 2),
                    _ev("assistant", "/srv/a/c ですね", 2, 2)], [_sup(2)], kind="所在", sansho="依他起", content="/srv/a/c")
         line = _render_seed_line(s)
-        self.assertEqual(line, "- 所在: /srv/a/c(強度2・逐語: /srv/a/c にある・一部推定・往復 2・前の言 (往復 1): /srv/a/b にある)")
+        self.assertEqual(line, "- 所在: /srv/a/c [検査用・docs/x38-note.md](強度2・逐語: /srv/a/c にある・一部推定・往復 2・前の言 (往復 1): /srv/a/b にある)")
 
     def test_group_suffix_follows_paren(self):
         s = _x38()

@@ -422,16 +422,16 @@ class TestPlaceOnlyRendering(unittest.TestCase):
 
     def test_path_only_in_germinated_and_index_lines(self):
         seed = self._seed()
-        self.assertEqual(_render_seed_line(seed), "- 所在(推定): /home/dev/foo/bar.py(強度1)")
-        self.assertEqual(_render_index_line(seed), "- 所在(推定): /home/dev/foo/bar.py (強度1)")
+        self.assertEqual(_render_seed_line(seed), "- 所在(推定): /home/dev/foo/bar.py [縁A](強度1)")
+        self.assertEqual(_render_index_line(seed), "- 所在(推定): /home/dev/foo/bar.py [縁A] (強度1)")
         self.assertNotIn("見つからなかった", _render_seed_line(seed) + _render_index_line(seed))
 
     def test_user_span_mixed_place_takes_P_form(self):
         seed = self._seed(evidences=[{"source": "user", "span": "/home/dev/foo/bar.py にある"}])
         line = _render_seed_line(seed)
         # 混在の 所在 (spec 2026-10-30 mixed-seed-heading §7 P): 見出し = 處、user の逐語は「逐語:」の札
-        self.assertEqual(line, "- 所在: /home/dev/foo/bar.py(強度1・逐語: /home/dev/foo/bar.py にある)")
-        self.assertEqual(_render_index_line(seed), "- 所在: /home/dev/foo/bar.py (強度1・逐語: /home/dev/foo/bar.py にある)")
+        self.assertEqual(line, "- 所在: /home/dev/foo/bar.py [縁A](強度1・逐語: /home/dev/foo/bar.py にある)")
+        self.assertEqual(_render_index_line(seed), "- 所在: /home/dev/foo/bar.py [縁A] (強度1・逐語: /home/dev/foo/bar.py にある)")
 
     def test_enjosshitsu_place_unchanged(self):
         seed = self._seed(sansho="圓成實", evidences=[{"source": "user", "span": "x"}])
@@ -446,21 +446,21 @@ class TestPlaceOnlyRendering(unittest.TestCase):
 
     def test_url_and_path_in_order_of_appearance(self):
         seed = self._seed(content="https://example.com/doc を見たが ~/notes/a.md は見つからなかった")
-        self.assertEqual(_render_seed_line(seed), "- 所在(推定): https://example.com/doc・~/notes/a.md(強度1)")
+        self.assertEqual(_render_seed_line(seed), "- 所在(推定): https://example.com/doc・~/notes/a.md [縁A](強度1)")
         seed = self._seed(content="docs は http://localhost:8080/x。")
-        self.assertEqual(_render_index_line(seed), "- 所在(推定): http://localhost:8080/x (強度1)")
+        self.assertEqual(_render_index_line(seed), "- 所在(推定): http://localhost:8080/x [縁A] (強度1)")
 
     def test_order_of_appearance_with_prefix_paths(self):
         seed = self._seed(content="/a/bc/x.py か https://u.example/z か /a/b")
-        self.assertEqual(_render_seed_line(seed), "- 所在(推定): /a/bc/x.py・https://u.example/z・/a/b(強度1)")
+        self.assertEqual(_render_seed_line(seed), "- 所在(推定): /a/bc/x.py・https://u.example/z・/a/b [縁A](強度1)")
 
     def test_duplicate_path_once(self):
         seed = self._seed(content="/a/b.py と /a/b.py と /c/d.txt")
-        self.assertEqual(_render_index_line(seed), "- 所在(推定): /a/b.py・/c/d.txt (強度1)")
+        self.assertEqual(_render_index_line(seed), "- 所在(推定): /a/b.py・/c/d.txt [縁A] (強度1)")
 
     def test_url_inside_fullwidth_parens(self):
         seed = self._seed(content="（https://ex.com/a?b=1）を見た")
-        self.assertEqual(_render_seed_line(seed), "- 所在(推定): https://ex.com/a?b=1(強度1)")
+        self.assertEqual(_render_seed_line(seed), "- 所在(推定): https://ex.com/a?b=1 [縁A](強度1)")
 
     def test_resume_point_keeps_content(self):
         seed = self._seed(kind="再開点", content="/a/b.py の続き")

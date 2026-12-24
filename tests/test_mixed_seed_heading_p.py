@@ -62,7 +62,7 @@ class TestMixedHeadingP(_Case):
         self.plant("DB は " + self.dbpath, ["DB", "SQLite"], "所在", Q2, self.dbpath)
         r = self.recall("DB SQLite の話")
         self.assertEqual([s["kind"] for s in r["seeds"]], ["所在"])
-        self.assertEqual(self.body(r), ["- 所在: {}(強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
+        self.assertEqual(self.body(r), ["- 所在: {} [SQLite](強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
         body = "\n".join(self.body(r))      # 前書きの「要約は…照合されていません」(#130 案 A) は本文でない
         self.assertNotIn("要約", body)
         self.assertNotIn("(推定)", body)
@@ -76,7 +76,7 @@ class TestMixedHeadingP(_Case):
         self.plant("見る先は {} と https://example.com/db".format(self.dbpath), ["DB", "SQLite"], "所在", Q2,
                    self.dbpath)
         r = self.recall("DB SQLite の話")
-        self.assertEqual(self.body(r), ["- 所在: {}・https://example.com/db(強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
+        self.assertEqual(self.body(r), ["- 所在: {}・https://example.com/db [SQLite](強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
 
     def test_3_mixed_disposition_heading_is_content(self):
         os.environ[INJECT_DISPOSITIONS_ENV] = "1"
@@ -99,7 +99,7 @@ class TestMixedHeadingP(_Case):
         r = self.recall("別の話")
         self.assertEqual(r["seeds"], [])
         indexed = self.body(r)
-        self.assertEqual(indexed, ["- 所在: {} (強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
+        self.assertEqual(indexed, ["- 所在: {} [SQLite] (強度2・逐語: {}・一部推定・往復 1)".format(self.dbpath, Q2)])
         # ① と ③ の違いは括弧の前の空白 1 つだけ
         self.assertEqual(germinated.replace("(強度", " (強度"), indexed[0])
 
@@ -147,7 +147,7 @@ class TestPureRender(unittest.TestCase):
 
     def test_6_user_spanless_place_keeps_H(self):
         s = self.seed("所在", "依他起", [self.A])
-        self.assertEqual(self.lines(s), ("- 所在(推定): /home/dev/a/b.py(強度1・往復 3)", "- 所在(推定): /home/dev/a/b.py (強度1・往復 3)"))
+        self.assertEqual(self.lines(s), ("- 所在(推定): /home/dev/a/b.py [縁A](強度1・往復 3)", "- 所在(推定): /home/dev/a/b.py [縁A] (強度1・往復 3)"))
 
     def test_8_resume_point_unchanged(self):
         s = self.seed("再開点", "依他起", [self.U, self.A], content="次 = 実装")
@@ -155,8 +155,8 @@ class TestPureRender(unittest.TestCase):
 
     def test_mixed_place_pure(self):
         s = self.seed("所在", "依他起", [self.U, self.A])
-        self.assertEqual(self.lines(s), ("- 所在: /home/dev/a/b.py(強度1・逐語: どこ？・一部推定・往復 3)",
-                                         "- 所在: /home/dev/a/b.py (強度1・逐語: どこ？・一部推定・往復 3)"))
+        self.assertEqual(self.lines(s), ("- 所在: /home/dev/a/b.py [縁A](強度1・逐語: どこ？・一部推定・往復 3)",
+                                         "- 所在: /home/dev/a/b.py [縁A] (強度1・逐語: どこ？・一部推定・往復 3)"))
 
     def test_mixed_without_kind_renders_as_disposition_P_form(self):
         s = self.seed("性向", "依他起", [self.U, self.A], content="簡潔に")
